@@ -34,6 +34,7 @@ CAPABILITIES = [
     "standbys.retry",
     "recovery.read",
     "recovery.update",
+    "events.read",
     "main.read",
     "main.assignment.read",
     "main.assign",
@@ -197,6 +198,11 @@ class ControlHandler(BaseHTTPRequestHandler):
             return
         if self.command == "GET" and path == f"{API_PREFIX}/recovery":
             self._manager_result(self.server.manager.recovery_settings_snapshot())
+            return
+        if self.command == "GET" and path == f"{API_PREFIX}/events":
+            events_fn = getattr(self.server.manager, "recent_recovery_events", None)
+            events = events_fn() if callable(events_fn) else []
+            self._send_json(HTTPStatus.OK, {"data": {"events": events}})
             return
         if self.command == "PUT" and path == f"{API_PREFIX}/recovery":
             payload = self._read_object({"settings"})

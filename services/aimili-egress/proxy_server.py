@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 import base64
+from collections import OrderedDict
 import errno
 import os
 import secrets
-import select
+import selectors
 import socket
 import threading
 import urllib.parse
@@ -174,29 +175,45 @@ def diagnostic(key: str, message: str) -> None:
     print(message, flush=True)
 
 class ConnRegistry:
-    """跟踪某个代理监听实例当前活跃的下游客户端连接，支持一次性强制断开。
-
-    用途：主连接节点切换/重连成功后，强制断开该端口上所有下游(如 3x-ui/Xray)连接，
-    使其立即重连到新隧道，避免下游复用切换前已黑洞化的连接或连接池，导致
-    “切换后无网络、必须重启下游进程才恢复”。close_all 先 shutdown 再 close，
-    确保正阻塞在 select 的 relay 线程能被唤醒并退出。"""
+    """跟踪某个代理监听实例当前活跃的下游客户端连接，支持代际隔离、有界排空与强制断开。"""
 
     def __init__(self) -> None:
-        self._conns: set[socket.socket] = set()
+        self._conns: dict[socket.socket, int] = {}
+        self._generation: int = 0
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
 
-    def add(self, sock: socket.socket) -> None:
+    @property
+    def current_generation(self) -> int:
         with self._lock:
-            self._conns.add(sock)
+            return self._generation
+
+    def advance_generation(self) -> int:
+        with self._lock:
+            previous = self._generation
+            self._generation += 1
+            self._cond.notify_all()
+            return previous
+
+    def add(self, sock: socket.socket, generation: int | None = None) -> int:
+        with self._lock:
+            gen = self._generation if generation is None else int(generation)
+            self._conns[sock] = gen
+            return gen
 
     def discard(self, sock: socket.socket) -> None:
         with self._lock:
-            self._conns.discard(sock)
+            if self._conns.pop(sock, None) is not None:
+                self._cond.notify_all()
 
-    def close_all(self) -> int:
+    def active_count(self, generation: int | None = None) -> int:
         with self._lock:
-            conns = list(self._conns)
-            self._conns.clear()
+            if generation is None:
+                return len(self._conns)
+            return sum(1 for gen in self._conns.values() if gen == generation)
+
+    @staticmethod
+    def _shutdown_and_close(conns: list[socket.socket]) -> int:
         closed = 0
         for s in conns:
             try:
@@ -210,6 +227,44 @@ class ConnRegistry:
                 pass
         return closed
 
+    def close_generation(self, generation: int) -> int:
+        with self._lock:
+            conns = [s for s, gen in self._conns.items() if gen == generation]
+            for s in conns:
+                self._conns.pop(s, None)
+            if conns:
+                self._cond.notify_all()
+        return self._shutdown_and_close(conns)
+
+    def drain_generation(self, generation: int, timeout: float = 15.0) -> dict[str, int]:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._lock:
+            initial = sum(1 for gen in self._conns.values() if gen == generation)
+            while True:
+                remaining_conns = [s for s, gen in self._conns.items() if gen == generation]
+                if not remaining_conns:
+                    return {"initial": initial, "drained": initial, "force_closed": 0}
+                wait_left = deadline - time.monotonic()
+                if wait_left <= 0:
+                    for s in remaining_conns:
+                        self._conns.pop(s, None)
+                    self._cond.notify_all()
+                    break
+                self._cond.wait(min(0.25, wait_left))
+        forced = self._shutdown_and_close(remaining_conns)
+        return {
+            "initial": initial,
+            "drained": max(0, initial - len(remaining_conns)),
+            "force_closed": forced,
+        }
+
+    def close_all(self) -> int:
+        with self._lock:
+            conns = list(self._conns.keys())
+            self._conns.clear()
+            self._cond.notify_all()
+        return self._shutdown_and_close(conns)
+
 def parse_int(value: Any) -> int:
     try:
         return int(value)
@@ -217,11 +272,21 @@ def parse_int(value: Any) -> int:
         return 0
 
 
-def resolve_device(device: Any) -> str:
-    """Resolve a fixed device name or a thread-safe provider for new connections."""
-    value = device() if callable(device) else device
+def resolve_device(device: Any, *, strict: bool = False) -> str:
+    """Resolve a fixed device name or a thread-safe provider for new connections.
+
+    当动态设备提供者返回空值或开启 strict 模式且无合法网卡名时，显式拒绝，
+    严禁静默回退到 tun0 或 VPS 默认网络出站。"""
+    is_dynamic = callable(device)
+    value = device() if is_dynamic else device
     normalized = str(value or "").strip()
-    return normalized or "tun0"
+    if not normalized:
+        if strict or is_dynamic or device == "":
+            raise OSError("[错误代码 3004] [ERR_ROUTE_DEV_NOT_FOUND] 出口未绑定可用隧道设备，拒绝默认网络出站。")
+        return "tun0"
+    if not all(ch.isalnum() or ch in ("-", "_", ".") for ch in normalized) or len(normalized) > 15:
+        raise OSError(f"[错误代码 3004] [ERR_ROUTE_DEV_NOT_FOUND] 非法隧道设备名称: {normalized!r}")
+    return normalized
 
 def set_remaining_timeout(sock: socket.socket, deadline: float) -> None:
     remaining = deadline - time.monotonic()
@@ -421,7 +486,7 @@ def dns_query_over_tun0(host: str, qtype: int, dns_server: str, timeout: float, 
 
 DNS_CACHE_TTL = parse_positive_int(os.environ.get("LOCAL_PROXY_DNS_TTL"), 300)
 DNS_CACHE_MAX = parse_positive_int(os.environ.get("LOCAL_PROXY_DNS_CACHE_MAX"), 4096)
-_dns_cache: dict[str, tuple[str, float]] = {}
+_dns_cache: OrderedDict[str, tuple[str, float]] = OrderedDict()
 _dns_cache_lock = threading.Lock()
 _tun_dns_servers: dict[str, tuple[str, ...]] = {}
 _dns_pending: dict[str, threading.Event] = {}
@@ -485,7 +550,10 @@ def resolve_dns_over_tun0(host: str, dns_server: str | None = None, timeout: flo
     with _dns_cache_lock:
         cached = _dns_cache.get(cache_key)
         if cached and now - cached[1] < DNS_CACHE_TTL and not (ipv4_only and ":" in cached[0]):
+            _dns_cache.move_to_end(cache_key)
             return cached[0]
+        if cached and now - cached[1] >= DNS_CACHE_TTL:
+            _dns_cache.pop(cache_key, None)
         pending = _dns_pending.get(pending_key)
         owner = pending is None
         if owner:
@@ -524,9 +592,18 @@ def resolve_dns_over_tun0(host: str, dns_server: str | None = None, timeout: flo
             if generation != _dns_generation.get(device, 0):
                 resolved = None
             if resolved:
+                stored_at = time.time()
                 if len(_dns_cache) >= DNS_CACHE_MAX:
-                    _dns_cache.clear()
-                _dns_cache[cache_key] = (resolved, time.time())
+                    expired_keys = [
+                        k for k, (_, ts) in _dns_cache.items()
+                        if stored_at - ts >= DNS_CACHE_TTL
+                    ]
+                    for k in expired_keys:
+                        _dns_cache.pop(k, None)
+                    while len(_dns_cache) >= DNS_CACHE_MAX:
+                        _dns_cache.popitem(last=False)
+                _dns_cache[cache_key] = (resolved, stored_at)
+                _dns_cache.move_to_end(cache_key)
             _dns_pending.pop(pending_key, None)
             pending.set()
     return resolved
@@ -578,6 +655,7 @@ def create_connection(address: tuple[str, int], timeout: float = 20, device: str
 
 
 def _create_connection(address: tuple[str, int], timeout: float, device: str, ipv4_only: bool = False) -> socket.socket:
+    device = resolve_device(device, strict=True)
     host, port = address
     resolved_ip = resolve_dns_over_tun0(host, device=device, ipv4_only=ipv4_only)
     if not resolved_ip:
@@ -592,6 +670,8 @@ def _create_connection(address: tuple[str, int], timeout: float, device: str, ip
         try:
             sock = socket.socket(af, socktype, proto)
             sock.settimeout(timeout)
+            if not hasattr(socket, "SO_BINDTODEVICE"):
+                raise OSError("[错误代码 3006] [ERR_PROXY_BIND_TUN_UNSUPPORTED] 当前系统不支持 SO_BINDTODEVICE，拒绝经默认网络出站。")
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode("utf-8"))
             sock.connect(sa)
             return sock
@@ -611,65 +691,139 @@ def _create_connection(address: tuple[str, int], timeout: float, device: str, ip
 RELAY_HIGH_WATER = parse_positive_int(os.environ.get("LOCAL_PROXY_RELAY_BUFFER"), 262144)
 RELAY_IDLE_TIMEOUT = parse_positive_int(os.environ.get("LOCAL_PROXY_RELAY_TIMEOUT"), 300)
 
-def relay(left: socket.socket, right: socket.socket) -> None:
+def _sync_selector_registration(
+    selector: selectors.BaseSelector,
+    sock: socket.socket,
+    desired_mask: int,
+    registered: dict[socket.socket, int],
+) -> None:
+    current = registered.get(sock, 0)
+    if desired_mask == current:
+        return
+    if current == 0 and desired_mask != 0:
+        selector.register(sock, desired_mask)
+        registered[sock] = desired_mask
+    elif desired_mask == 0 and current != 0:
+        try:
+            selector.unregister(sock)
+        except (KeyError, ValueError, OSError):
+            pass
+        registered.pop(sock, None)
+    else:
+        selector.modify(sock, desired_mask)
+        registered[sock] = desired_mask
+
+
+def relay(
+    left: socket.socket,
+    right: socket.socket,
+    *,
+    idle_timeout: float | None = None,
+    high_water: int | None = None,
+    selector_factory: Any = selectors.DefaultSelector,
+    reason_key: str = "relay",
+) -> str:
+    """使用 selectors (Linux epoll) 双向转发，规避 select 1024 FD 上限并完整处理半关闭与背压。"""
+    timeout = RELAY_IDLE_TIMEOUT if idle_timeout is None else max(0.05, float(idle_timeout))
+    water = RELAY_HIGH_WATER if high_water is None else max(4096, int(high_water))
     left.setblocking(False)
     right.setblocking(False)
     peer = {left: right, right: left}
     out_buf: dict[socket.socket, bytearray] = {left: bytearray(), right: bytearray()}
     read_open = {left: True, right: True}
     write_shutdown = {left: False, right: False}
+    registered: dict[socket.socket, int] = {}
+    close_reason = "eof"
 
-    while True:
-        rlist = [s for s in (left, right) if read_open[s] and len(out_buf[peer[s]]) < RELAY_HIGH_WATER]
-        wlist = [s for s in (left, right) if out_buf[s]]
-        if not rlist and not wlist:
-            return
-        try:
-            readable, writable, errored = select.select(rlist, wlist, (left, right), RELAY_IDLE_TIMEOUT)
-        except (OSError, ValueError):
-            return
-        if errored:
-            return
-        if not readable and not writable:
-            return
-
-        for source in readable:
-            try:
-                data = source.recv(65536)
-            except (BlockingIOError, InterruptedError):
-                continue
-            except OSError:
-                return
-            if not data:
-                read_open[source] = False
-            else:
-                out_buf[peer[source]].extend(data)
-
-        for target in writable:
-            if not out_buf[target]:
-                continue
-            try:
-                sent = target.send(out_buf[target])
-            except (BlockingIOError, InterruptedError):
-                continue
-            except OSError:
-                return
-            if sent:
-                del out_buf[target][:sent]
-
-        # 单方向 EOF 且其数据已全部转发后，向对端 shutdown 写入以传播半关闭
-        for s in (left, right):
-            if not read_open[s] and not out_buf[peer[s]] and not write_shutdown[peer[s]]:
+    selector = selector_factory()
+    try:
+        while True:
+            for s in (left, right):
+                mask = 0
+                if read_open[s] and len(out_buf[peer[s]]) < water:
+                    mask |= selectors.EVENT_READ
+                if out_buf[s]:
+                    mask |= selectors.EVENT_WRITE
                 try:
-                    peer[s].shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-                write_shutdown[peer[s]] = True
+                    _sync_selector_registration(selector, s, mask, registered)
+                except (OSError, ValueError) as exc:
+                    close_reason = f"register_error:{type(exc).__name__}"
+                    diagnostic(f"relay-reg:{reason_key}", f"[代理转发异常] reason={close_reason}")
+                    return close_reason
 
-        left_to_right_done = not read_open[left] and not out_buf[right]
-        right_to_left_done = not read_open[right] and not out_buf[left]
-        if left_to_right_done and right_to_left_done:
-            return
+            if not registered:
+                return close_reason
+
+            try:
+                events = selector.select(timeout)
+            except InterruptedError:
+                continue
+            except (OSError, ValueError) as exc:
+                close_reason = f"select_error:{type(exc).__name__}"
+                diagnostic(f"relay-sel:{reason_key}", f"[代理转发异常] reason={close_reason}")
+                return close_reason
+
+            if not events:
+                close_reason = "idle_timeout"
+                diagnostic(f"relay-idle:{reason_key}", f"[代理转发超时] reason=idle_timeout timeout={timeout}s")
+                return close_reason
+
+            for key, mask in events:
+                sock = key.fileobj
+                if mask & selectors.EVENT_READ:
+                    try:
+                        data = sock.recv(65536)
+                    except (BlockingIOError, InterruptedError):
+                        pass
+                    except OSError as exc:
+                        close_reason = f"recv_error:{getattr(exc, 'errno', type(exc).__name__)}"
+                        return close_reason
+                    else:
+                        if not data:
+                            read_open[sock] = False
+                        else:
+                            out_buf[peer[sock]].extend(data)
+
+                if mask & selectors.EVENT_WRITE:
+                    buf = out_buf[sock]
+                    if buf:
+                        try:
+                            sent = sock.send(buf)
+                        except (BlockingIOError, InterruptedError):
+                            pass
+                        except OSError as exc:
+                            close_reason = f"send_error:{getattr(exc, 'errno', type(exc).__name__)}"
+                            return close_reason
+                        else:
+                            if sent > 0:
+                                del buf[:sent]
+                            elif sent == 0:
+                                close_reason = "send_zero"
+                                return close_reason
+
+            # 单方向 EOF 且其数据已全部转发后，向对端 shutdown 写入以传播半关闭
+            for s in (left, right):
+                if not read_open[s] and not out_buf[peer[s]] and not write_shutdown[peer[s]]:
+                    try:
+                        peer[s].shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    write_shutdown[peer[s]] = True
+
+            left_to_right_done = not read_open[left] and not out_buf[right]
+            right_to_left_done = not read_open[right] and not out_buf[left]
+            if left_to_right_done and right_to_left_done:
+                return close_reason
+    finally:
+        for s in list(registered):
+            try:
+                selector.unregister(s)
+            except (KeyError, ValueError, OSError):
+                pass
+        try:
+            selector.close()
+        except Exception:
+            pass
 
 def socks5_client(client: socket.socket, first_byte: bytes, device: str = "tun0") -> None:
     upstream = None
@@ -848,9 +1002,10 @@ def start_proxy_client_thread(
 
     def run_client() -> None:
         try:
+            resolved_dev = resolve_device(device)
             if registry is not None:
                 registry.add(client)
-            proxy_client(client, address, resolve_device(device))
+            proxy_client(client, address, resolved_dev)
         except Exception as exc:
             diagnostic(f"proxy-client:{listener_key}",
                        f"[代理处理失败] listener={listener_key} stage={type(exc).__name__}")
@@ -876,7 +1031,7 @@ def start_proxy_client_thread(
     return True
 
 
-def start_proxy_server(host: str, port: int, device: Any = "tun0", stop_event: threading.Event | None = None, registry: ConnRegistry | None = None, capacity: ProxyCapacity | None = None) -> None:
+def start_proxy_server(host: str, port: int, device: Any = "tun0", stop_event: threading.Event | None = None, registry: ConnRegistry | None = None, capacity: ProxyCapacity | None = None, ready_event: threading.Event | None = None) -> None:
     is_ipv6 = ":" in host or host == ""
     af = socket.AF_INET6 if is_ipv6 else socket.AF_INET
     server = None
@@ -938,6 +1093,8 @@ def start_proxy_server(host: str, port: int, device: Any = "tun0", stop_event: t
     capacity = capacity or proxy_capacity
     listener_key = f"{host}:{port}"
     capacity.register_listener(listener_key)
+    if ready_event is not None:
+        ready_event.set()
     print(f"[代理容量] listener={listener_key} {capacity.snapshot()}", flush=True)
     while True:
         if stop_event is not None and stop_event.is_set():
@@ -945,7 +1102,11 @@ def start_proxy_server(host: str, port: int, device: Any = "tun0", stop_event: t
                 server.close()
             except OSError:
                 pass
-            print(f"[代理网关] 已停止监听 {host}:{port} ({resolve_device(device)})", flush=True)
+            try:
+                dev_label = resolve_device(device)
+            except OSError:
+                dev_label = "unbound"
+            print(f"[代理网关] 已停止监听 {host}:{port} ({dev_label})", flush=True)
             capacity.unregister_listener(listener_key)
             return
         try:

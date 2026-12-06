@@ -193,6 +193,8 @@ type Orchestrator struct {
 	locks                  operationLocks
 	protocolTransaction    protocolTransactionClient
 	mutationLeaseRenewWait func(context.Context, time.Duration) bool
+	syncMu                 sync.Mutex
+	syncState              runtimeSyncState
 }
 
 // SetCapacity updates only the Gateway-side admission limits. The egress

@@ -2,6 +2,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 
 import { apiFetch, setUnauthorizedHandler, type SessionPayload } from '../api/client'
 import LoginView from '../views/LoginView.vue'
+import MonitorView from '../views/MonitorView.vue'
 import VpnPoolView from '../views/VpnPoolView.vue'
 import SocksPoolView from '../views/SocksPoolView.vue'
 import SettingsView from '../views/SettingsView.vue'
@@ -12,6 +13,7 @@ const router = createRouter({
   routes: [
     { path: '/', name: 'vpn-pool', component: VpnPoolView },
     { path: '/socks5h', name: 'socks-pool', component: SocksPoolView },
+    { path: '/monitor', name: 'monitor', component: MonitorView },
     { path: '/settings', name: 'settings', component: SettingsView },
     { path: '/settings/3x-ui', name: 'settings-3x-ui', component: XUISettingsView },
     { path: '/login', name: 'login', component: LoginView },

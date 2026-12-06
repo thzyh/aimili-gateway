@@ -132,6 +132,7 @@ class DedicatedStandbyTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(manager, "dedicated_standbys", {index: standby}))
             stack.enter_context(mock.patch.object(manager, "dedicated_standby_resources", {}))
             stack.enter_context(mock.patch.object(manager, "_healthy_dedicated_standby_index", return_value=index))
+            stack.enter_context(mock.patch.object(manager, "check_slot_egress", return_value=(True, "198.51.100.88")))
             for name in ["stop_process", "cleanup_policy_routing", "ensure_slot_proxy",
                          "set_slot_pin", "set_slot_country", "set_slot_type", "write_slots_state",
                          "write_dedicated_standby_state", "log_to_json"]:

@@ -98,6 +98,22 @@ export type UpdateState = 'pending' | 'downloading' | 'validating' | 'switching'
 export interface UpdateVersionPayload { kind: UpdateKind; version: string; compatible: boolean; reasonCode?: string; component?: string; upgradePath?: string; requiresUpdaterUpgrade?: boolean }
 export interface UpdateSummaryPayload { enabled: boolean; project?: boolean; activeRunId?: string; currentGateway: string; currentUi?: string; catalogStatus?: 'ready' | 'stale' | 'not_checked'; catalogLatest?: string; available: UpdateVersionPayload[] }
 export interface UpdateResultPayload { runId: string; kind: UpdateKind; version?: string; state: UpdateState; errorCode?: string; upgradePath?: string; phase?: string; percent?: number; action?: 'check' | 'apply' }
+export interface LayerHealthPayload { status: string; summary: string; detail?: string }
+export interface HostResourceMetricsPayload {
+  memoryTotalBytes: number; memoryAvailableBytes: number; swapTotalBytes: number; swapUsedBytes: number
+  cpuCount: number; load1: number; conntrackCount: number; conntrackMax: number
+  fdCount: number; fdLimit: number; diskTotalBytes: number; diskFreeBytes: number; available: boolean
+}
+export interface RuntimeEventPayload { timestamp: string; target: string; phase: string; message: string; severity: string }
+export interface SyncStatusPayload {
+  lastSyncedAt?: string; lastSyncError?: string; pendingSubscriptionSync: boolean
+  subscriptionSyncError?: string; syncFailureCount: number; recentEvents?: RuntimeEventPayload[]
+}
+export interface SystemMonitorPayload {
+  sampledAt: string; version: string; layers: Record<string, LayerHealthPayload>
+  exits: { activeTotal: number; activeReady: number; activeDegraded: number; standbyTotal: number; standbyReady: number; standbyManual: number; poolCandidates: number }
+  resources: HostResourceMetricsPayload; sync?: SyncStatusPayload; events: RuntimeEventPayload[]
+}
 
 export function idempotencyHeaders(): HeadersInit {
   const random = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`

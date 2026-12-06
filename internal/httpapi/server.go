@@ -98,6 +98,7 @@ type server struct {
 	idempotencyMu       sync.Mutex
 	idempotency         map[string]cachedResponse
 	idempotencyRequests map[string]string
+	idempotencyTimes    map[string]time.Time
 }
 
 func NewServer(dependencies Dependencies) http.Handler {
@@ -133,6 +134,7 @@ func NewServer(dependencies Dependencies) http.Handler {
 		updates:             dependencies.Updates,
 		idempotency:         make(map[string]cachedResponse),
 		idempotencyRequests: make(map[string]string),
+		idempotencyTimes:    make(map[string]time.Time),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/auth/options", server.handleAuthOptions)
@@ -180,6 +182,7 @@ func NewServer(dependencies Dependencies) http.Handler {
 	mux.HandleFunc("POST /api/v1/settings/3x-ui/repair", server.handleRepairXUISettings)
 	mux.HandleFunc("POST /api/v1/backends/aimilivpn/login", server.handleAimiliBackendLogin)
 	mux.HandleFunc("POST /api/v1/backends/3x-ui/login", server.handleXUIBackendLogin)
+	mux.HandleFunc("GET /api/v1/system/monitor", server.handleSystemMonitor)
 	mux.HandleFunc("GET /api/v1/system/updates", server.handleListUpdates)
 	mux.HandleFunc("POST /api/v1/system/updates/check", server.handleCheckUpdates)
 	mux.HandleFunc("POST /api/v1/system/updates/{kind}/{version}/apply", server.handleApplyUpdate)

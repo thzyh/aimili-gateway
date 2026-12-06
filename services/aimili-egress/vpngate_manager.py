@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import collections
 import csv
 import functools
 import hmac
@@ -2232,7 +2233,7 @@ def get_openvpn_version() -> float:
     _openvpn_version = 2.4
     return _openvpn_version
 
-def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0", extra_args: list[str] | None = None) -> list[str]:
+def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0", extra_args: list[str] | None = None, *, keep_alive: bool = False) -> list[str]:
     command = split_openvpn_command()
     command.extend(
         [
@@ -2271,6 +2272,7 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0", ext
     if os.path.exists("/etc/ssl/certs"):
         command.extend(["--capath", "/etc/ssl/certs"])
 
+    content = ""
     try:
         content = Path(config_file).read_text(encoding="utf-8", errors="replace")
         if vpn_utils.is_config_tcp(content):
@@ -2286,6 +2288,13 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0", ext
                     command.append(auth_file)
     except Exception:
         pass
+
+    if keep_alive:
+        lower_cfg = content.lower()
+        if not re.search(r"(?m)^\s*persist-tun\b", lower_cfg):
+            command.append("--persist-tun")
+        if not re.search(r"(?m)^\s*(keepalive|ping-restart)\b", lower_cfg):
+            command.extend(["--keepalive", "10", "45"])
 
     if route_nopull:
         command.append("--route-nopull")
@@ -2451,7 +2460,7 @@ def run_openvpn_until_ready(config_file: str, keep_alive: bool, route_nopull: bo
     dns_owner = _begin_openvpn_dns_lifecycle(dev)
     try:
         process = subprocess.Popen(
-            openvpn_command(config_file, route_nopull, dev, extra_args),
+            openvpn_command(config_file, route_nopull, dev, extra_args, keep_alive=keep_alive),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -2587,12 +2596,19 @@ def _candidate_dial_failure_code(openvpn_message: str) -> str:
     return ""
 
 
+def _delete_policy_rules(table_str: str, max_attempts: int = 8) -> None:
+    for _ in range(max_attempts):
+        try:
+            res = subprocess.run(["ip", "rule", "del", "table", table_str], capture_output=True, timeout=2)
+            if res.returncode != 0:
+                break
+        except Exception:
+            break
+
+
 def setup_policy_routing(interface: str = "tun0", table: int = 100) -> bool:
     table_str = str(table)
-    try:
-        subprocess.run(["ip", "rule", "del", "table", table_str], capture_output=True, timeout=2)
-    except Exception:
-        pass
+    _delete_policy_rules(table_str)
     try:
         subprocess.run(["ip", "route", "flush", "table", table_str], capture_output=True, timeout=2)
     except Exception:
@@ -2624,7 +2640,7 @@ def setup_policy_routing(interface: str = "tun0", table: int = 100) -> bool:
 def cleanup_policy_routing(table: int = 100) -> None:
     table_str = str(table)
     try:
-        subprocess.run(["ip", "rule", "del", "table", table_str], capture_output=True, timeout=2)
+        _delete_policy_rules(table_str)
         subprocess.run(["ip", "route", "flush", "table", table_str], capture_output=True, timeout=2)
         print(f"[policy_routing] Cleared policy routing table {table_str}", flush=True)
     except Exception:
@@ -3143,6 +3159,9 @@ def check_interface_exit_ip(interface: str, timeout: int = 6) -> tuple[bool, str
                     "curl",
                     "--silent",
                     "--show-error",
+                    "--noproxy",
+                    "*",
+                    "--ipv4",
                     "--interface",
                     interface,
                     url,
@@ -4399,10 +4418,8 @@ def connect_node(node_id: str) -> str:
         ui_cfg["connection_enabled"] = True
         if ui_cfg.get("routing_mode") == "fixed_ip":
             ui_cfg["fixed_node_id"] = node_id
-        auth_file = DATA_DIR / "ui_auth.json"
         with lock:
-            DATA_DIR.mkdir(exist_ok=True, parents=True)
-            auth_file.write_text(json.dumps(ui_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            _write_ui_config_atomic(ui_cfg)
 
         set_state(active_node_latency="清理连接", last_check_message="正在关闭与清理旧的 VPN 连接及网卡...")
         stop_active_openvpn()
@@ -5502,15 +5519,21 @@ def get_paused_slots() -> set[int]:
     cfg = load_ui_config()
     return set(_normalize_index_list(cfg.get("exit_slot_paused")))
 
+def _write_ui_config_atomic(cfg: dict[str, Any]) -> None:
+    DATA_DIR.mkdir(exist_ok=True, parents=True)
+    auth_file = DATA_DIR / "ui_auth.json"
+    tmp_file = DATA_DIR / "ui_auth.json.tmp"
+    tmp_file.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_file, auth_file)
+
+
 def _save_slot_lists(cfg: dict[str, Any], active: list[int] | None = None, paused: set[int] | None = None) -> None:
     if active is not None:
         cfg["exit_slot_active"] = active
         cfg["exit_slot_count"] = len(active)  # 兼容旧字段/显示
     if paused is not None:
         cfg["exit_slot_paused"] = sorted(paused)
-    auth_file = DATA_DIR / "ui_auth.json"
-    DATA_DIR.mkdir(exist_ok=True, parents=True)
-    auth_file.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_ui_config_atomic(cfg)
 
 def get_exit_slot_config() -> dict[str, Any]:
     cfg = load_ui_config()
@@ -5690,8 +5713,7 @@ def set_slot_type(i: int, proxy_type: Any) -> dict[str, str]:
         else:
             type_map.pop(str(i), None)
         cfg["exit_slot_type_map"] = type_map
-        DATA_DIR.mkdir(exist_ok=True, parents=True)
-        auth_file.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        _write_ui_config_atomic(cfg)
     return get_slot_type_map()
 
 def get_slot_isp_map() -> dict[str, str]:
@@ -5719,8 +5741,7 @@ def set_slot_isp(i: int, isp: Any) -> dict[str, str]:
             m_.pop(str(i), None)
         cfg["exit_slot_isp_map"] = m_
         try:
-            DATA_DIR.mkdir(exist_ok=True, parents=True)
-            auth_file.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            _write_ui_config_atomic(cfg)
         except Exception as e:
             print(f"[多出口] 保存槽位 ISP 失败: {e}", flush=True)
     return get_slot_isp_map()
@@ -5746,8 +5767,7 @@ def set_slot_pin(i: int, node_id: Any) -> dict[str, str]:
             pm.pop(str(i), None)
         cfg["exit_slot_pin_map"] = pm
         try:
-            DATA_DIR.mkdir(exist_ok=True, parents=True)
-            auth_file.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            _write_ui_config_atomic(cfg)
         except Exception as e:
             print(f"[多出口] 保存槽位锁定失败: {e}", flush=True)
     return get_slot_pin_map()
@@ -5766,8 +5786,7 @@ def set_slot_country(i: int, country: Any) -> dict[str, str]:
             cmap.pop(str(i), None)  # 留空 = 跟随全局
         cfg["exit_slot_country_map"] = cmap
         try:
-            DATA_DIR.mkdir(exist_ok=True, parents=True)
-            auth_file.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            _write_ui_config_atomic(cfg)
         except Exception as e:
             print(f"[多出口] 保存槽位地区失败: {e}", flush=True)
     return get_slot_country_map()
@@ -5895,7 +5914,10 @@ def select_slot_nodes(
     now = time.time()
     used_ids = set(used_ids) | main_reserved_candidate_ids()
     used_ips = candidate_ip_identities(used_ids)
-    bad = {nid for nid, until in slot_bad_nodes.items() if until > now}
+    for expired_id in [nid for nid, until in list(slot_bad_nodes.items()) if until <= now]:
+        slot_bad_nodes.pop(expired_id, None)
+    shared_cooldowns = egress_repair_store.active_cooldowns()
+    bad = {nid for nid, until in slot_bad_nodes.items() if until > now} | set(shared_cooldowns)
     pool: list[dict[str, Any]] = []
     for n in read_nodes():
         if n.get("id") in used_ids or n.get("id") in bad:
@@ -5973,7 +5995,7 @@ def select_dedicated_standby_candidates(index: int, *, include_bad: bool = False
     used = reserved_slot_candidate_ids() | main_reserved_candidate_ids() | dedicated_standby_candidate_ids()
     used_ips = candidate_ip_identities(used)
     now = time.time()
-    cooldowns = egress_repair_store.get(f"standby:{index}").get("cooldowns", {})
+    cooldowns = egress_repair_store.active_cooldowns(f"standby:{index}")
     candidates = [
         node for node in read_nodes()
         if str(node.get("id") or "") not in used
@@ -5984,19 +6006,49 @@ def select_dedicated_standby_candidates(index: int, *, include_bad: bool = False
     return recovery_policy.rank_candidates(candidates, country, _recovery_settings(), now)
 
 
-def ensure_dedicated_standby_proxy(index: int) -> None:
+def _standby_proxy_bound_device(index: int) -> str:
     with dedicated_standby_lock:
-        if index in dedicated_standby_proxy_stops:
+        runtime = dedicated_standbys.get(index) or {}
+        dev = str(runtime.get("device") or "")
+        if dev:
+            return dev
+        override = str(dedicated_standby_resources.get(index, {}).get("device") or "")
+    return override or f"tun{STANDBY_DEV_BASE + index}"
+
+
+def ensure_dedicated_standby_proxy(index: int, *, force_restart: bool = False) -> None:
+    previous_stop = None
+    previous_registry = None
+    with dedicated_standby_lock:
+        existing_stop = dedicated_standby_proxy_stops.get(index)
+        if existing_stop is not None and not existing_stop.is_set() and not force_restart:
             return
+        if force_restart:
+            previous_stop = dedicated_standby_proxy_stops.pop(index, None)
+            previous_registry = dedicated_standby_proxy_registries.pop(index, None)
         stop_event = threading.Event()
         registry = proxy_server.ConnRegistry()
         dedicated_standby_proxy_stops[index] = stop_event
         dedicated_standby_proxy_registries[index] = registry
+    if previous_registry is not None:
+        previous_registry.close_all()
+    if previous_stop is not None:
+        previous_stop.set()
+        time.sleep(0.25)
+    ready_event = threading.Event()
     threading.Thread(
         target=proxy_server.start_proxy_server,
-        args=(SLOT_PROXY_HOST, standby_port(index), standby_device(index), stop_event, registry),
+        args=(
+            SLOT_PROXY_HOST,
+            standby_port(index),
+            lambda idx=index: _standby_proxy_bound_device(idx),
+            stop_event,
+            registry,
+        ),
+        kwargs={"ready_event": ready_event},
         daemon=True,
     ).start()
+    ready_event.wait(timeout=3.0)
 
 
 def tear_down_dedicated_standby(
@@ -6048,13 +6100,77 @@ def bring_up_dedicated_standby(index: int, node: dict[str, Any]) -> bool:
         release_candidate_reservation(node_id)
 
 
+def _allocate_free_tunnel_resource(preferred_device: str, preferred_table: int) -> tuple[str, int]:
+    """分配不与任意活跃主连接/出口位/专属备用冲突的独立 TUN 与路由表。"""
+    active_devices = _active_tunnel_devices()
+    active_tables: set[int] = set()
+    with lock:
+        if active_openvpn_process is not None and active_openvpn_process.poll() is None:
+            active_tables.add(int(active_openvpn_table or 100))
+    with exit_slots_lock:
+        for slot in exit_slots.values():
+            proc = slot.get("process")
+            if proc is not None and proc.poll() is None:
+                tbl = parse_int(slot.get("table"))
+                if tbl:
+                    active_tables.add(tbl)
+    with dedicated_standby_lock:
+        for rt in dedicated_standbys.values():
+            proc = rt.get("process")
+            if proc is not None and proc.poll() is None:
+                tbl = parse_int(rt.get("table"))
+                if tbl:
+                    active_tables.add(tbl)
+
+    device = preferred_device
+    if not device or device in active_devices:
+        for offset in range(MAX_EXIT_SLOTS + DEDICATED_STANDBY_MAX + 24):
+            cand = f"tun{STANDBY_DEV_BASE + offset}"
+            if cand not in active_devices:
+                device = cand
+                break
+    table = preferred_table
+    if not table or table in active_tables:
+        for offset in range(MAX_EXIT_SLOTS + DEDICATED_STANDBY_MAX + 24):
+            cand = STANDBY_TABLE_BASE + offset
+            if cand not in active_tables:
+                table = cand
+                break
+    return device, table
+
+
+def _cleanup_staged_tunnel(process: Any, table: int, config_path: Path | str | None) -> None:
+    if process is not None:
+        stop_process(process)
+    if table:
+        cleanup_policy_routing(table)
+    if config_path:
+        try:
+            Path(str(config_path)).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _bring_up_reserved_dedicated_standby(
     index: int, node: dict[str, Any], node_id: str
 ) -> bool:
-    tear_down_dedicated_standby(index)
-    standby_dev, standby_route_table = _prepare_standby_resource(index)
-    _reap_stale_standby_process(index, standby_dev)
-    config_path = standby_config_path(index)
+    with dedicated_standby_lock:
+        old_runtime = dict(dedicated_standbys.get(index) or {})
+        old_resource = dict(dedicated_standby_resources.get(index) or {})
+    old_proc = old_runtime.get("process")
+    has_healthy_old = bool(
+        old_proc is not None and old_proc.poll() is None and old_runtime.get("egress_ok")
+    )
+
+    if has_healthy_old:
+        standby_dev, standby_route_table = _allocate_free_tunnel_resource("", 0)
+        config_path = CONFIG_DIR / f".standby_{index}_mbb_{int(time.time() * 1000)}.ovpn"
+    else:
+        tear_down_dedicated_standby(index)
+        standby_dev, standby_route_table = _prepare_standby_resource(index)
+        _reap_stale_standby_process(index, standby_dev)
+        config_path = standby_config_path(index)
+
     try:
         CONFIG_DIR.mkdir(exist_ok=True, parents=True)
         config_path.write_text(str(node.get("config_text") or ""), encoding="utf-8")
@@ -6066,6 +6182,10 @@ def _bring_up_reserved_dedicated_standby(
     if repair_started:
         remaining = min(remaining, max(1, int(settings["recoveryBudgetSeconds"] - (time.time() - float(repair_started)))))
         if remaining <= 0:
+            try:
+                config_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             return False
     ok, message, process = run_openvpn_until_ready(
         str(config_path),
@@ -6086,42 +6206,79 @@ def _bring_up_reserved_dedicated_standby(
             mark_candidate_unavailable(node_id, failure_code)
         return False
     if not setup_policy_routing(standby_dev, standby_route_table):
-        stop_process(process)
-        cleanup_policy_routing(standby_route_table)
+        _cleanup_staged_tunnel(process, standby_route_table, config_path)
         return False
+
+    # 先建后拆模式下先在隔离隧道接口验证真实出口，未通过绝不触碰原健康热备
+    if has_healthy_old:
+        iface_ok, _iface_ip = check_interface_exit_ip(standby_dev, timeout=6)
+        if not iface_ok:
+            mark_candidate_unavailable(node_id, "candidate_egress_failed")
+            _cleanup_staged_tunnel(process, standby_route_table, config_path)
+            return False
+
+    new_runtime = {
+        "index": index,
+        "device": standby_dev,
+        "table": standby_route_table,
+        "port": standby_port(index),
+        "node_id": node_id,
+        "country": str(node.get("country") or ""),
+        "country_short": str(node.get("country_short") or "").upper(),
+        "proxy_type": normalize_proxy_type(node.get("ip_type")),
+        "candidate_ip": str(node.get("ip") or node.get("remote_host") or ""),
+        "latency_ms": recovery_policy.node_latency_ms(node, 0.0) if recovery_policy.node_latency_ms(node, -1.0) > 0 else 0,
+        "process": process,
+        "config_path": str(config_path),
+        "status": "checking",
+        "egress_ok": False,
+        "exit_ip": "",
+        "checked_at": 0.0,
+    }
     with dedicated_standby_lock:
-        dedicated_standbys[index] = {
-            "index": index,
-            "device": standby_dev,
-            "table": standby_route_table,
-            "port": standby_port(index),
-            "node_id": node_id,
-            "country": str(node.get("country") or ""),
-            "country_short": str(node.get("country_short") or "").upper(),
-            "proxy_type": normalize_proxy_type(node.get("ip_type")),
-            "candidate_ip": str(node.get("ip") or node.get("remote_host") or ""),
-            "process": process,
-            "config_path": str(config_path),
-            "status": "checking",
-            "egress_ok": False,
-            "exit_ip": "",
-            "checked_at": 0.0,
-        }
+        dedicated_standbys[index] = new_runtime
+        dedicated_standby_resources[index] = {"device": standby_dev, "table": standby_route_table}
+
     ensure_dedicated_standby_proxy(index)
-    time.sleep(0.1)
+    t0 = time.monotonic()
     egress_ok, exit_ip = check_slot_egress(standby_port(index))
+    probe_ms = max(1, int((time.monotonic() - t0) * 1000))
     checked_at = time.time()
+    if not egress_ok:
+        mark_candidate_unavailable(node_id, "candidate_egress_failed")
+        if has_healthy_old:
+            with dedicated_standby_lock:
+                dedicated_standbys[index] = old_runtime
+                if old_resource:
+                    dedicated_standby_resources[index] = old_resource
+                else:
+                    dedicated_standby_resources[index] = {
+                        "device": str(old_runtime.get("device") or standby_device(index)),
+                        "table": parse_int(old_runtime.get("table")) or standby_table(index),
+                    }
+            _cleanup_staged_tunnel(process, standby_route_table, config_path)
+            write_dedicated_standby_state()
+        else:
+            tear_down_dedicated_standby(index)
+        return False
+
     with dedicated_standby_lock:
         runtime = dedicated_standbys.get(index)
         if runtime is not None:
-            runtime["egress_ok"] = egress_ok
-            runtime["exit_ip"] = exit_ip if egress_ok else ""
+            runtime["egress_ok"] = True
+            runtime["exit_ip"] = exit_ip
             runtime["checked_at"] = checked_at
-            runtime["status"] = "ready" if egress_ok else "failed"
-    if not egress_ok:
-        mark_candidate_unavailable(node_id, "candidate_egress_failed")
-        tear_down_dedicated_standby(index)
-        return False
+            runtime["status"] = "ready"
+            if not runtime.get("latency_ms"):
+                runtime["latency_ms"] = probe_ms
+
+    if has_healthy_old:
+        _cleanup_staged_tunnel(
+            old_runtime.get("process"),
+            parse_int(old_runtime.get("table")) or 0,
+            old_runtime.get("config_path"),
+        )
+
     dedicated_standby_fail_counts[index] = 0
     egress_repair_store.mark_healthy(f"standby:{index}", node_id)
     write_dedicated_standby_state()
@@ -6273,17 +6430,72 @@ def assign_dedicated_standby(index: int, candidate_id: str) -> dict[str, Any]:
 
 recovery_workers_lock = threading.Lock()
 recovery_workers: set[int] = set()
+standby_health_workers: set[int] = set()
 standby_last_health_check: dict[int, float] = {}
+RECENT_RECOVERY_EVENTS: collections.deque[dict[str, Any]] = collections.deque(maxlen=200)
+_recovery_events_lock = threading.Lock()
+_alert_webhook_lock = threading.Lock()
+_alert_webhook_last_sent: dict[str, float] = {}
+ALERT_PHASES = frozenset({"manual_required", "failure_confirmed", "standby_promoted", "resource_pressure"})
+
+
+def _dispatch_alert_webhook(event: dict[str, Any]) -> None:
+    url = str(os.environ.get("AIMILI_ALERT_WEBHOOK_URL") or "").strip()
+    if not url or event.get("phase") not in ALERT_PHASES:
+        return
+    dedupe_key = f"{event.get('target')}:{event.get('phase')}:{event.get('reason', '')}"
+    now = time.time()
+    with _alert_webhook_lock:
+        if now - _alert_webhook_last_sent.get(dedupe_key, 0.0) < 300.0:
+            return
+        _alert_webhook_last_sent[dedupe_key] = now
+        if len(_alert_webhook_last_sent) > 256:
+            cutoff = now - 600.0
+            for k in [key for key, ts in list(_alert_webhook_last_sent.items()) if ts < cutoff]:
+                _alert_webhook_last_sent.pop(k, None)
+
+    def _send() -> None:
+        try:
+            body = json.dumps(event, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json", "User-Agent": "aimili-egress/1"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5):
+                pass
+        except Exception:
+            pass
+
+    threading.Thread(target=_send, daemon=True).start()
+
+
+def recent_recovery_events(limit: int = 80) -> list[dict[str, Any]]:
+    cap = max(1, min(200, int(limit or 80)))
+    with _recovery_events_lock:
+        items = list(RECENT_RECOVERY_EVENTS)
+    return list(reversed(items[-cap:]))
 
 
 def recovery_event(target: str, phase: str, **fields: Any) -> None:
     # 只允许结构化的非敏感字段，绝不串入 OpenVPN 配置或异常原文。
     allowed = {key: value for key, value in fields.items()
                if key in {"country", "proxy_type", "attempt", "reason", "next_attempt_at", "elapsed_seconds"}}
+    payload = dict(
+        timestamp=time.time(),
+        target=target,
+        phase=phase,
+        ip_quality_status="not_implemented",
+        **allowed,
+    )
+    with _recovery_events_lock:
+        RECENT_RECOVERY_EVENTS.append(payload)
     log_to_json("INFO", "Recovery", json.dumps(
-        dict(target=target, phase=phase, ip_quality_status="not_implemented", **allowed),
+        {k: v for k, v in payload.items() if k != "timestamp"},
         ensure_ascii=False,
     ))
+    _dispatch_alert_webhook(payload)
 
 
 def _standby_enabled(config: dict) -> bool:
@@ -6410,33 +6622,68 @@ def maintain_dedicated_standbys_once() -> None:
     # 正在故障的出口优先补齐，空闲热备之后处理。
     configs.sort(key=lambda row: (egress_repair_store.get(row["target"]).get("status") != "waiting_standby",
                                   standby_last_health_check.get(row["index"], 0), row["index"]))
-    def worker(config: dict) -> None:
+    def dial_worker(config: dict) -> None:
         try:
             _maintain_standby(config)
         finally:
             with recovery_workers_lock:
                 recovery_workers.discard(config["index"])
+
+    def health_worker(config: dict) -> None:
+        try:
+            _maintain_standby(config)
+        finally:
+            with recovery_workers_lock:
+                standby_health_workers.discard(config["index"])
+
+    settings = _recovery_settings()
+    now = time.time()
     for config in configs:
         index = config["index"]
         with recovery_workers_lock:
-            if index in recovery_workers or len(recovery_workers) >= _recovery_settings()["maxConcurrentDials"]:
+            if index in recovery_workers or index in standby_health_workers:
                 continue
             repair = egress_repair_store.get(f"standby:{index}")
             if repair.get("status") == "manual_required":
-                _resume_waiting_target(config)
-                continue
-            if repair.get("next_attempt_at", 0) > time.time():
+                if repair.get("error_code") == "recovery_budget_exhausted":
+                    facts = capacity.read_host_facts()
+                    if facts.memory_available_bytes >= 96 * 1024 * 1024 and egress_repair_store.reevaluate_budget_exhausted(
+                        f"standby:{index}",
+                        cooldown_seconds=settings["recoveryBudgetSeconds"],
+                    ):
+                        recovery_event(config["target"], "budget_reevaluated", reason="recovery_budget_exhausted")
+                        repair = egress_repair_store.get(f"standby:{index}")
+                    else:
+                        _resume_waiting_target(config)
+                        continue
+                else:
+                    _resume_waiting_target(config)
+                    continue
+            if repair.get("next_attempt_at", 0) > now:
                 continue
             with dedicated_standby_lock:
                 runtime = dedicated_standbys.get(index, {})
                 process = runtime.get("process")
                 alive = process is not None and process.poll() is None
-            if alive and time.time() - standby_last_health_check.get(index, 0) < _recovery_settings()["standbyIntervalSeconds"]:
-                _resume_waiting_target(config)
+            if alive:
+                if now - standby_last_health_check.get(index, 0) < settings["standbyIntervalSeconds"]:
+                    _resume_waiting_target(config)
+                    continue
+                # 轻量健康检查独立于慢拨号并发上限，避免单次 25s 拨号阻塞全部健康备用巡检
+                if len(standby_health_workers) >= 2:
+                    continue
+                standby_health_workers.add(index)
+                try:
+                    threading.Thread(target=health_worker, args=(config,), daemon=True).start()
+                except Exception:
+                    standby_health_workers.discard(index)
+                    raise
+                continue
+            if len(recovery_workers) >= settings["maxConcurrentDials"]:
                 continue
             recovery_workers.add(index)
             try:
-                threading.Thread(target=worker, args=(config,), daemon=True).start()
+                threading.Thread(target=dial_worker, args=(config,), daemon=True).start()
             except Exception:
                 recovery_workers.discard(index)
                 raise
@@ -6534,67 +6781,134 @@ def release_unhealthy_target_standbys(target: str) -> None:
 
 
 def promote_dedicated_standby_to_slot(slot: int) -> bool:
-    index = _healthy_dedicated_standby_index(f"slot:{slot}")
-    if index is None:
-        return False
-    operation_lock = standby_operation_lock(index)
-    if not operation_lock.acquire(blocking=False):
+    slot_lock = slot_operation_lock(slot)
+    if not slot_lock.acquire(blocking=False):
         return False
     try:
-        with exit_slots_lock:
-            previous_target = dict(exit_slots.get(slot) or {})
-        released_device = str(previous_target.get("device") or slot_device(slot))
-        released_table = parse_int(previous_target.get("table")) or slot_table(slot)
-        runtime = tear_down_dedicated_standby(index, keep_tunnel=True, wait_for_proxy=False)
-        process = runtime.get("process")
-        if process is None or process.poll() is not None:
+        index = _healthy_dedicated_standby_index(f"slot:{slot}")
+        if index is None:
             return False
-        tear_down_slot(slot, stop_proxy=False)
-        runtime["config_path"] = detach_promoted_standby_config(index, runtime, f"slot-{slot}")
-        with dedicated_standby_lock:
-            dedicated_standby_resources[index] = {
-                "device": released_device,
-                "table": released_table,
-            }
-        with exit_slots_lock:
-            exit_slots[slot] = {
-                "slot": slot,
-                "device": runtime.get("device"),
-                "table": runtime.get("table"),
-                "port": slot_port(slot),
-                "node_id": runtime.get("node_id"),
-                "country": runtime.get("country"),
-                "country_short": runtime.get("country_short"),
-                "ip": runtime.get("candidate_ip"),
-                "ip_type": runtime.get("proxy_type"),
-                "location": "",
-                "owner": "",
-                "latency_ms": 0,
-                "process": process,
-                "status": "up",
-                "since": time.time(),
-                "message": "已切换到专属备用",
-                "config_path": runtime.get("config_path"),
-                "egress_ok": True,
-                "exit_ip": runtime.get("exit_ip"),
-                "egress_checked_at": time.time(),
-            }
-        ensure_slot_proxy(slot, str(runtime.get("device") or ""))
-        node_id = str(runtime.get("node_id") or "")
-        country = str(runtime.get("country_short") or "")
-        proxy_type = str(runtime.get("proxy_type") or "")
-        set_slot_pin(slot, "")
-        set_slot_country(slot, country)
-        set_slot_type(slot, proxy_type)
-        egress_repair_store.mark_healthy(f"slot:{slot}", node_id)
-        egress_repair_store.clear(f"standby:{index}")
-        write_slots_state()
-        write_dedicated_standby_state()
-        threading.Thread(target=maintain_dedicated_standbys_once, daemon=True).start()
-        log_to_json("INFO", "Standby", f"出口位 {slot} 已提升专属备用 {index + 1}")
-        return True
+        operation_lock = standby_operation_lock(index)
+        if not operation_lock.acquire(blocking=False):
+            return False
+        try:
+            with exit_slots_lock:
+                previous_target = dict(exit_slots.get(slot) or {})
+                desired_country = str(
+                    previous_target.get("desired_country")
+                    or per_slot_country(slot)
+                    or previous_target.get("country_short")
+                    or ""
+                ).strip().upper()
+                desired_proxy_type = normalize_proxy_type(
+                    previous_target.get("desired_proxy_type")
+                    or per_slot_type(slot)
+                    or previous_target.get("ip_type")
+                )
+            released_device = str(previous_target.get("device") or slot_device(slot))
+            released_table = parse_int(previous_target.get("table")) or slot_table(slot)
+            runtime = tear_down_dedicated_standby(index, keep_tunnel=True, wait_for_proxy=False)
+            process = runtime.get("process")
+            if process is None or process.poll() is not None:
+                return False
+            tear_down_slot(slot, stop_proxy=False)
+            runtime["config_path"] = detach_promoted_standby_config(index, runtime, f"slot-{slot}")
+            with dedicated_standby_lock:
+                dedicated_standby_resources[index] = {
+                    "device": released_device,
+                    "table": released_table,
+                }
+            running_country = str(runtime.get("country_short") or "").strip().upper()
+            running_proxy_type = normalize_proxy_type(runtime.get("proxy_type"))
+            fallback_reasons: list[str] = []
+            if desired_country and running_country and desired_country != running_country:
+                fallback_reasons.append("cross_country_fallback")
+            if desired_proxy_type == "residential" and running_proxy_type and running_proxy_type != "residential":
+                fallback_reasons.append("datacenter_fallback")
+            fallback_active = bool(fallback_reasons)
+            now = time.time()
+            promoted_device = str(runtime.get("device") or "")
+            with exit_slots_lock:
+                exit_slots[slot] = {
+                    "slot": slot,
+                    "device": promoted_device,
+                    "table": runtime.get("table"),
+                    "port": slot_port(slot),
+                    "node_id": runtime.get("node_id"),
+                    "country": runtime.get("country"),
+                    "country_short": running_country,
+                    "ip": runtime.get("candidate_ip"),
+                    "ip_type": runtime.get("proxy_type"),
+                    "desired_country": desired_country or running_country,
+                    "desired_proxy_type": desired_proxy_type or running_proxy_type,
+                    "fallback_active": fallback_active,
+                    "fallback_reason": ",".join(fallback_reasons),
+                    "fallback_since": now if fallback_active else 0.0,
+                    "location": "",
+                    "owner": "",
+                    "latency_ms": parse_int(runtime.get("latency_ms")) or 0,
+                    "process": process,
+                    "status": "checking",
+                    "since": now,
+                    "message": "正在验证已切换的专属备用链路",
+                    "config_path": runtime.get("config_path"),
+                    "egress_ok": False,
+                    "exit_ip": "",
+                    "egress_checked_at": 0.0,
+                }
+            ensure_slot_proxy(slot, promoted_device)
+            # 必须实测正式槽位 SOCKS 链路通过后才能标记健康与更新真实延迟
+            ok, exit_ip, measured_ms = False, "", 0
+            for attempt in range(3):
+                t0 = time.monotonic()
+                ok, exit_ip = check_slot_egress(slot_port(slot))
+                if ok:
+                    measured_ms = max(1, int((time.monotonic() - t0) * 1000))
+                    break
+                if attempt < 2:
+                    time.sleep(0.5)
+            if not ok:
+                log_to_json(
+                    "WARNING",
+                    "Standby",
+                    f"出口位 {slot} 提升专属备用 {index + 1} 后 SOCKS 实测失败，回收本次提升",
+                )
+                tear_down_slot(slot, stop_proxy=False)
+                egress_repair_store.clear(f"standby:{index}")
+                write_slots_state()
+                write_dedicated_standby_state()
+                return False
+
+            final_latency = parse_int(runtime.get("latency_ms")) or measured_ms
+            with exit_slots_lock:
+                current_slot = exit_slots.get(slot)
+                if current_slot is not None:
+                    current_slot.update({
+                        "status": "up",
+                        "egress_ok": True,
+                        "exit_ip": exit_ip or str(runtime.get("exit_ip") or ""),
+                        "latency_ms": final_latency,
+                        "egress_checked_at": time.time(),
+                        "message": "已切换到专属备用（降级兜底中）" if fallback_active else "已切换到专属备用",
+                    })
+            node_id = str(runtime.get("node_id") or "")
+            set_slot_pin(slot, "")
+            # 仅在用户未配置期望策略时才写入；兜底降级时保留用户原始期望国家与类型
+            if not desired_country and running_country:
+                set_slot_country(slot, running_country)
+            if not desired_proxy_type and running_proxy_type:
+                set_slot_type(slot, running_proxy_type)
+            egress_repair_store.mark_healthy(f"slot:{slot}", node_id)
+            egress_repair_store.clear(f"standby:{index}")
+            write_slots_state()
+            write_dedicated_standby_state()
+            threading.Thread(target=maintain_dedicated_standbys_once, daemon=True).start()
+            log_to_json("INFO", "Standby", f"出口位 {slot} 已提升专属备用 {index + 1}")
+            return True
+        finally:
+            operation_lock.release()
     finally:
-        operation_lock.release()
+        slot_lock.release()
 
 
 def promote_dedicated_standby_to_main() -> bool:
@@ -6674,12 +6988,28 @@ def promote_dedicated_standby_to_main() -> bool:
     finally:
         operation_lock.release()
 
-def ensure_slot_proxy(i: int, device: str | None = None) -> None:
+def _slot_proxy_bound_device(i: int) -> str:
+    with exit_slots_lock:
+        bound = str(exit_slot_proxy_devices.get(i) or "")
+        if bound:
+            return bound
+        slot = exit_slots.get(i) or {}
+        return str(slot.get("device") or slot_device(i))
+
+
+def ensure_slot_proxy(i: int, device: str | None = None, *, force_restart: bool = False) -> None:
     selected_device = str(device or runtime_slot_device(i))
     previous_stop = None
     previous_registry = None
     with exit_slots_lock:
-        if i in exit_slot_proxy_stops and exit_slot_proxy_devices.get(i) == selected_device:
+        existing_stop = exit_slot_proxy_stops.get(i)
+        if existing_stop is not None and not existing_stop.is_set() and not force_restart:
+            previous_dev = exit_slot_proxy_devices.get(i)
+            exit_slot_proxy_devices[i] = selected_device
+            if previous_dev != selected_device:
+                registry = exit_slot_proxy_registries.get(i)
+                if registry is not None:
+                    registry.advance_generation()
             return
         previous_stop = exit_slot_proxy_stops.pop(i, None)
         previous_registry = exit_slot_proxy_registries.pop(i, None)
@@ -6688,18 +7018,27 @@ def ensure_slot_proxy(i: int, device: str | None = None) -> None:
         previous_registry.close_all()
     if previous_stop is not None:
         previous_stop.set()
-        time.sleep(1.05)
+        time.sleep(0.25)
     with exit_slots_lock:
         stop_ev = threading.Event()
         registry = proxy_server.ConnRegistry()
         exit_slot_proxy_stops[i] = stop_ev
         exit_slot_proxy_registries[i] = registry
         exit_slot_proxy_devices[i] = selected_device
+    ready_event = threading.Event()
     threading.Thread(
         target=proxy_server.start_proxy_server,
-        args=(SLOT_PROXY_HOST, slot_port(i), selected_device, stop_ev, registry),
+        args=(
+            SLOT_PROXY_HOST,
+            slot_port(i),
+            lambda slot_idx=i: _slot_proxy_bound_device(slot_idx),
+            stop_ev,
+            registry,
+        ),
+        kwargs={"ready_event": ready_event},
         daemon=True,
     ).start()
+    ready_event.wait(timeout=3.0)
 
 def bring_up_slot(i: int, node: dict[str, Any]) -> bool:
     main_assignment_thread.slot_candidate_failure_code = ""
@@ -7024,6 +7363,144 @@ def switch_slot_node(i: int, lock_timeout: float = 0) -> dict[str, Any]:
     finally:
         operation_lock.release()
 
+def _replace_healthy_slot_make_before_break(
+    i: int,
+    node: dict[str, Any],
+    node_id: str,
+    old_slot: dict[str, Any],
+) -> dict[str, Any]:
+    """先建后拆替换健康普通出口：新候选全链路验证通过前绝不中断旧出口。"""
+    main_assignment_thread.slot_candidate_failure_code = ""
+    facts = capacity.read_host_facts()
+    if facts.memory_available_bytes < 96 * 1024 * 1024:
+        recovery_event(f"slot:{i}", "resource_pressure", reason="mbb_deferred_low_memory")
+        return {
+            "ok": False,
+            "error_code": "resource_pressure",
+            "error": "可用内存不足，已推迟先建后拆替换以保护当前健康出口",
+            "preserved_previous": True,
+        }
+    used = main_reserved_candidate_ids() | reserved_slot_candidate_ids(exclude_slot=i)
+    if not reserve_candidate(node_id, used):
+        return {"ok": False, "error_code": "candidate_in_use", "preserved_previous": True}
+    temp_dev, temp_table = _allocate_free_tunnel_resource("", 0)
+    temp_cfg = CONFIG_DIR / f".slot_{i}_mbb_{int(time.time() * 1000)}.ovpn"
+    process = None
+    try:
+        try:
+            CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+            temp_cfg.write_text(str(node.get("config_text") or ""), encoding="utf-8")
+        except OSError as exc:
+            return {"ok": False, "error": f"写入临时配置失败: {exc}", "error_code": "assign_failed", "preserved_previous": True}
+
+        extra = ["--setenv", SLOT_PROCESS_MARKER, str(i)]
+        ok, message, process = run_openvpn_until_ready(
+            str(temp_cfg),
+            keep_alive=True,
+            route_nopull=True,
+            timeout=OPENVPN_TEST_TIMEOUT_SECONDS,
+            dev=temp_dev,
+            extra_args=extra,
+            report_status=False,
+        )
+        if not ok or process is None:
+            _cleanup_staged_tunnel(process, 0, temp_cfg)
+            failure_code = _candidate_dial_failure_code(message)
+            if failure_code and mark_candidate_unavailable(node_id, failure_code):
+                main_assignment_thread.slot_candidate_failure_code = failure_code
+            resp = _candidate_failure_response(failure_code, "assign_failed")
+            resp["preserved_previous"] = True
+            return resp
+
+        if not setup_policy_routing(temp_dev, temp_table):
+            _cleanup_staged_tunnel(process, temp_table, temp_cfg)
+            return {"ok": False, "error_code": "assign_failed", "preserved_previous": True}
+
+        iface_ok, iface_ip = check_interface_exit_ip(temp_dev, timeout=6)
+        if not iface_ok:
+            mark_candidate_unavailable(node_id, "candidate_egress_failed")
+            _cleanup_staged_tunnel(process, temp_table, temp_cfg)
+            resp = _candidate_failure_response("candidate_egress_failed", "assign_failed")
+            resp["preserved_previous"] = True
+            return resp
+
+        with exit_slots_lock:
+            registry = exit_slot_proxy_registries.get(i)
+            old_gen = registry.current_generation if registry is not None else 0
+            exit_slots[i] = {
+                "slot": i,
+                "device": temp_dev,
+                "table": temp_table,
+                "port": slot_port(i),
+                "node_id": node_id,
+                "country": node.get("country"),
+                "country_short": node.get("country_short"),
+                "ip": node.get("ip") or node.get("remote_host"),
+                "ip_type": node.get("ip_type"),
+                "desired_country": str(node.get("country_short") or "").upper(),
+                "desired_proxy_type": normalize_proxy_type(node.get("ip_type")),
+                "fallback_active": False,
+                "fallback_reason": "",
+                "fallback_since": 0.0,
+                "location": node.get("location"),
+                "owner": node.get("owner"),
+                "latency_ms": node.get("latency_ms"),
+                "process": process,
+                "status": "up",
+                "since": time.time(),
+                "message": "",
+                "config_path": str(temp_cfg),
+                "egress_ok": True,
+                "exit_ip": iface_ip,
+                "egress_checked_at": time.time(),
+            }
+
+        ensure_slot_proxy(i, temp_dev)
+        socks_ok, socks_ip = False, ""
+        measured_ms = 0
+        for attempt in range(2):
+            t0 = time.monotonic()
+            socks_ok, socks_ip = check_slot_egress(slot_port(i))
+            if socks_ok:
+                measured_ms = max(1, int((time.monotonic() - t0) * 1000))
+                break
+            if attempt == 0:
+                time.sleep(0.3)
+        if not socks_ok:
+            # 切回原健康出口，清理新临时隧道
+            with exit_slots_lock:
+                exit_slots[i] = old_slot
+            ensure_slot_proxy(i, str(old_slot.get("device") or slot_device(i)))
+            _cleanup_staged_tunnel(process, temp_table, temp_cfg)
+            mark_candidate_unavailable(node_id, "candidate_egress_failed")
+            resp = _candidate_failure_response("candidate_egress_failed", "assign_failed")
+            resp["preserved_previous"] = True
+            return resp
+
+        with exit_slots_lock:
+            cur = exit_slots.get(i)
+            if cur is not None:
+                cur["exit_ip"] = socks_ip or iface_ip
+                if not parse_int(cur.get("latency_ms")):
+                    cur["latency_ms"] = measured_ms
+
+        # 异步优雅排空旧代际连接后再回收旧隧道资源
+        def _drain_and_reap_old(reg=registry, gen=old_gen, old=old_slot) -> None:
+            if reg is not None:
+                reg.drain_generation(gen, timeout=15.0)
+            _cleanup_staged_tunnel(
+                old.get("process"),
+                parse_int(old.get("table")) or 0,
+                old.get("config_path"),
+            )
+
+        threading.Thread(target=_drain_and_reap_old, daemon=True).start()
+        log_to_json("INFO", "MultiExit", f"槽位 {i} 已通过先建后拆切换至 {node.get('country')} {node.get('ip')}")
+        return {"ok": True}
+    finally:
+        release_candidate_reservation(node_id)
+
+
 @_slot_mutation_guard({"ok": False, "error_code": "operation_busy"})
 def assign_node_to_slot(i: int, node_id: str) -> dict[str, Any]:
     """把指定节点(IP)分配到某个已存在的槽位并锁定，立即拨号。"""
@@ -7055,6 +7532,23 @@ def assign_node_to_slot(i: int, node_id: str) -> dict[str, Any]:
             _cfg = load_ui_config()
             _paused = get_paused_slots(); _paused.discard(i)
             _save_slot_lists(_cfg, paused=_paused)
+        with exit_slots_lock:
+            existing_slot = dict(exit_slots.get(i) or {})
+        existing_proc = existing_slot.get("process")
+        existing_healthy = bool(
+            existing_proc is not None
+            and existing_proc.poll() is None
+            and existing_slot.get("status") == "up"
+        )
+        if existing_healthy and str(existing_slot.get("node_id") or "") != node_id:
+            mbb_result = _replace_healthy_slot_make_before_break(i, node, node_id, existing_slot)
+            if mbb_result.get("ok"):
+                set_slot_pin(i, node_id)
+                egress_repair_store.mark_healthy(f"slot:{i}", node_id)
+                write_slots_state()
+                return {"ok": True, "slot": i, "ip": node.get("ip"), "country": node.get("country")}
+            return mbb_result
+
         set_slot_pin(i, node_id)
         tear_down_slot(i, stop_proxy=False)
         if bring_up_slot(i, node):
@@ -7203,6 +7697,11 @@ def managed_slot_snapshot(i: int) -> dict[str, Any]:
         "egress_ok": bool(slot.get("egress_ok")),
         "latency_ms": parse_int(slot.get("latency_ms")),
         "checked_at": slot.get("egress_checked_at") or 0,
+        "desired_country": str(slot.get("desired_country") or country).upper(),
+        "desired_proxy_type": str(slot.get("desired_proxy_type") or get_slot_type_map().get(str(i)) or normalize_proxy_type(slot.get("ip_type"))),
+        "fallback_active": bool(slot.get("fallback_active")),
+        "fallback_reason": str(slot.get("fallback_reason") or ""),
+        "fallback_since": float(slot.get("fallback_since") or 0),
         "repair_status": repair.get("status", ""),
         "auto_repair_attempted": int(repair.get("attempt_count") or 0) > 0,
         "last_error_code": repair.get("error_code", ""),
@@ -7264,7 +7763,7 @@ def assign_managed_slot(i: int, node_id: str, country: str = "", proxy_type: str
         set_slot_type(slot, old_type)
     else:
         set_slot_type(slot, "")
-    if previous_ready and old_node_id != node_id:
+    if previous_ready and old_node_id != node_id and not result.get("preserved_previous"):
         restored = assign_node_to_slot(slot, old_node_id)
         if not restored.get("ok"):
             return {
@@ -7376,9 +7875,27 @@ def check_managed_slot(i: int) -> dict[str, Any]:
     if tunnel_running:
         tunnel_egress_ok, _tunnel_exit_ip = check_interface_exit_ip(runtime_slot_device(i))
         if tunnel_egress_ok:
-            # Healthy TUN traffic does not prove the SOCKS path is healthy.
-            # Preserve identity, report the real failure, and let Gateway
-            # periodically revalidate the whole path before clearing it.
+            # 隧道本身健康但本地 SOCKS 转发异常：优先仅重建本地 SOCKS 监听并复测，避免误杀健康隧道
+            ensure_slot_proxy(i, runtime_slot_device(i), force_restart=True)
+            healed_ok, healed_ip = check_slot_egress(parse_int(snapshot.get("port")))
+            if healed_ok:
+                healed_at = time.time()
+                with exit_slots_lock:
+                    slot = exit_slots.get(i)
+                    if slot is not None:
+                        slot["egress_ok"] = True
+                        slot["exit_ip"] = healed_ip or str(slot.get("exit_ip") or "")
+                        slot["egress_checked_at"] = healed_at
+                write_slots_state()
+                if candidate_id:
+                    egress_repair_store.mark_healthy(f"slot:{i}", candidate_id)
+                recovery_event(f"slot:{i}", "socks_self_healed")
+                healed_snap = managed_slot_snapshot(i)
+                healed_snap["egress_ok"] = True
+                healed_snap["exit_ip"] = healed_ip
+                healed_snap["checked_at"] = healed_at
+                healed_snap["auto_repair_performed"] = False
+                return healed_snap
             return {
                 "ok": False,
                 "error_code": "egress_check_failed",
@@ -7489,7 +8006,9 @@ def repair_slot_once(i: int, failed_snapshot: dict[str, Any], *, _lock_held: boo
         failed_id = str(failed_snapshot.get("node_id") or "")
         country = str(failed_snapshot.get("country_short") or failed_snapshot.get("country") or per_slot_country(i) or "").upper()
         if failed_id:
-            slot_bad_nodes[failed_id] = time.time() + _recovery_settings()["candidateCooldownSeconds"]
+            cooldown_sec = _recovery_settings()["candidateCooldownSeconds"]
+            slot_bad_nodes[failed_id] = time.time() + cooldown_sec
+            egress_repair_store.cool_candidate(key, failed_id, cooldown_sec, scope="node_global", reason="slot_egress_failed")
             mark_candidate_unavailable(failed_id, "candidate_egress_failed")
         egress_repair_store.wait_for_standby(key, failed_id, country)
         if promote_dedicated_standby_to_slot(i):
@@ -7512,7 +8031,27 @@ def slot_egress_checker_loop() -> None:
             active = set(get_active_slots())
             paused = get_paused_slots()
             for i in sorted(active):
-                if i in paused or not slot_process_alive(i):
+                if i in paused:
+                    continue
+                if not slot_process_alive(i):
+                    with exit_slots_lock:
+                        s_dead = dict(exit_slots.get(i) or {})
+                    if s_dead.get("node_id") and s_dead.get("status") not in ("pending", "paused", "disconnected"):
+                        slot_egress_fail_counts[i] = 0
+                        with exit_slots_lock:
+                            if i in exit_slots:
+                                exit_slots[i]["egress_ok"] = False
+                                exit_slots[i]["exit_ip"] = ""
+                                exit_slots[i]["status"] = "down"
+                        snapshot = managed_slot_snapshot(i)
+                        recovery_event(f"slot:{i}", "failure_confirmed", reason="openvpn_process_exited")
+                        result = repair_slot_once(i, snapshot)
+                        if not result.get("ok"):
+                            log_to_json(
+                                "WARNING",
+                                "MultiExit",
+                                f"槽位 {i} 进程退出后自动修复暂未完成: {result.get('error_code') or 'unknown'}",
+                            )
                     continue
                 route_ok = ensure_policy_routing(runtime_slot_device(i), runtime_slot_table(i))
                 ok, ip = check_slot_egress(slot_port(i)) if route_ok else (False, "")

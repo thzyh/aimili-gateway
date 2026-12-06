@@ -37,6 +37,7 @@ type App struct {
 	closeErr  error
 	cancel    context.CancelFunc
 	driftDone <-chan struct{}
+	syncDone  <-chan struct{}
 }
 
 type initialReconciler interface {
@@ -142,7 +143,11 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	if runtime.accounts != nil {
 		driftDone = startAccountDriftChecks(appContext, runtime.accounts, accountCheckInitialDelay(), 6*time.Hour)
 	}
-	return &App{handler: mux, store: database, cancel: cancel, driftDone: driftDone}, nil
+	var syncDone <-chan struct{}
+	if runtime.proxy != nil {
+		syncDone = runtime.proxy.StartBackgroundSync(appContext, 30*time.Second)
+	}
+	return &App{handler: mux, store: database, cancel: cancel, driftDone: driftDone, syncDone: syncDone}, nil
 }
 
 func startInitialReconcile(ctx context.Context, reconciler initialReconciler) error {
@@ -384,6 +389,9 @@ func (a *App) Close() error {
 		}
 		if a.driftDone != nil {
 			<-a.driftDone
+		}
+		if a.syncDone != nil {
+			<-a.syncDone
 		}
 		if a.store != nil {
 			a.closeErr = a.store.Close()

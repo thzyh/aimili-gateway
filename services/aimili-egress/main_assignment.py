@@ -822,8 +822,22 @@ class MainAssignmentCoordinator:
 
     def _save_operation(self, operation: dict[str, Any], *, active: bool) -> None:
         stored = dict(operation)
-        self._state["operations"][stored["idempotency_hash"]] = stored
+        operations = self._state["operations"]
+        operations[stored["idempotency_hash"]] = stored
         self._state["active"] = stored if active else None
+        # 有界清理终态历史，防止长期运行后 main_assignment.json 无限膨胀（不注入额外字段以保持严格 schema 校验）
+        max_history = 50
+        if len(operations) > max_history:
+            active_hash = stored["idempotency_hash"] if active else ""
+            terminal = [
+                (key, float(op.get("created_at") or op.get("expires_at") or 0))
+                for key, op in operations.items()
+                if key != active_hash and op.get("state") in {"committed", "rolled_back", "failed", "expired"}
+            ]
+            terminal.sort(key=lambda item: item[1])
+            excess = len(operations) - max_history
+            for key, _ in terminal[:excess]:
+                operations.pop(key, None)
         self._write()
 
     def _find_operation(self, operation_id: str) -> dict[str, Any] | None:

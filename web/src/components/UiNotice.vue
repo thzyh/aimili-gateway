@@ -1,19 +1,127 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { UiNoticeData } from './errorMessages'
+import AppIcon, { type IconName } from './AppIcon.vue'
 
-defineProps<{ notice: UiNoticeData }>()
+const props = defineProps<{ notice: UiNoticeData }>()
 defineEmits<{ close: [] }>()
+
+const iconName = computed<IconName>(() => {
+  if (props.notice.kind === 'success') return 'check'
+  if (props.notice.kind === 'error') return 'alert'
+  if (props.notice.kind === 'progress') return 'refresh'
+  return 'activity'
+})
 </script>
 
 <template>
-  <section class="ui-notice" :data-notice-kind="notice.kind" :role="notice.kind === 'error' ? 'alert' : 'status'">
-    <span class="notice-marker" aria-hidden="true" />
-    <div><strong>{{ notice.title }}</strong><p v-if="notice.message">{{ notice.message }}</p></div>
-    <button type="button" aria-label="关闭提示" title="关闭提示" @click="$emit('close')">×</button>
+  <section
+    class="ui-notice"
+    :data-notice-kind="notice.kind"
+    :role="notice.kind === 'error' ? 'alert' : 'status'"
+  >
+    <span class="notice-icon" aria-hidden="true">
+      <AppIcon :name="iconName" :size="15" />
+    </span>
+    <div class="notice-body">
+      <strong>{{ notice.title }}</strong>
+      <p v-if="notice.message">{{ notice.message }}</p>
+    </div>
+    <button
+      type="button"
+      class="notice-close"
+      aria-label="关闭提示"
+      title="关闭提示"
+      @click="$emit('close')"
+    >
+      <AppIcon name="close" :size="15" />
+    </button>
   </section>
 </template>
 
 <style scoped>
-.ui-notice{display:grid;grid-template-columns:8px minmax(0,1fr) 32px;align-items:start;gap:10px;margin:0;padding:11px 12px;border:1px solid var(--border);border-radius:10px;background:var(--panel);font-size:13px}.notice-marker{width:8px;height:8px;margin-top:5px;border-radius:50%;background:var(--muted-text)}.ui-notice strong{display:block;color:var(--text);font-size:13px}.ui-notice p{margin:3px 0 0;color:var(--muted-text);line-height:1.45}.ui-notice button{width:32px;height:32px;margin:-6px -6px 0 0;padding:0;border:0;background:transparent;color:var(--muted-text);font-size:20px}.ui-notice[data-notice-kind=success]{border-color:#86efac;background:#f0fdf4}.ui-notice[data-notice-kind=success] .notice-marker{background:var(--healthy)}.ui-notice[data-notice-kind=error]{border-color:#fca5a5;background:#fef2f2}.ui-notice[data-notice-kind=error] .notice-marker{background:var(--danger)}.ui-notice[data-notice-kind=progress]{border-color:#93c5fd;background:#eff6ff}.ui-notice[data-notice-kind=progress] .notice-marker{background:var(--accent)}.ui-notice[data-notice-kind=info]{background:var(--subtle)}
-@media(prefers-color-scheme:dark){.ui-notice[data-notice-kind=success]{border-color:#166534;background:#122a1b}.ui-notice[data-notice-kind=error]{border-color:#991b1b;background:#321717}.ui-notice[data-notice-kind=progress]{border-color:#1d4ed8;background:#142447}}
+.ui-notice {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) 30px;
+  align-items: start;
+  gap: 10px;
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  font-size: 13px;
+  box-shadow: var(--shadow-soft);
+}
+
+.notice-icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--subtle);
+  color: var(--muted-text);
+}
+
+.notice-body strong {
+  display: block;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.notice-body p {
+  margin: 3px 0 0;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  font-size: 12px;
+}
+
+.notice-close {
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted-text);
+}
+
+.notice-close:hover:not(:disabled) {
+  background: var(--subtle);
+  color: var(--text);
+}
+
+.ui-notice[data-notice-kind="success"] {
+  border-color: color-mix(in srgb, var(--healthy) 40%, var(--border));
+  background: color-mix(in srgb, var(--healthy) 8%, var(--panel));
+}
+
+.ui-notice[data-notice-kind="success"] .notice-icon {
+  background: var(--healthy-soft);
+  color: var(--healthy);
+}
+
+.ui-notice[data-notice-kind="error"] {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--panel));
+}
+
+.ui-notice[data-notice-kind="error"] .notice-icon {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.ui-notice[data-notice-kind="progress"] {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--panel));
+}
+
+.ui-notice[data-notice-kind="progress"] .notice-icon {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
 </style>

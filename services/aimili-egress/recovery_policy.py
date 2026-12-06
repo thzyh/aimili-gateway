@@ -1,4 +1,4 @@
-"""专属备用的纯策略：参数、国家统计、优先级和有界退避。"""
+"""专属备用的纯策略：参数、国家统计、质量评分、优先级和有界退避。"""
 from __future__ import annotations
 import math
 
@@ -56,6 +56,85 @@ def number(value, default=0):
         return default
 
 
+def positive_latency(value, default: float = 999999.0) -> float:
+    """只接受严格大于 0 的有效延迟；0、缺失或非法值视为未知而非 0ms。"""
+    try:
+        result = float(value)
+        return result if math.isfinite(result) and result > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def node_latency_ms(node: dict, default: float = 999999.0) -> float:
+    egress = positive_latency(node.get('egress_latency_ms'), -1.0)
+    if egress > 0:
+        return egress
+    return positive_latency(node.get('latency_ms'), default)
+
+
+def node_quality_score(node: dict, now: float = 0.0, freshness: int = 120) -> dict:
+    """轻量可解释节点质量评分（0-100），稳定性与已知有效延迟权重高于单次噪声。"""
+    reasons: list[str] = []
+    successes = int(number(node.get('success_count'), 0))
+    failures = int(number(node.get('failure_count'), 0))
+    drops = int(number(node.get('drop_count'), 0))
+    # 贝叶斯平滑：无历史样本时给出中性基线，样本越多越接近真实成功率
+    smooth_rate = (successes + 2.0) / (successes + failures + 3.0)
+    reliability_pts = max(0.0, smooth_rate * 45.0 - min(15.0, drops * 4.0))
+    if failures > 0 or drops > 0:
+        reasons.append(f'history:{successes}ok/{failures}fail/{drops}drop')
+    elif successes > 0:
+        reasons.append(f'verified:{successes}ok')
+
+    latency = node_latency_ms(node, -1.0)
+    if latency <= 0:
+        latency_pts = 2.0
+        reasons.append('latency:unknown')
+    elif latency < 150:
+        latency_pts = 25.0
+        reasons.append('latency:fast')
+    elif latency < 400:
+        latency_pts = 21.0
+        reasons.append('latency:good')
+    elif latency < 800:
+        latency_pts = 16.0
+        reasons.append('latency:fair')
+    elif latency < 1500:
+        latency_pts = 10.0
+        reasons.append('latency:slow')
+    else:
+        latency_pts = 5.0
+        reasons.append('latency:high')
+
+    ip_type = str(node.get('ip_type') or '').lower()
+    if ip_type in ('residential', 'mobile'):
+        ip_pts = 15.0
+        reasons.append(f'ip:{ip_type}')
+    elif ip_type in ('hosting', 'datacenter', 'proxy'):
+        ip_pts = 7.0
+        reasons.append('ip:datacenter')
+    else:
+        ip_pts = 0.0
+        reasons.append('ip:unknown')
+
+    checked = number(node.get('probed_at'), 0.0)
+    if now > 0 and checked > 0 and 0 <= now - checked <= freshness:
+        fresh_pts = 10.0
+        reasons.append('fresh:recent')
+    elif now > 0 and checked > 0 and 0 <= now - checked <= max(freshness * 5, 600):
+        fresh_pts = 6.0
+    else:
+        fresh_pts = 2.0
+
+    uptime_pts = min(5.0, number(node.get('uptime_seconds'), 0.0) / 3600.0)
+    total = round(max(0.0, min(100.0, reliability_pts + latency_pts + ip_pts + fresh_pts + uptime_pts)), 1)
+    return {
+        'score': total,
+        'latency_ms': round(latency, 1) if latency > 0 else None,
+        'reasons': reasons,
+    }
+
+
 def country_statistics(nodes: list[dict], now: float, freshness: int) -> list[dict]:
     countries = {}
     seen = set()
@@ -89,12 +168,21 @@ def rank_candidates(nodes: list[dict], country: str, settings: dict, now: float)
     stats = country_statistics(eligible, now, settings['freshnessSeconds'])
     country_rank = {row['code']: i + 1 for i, row in enumerate(stats)}
     country_rank[country] = 0
-    return sorted(eligible, key=lambda n: (
-        country_rank.get(n.get('country_short'), len(stats) + 1),
-        0 if residential(n) else 1,
-        number(n.get('egress_latency_ms') or n.get('latency_ms'), 999999),
-        str(n.get('id') or ''),
-    ))
+    freshness = settings['freshnessSeconds']
+
+    def sort_key(n: dict):
+        quality = node_quality_score(n, now, freshness)
+        # 以 5 分为分桶，确保稳定性与有效延迟显著压过 0ms 未知或高失败率节点，同时保留同档延迟/ID 稳定性
+        quality_bucket = int(quality['score'] // 5)
+        return (
+            country_rank.get(n.get('country_short'), len(stats) + 1),
+            0 if residential(n) else 1,
+            -quality_bucket,
+            node_latency_ms(n, 999999.0),
+            str(n.get('id') or ''),
+        )
+
+    return sorted(eligible, key=sort_key)
 
 
 def failed_round(state: dict, now: float, settings: dict, reason: str) -> dict:

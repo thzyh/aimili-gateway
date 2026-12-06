@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 
-import { apiFetch, type AuthOptionsPayload } from '../api/client'
+import { APIError, apiFetch, type AuthOptionsPayload } from '../api/client'
+import AppIcon, { type IconName } from '../components/AppIcon.vue'
+import { useTheme } from '../composables/useTheme'
 
 const router = useRouter()
+const { preference, cycleTheme } = useTheme()
+
 const username = ref('')
 const password = ref('')
 const totp = ref('')
@@ -13,13 +17,31 @@ const submitting = ref(false)
 const optionsLoaded = ref(false)
 const totpRequired = ref(false)
 
+const themeIcon = computed<IconName>(() => {
+  if (preference.value === 'light') return 'sun'
+  if (preference.value === 'dark') return 'moon'
+  return 'monitor'
+})
+
+function safeRedirectTarget(): string {
+  const queryRedirect = router?.currentRoute?.value?.query?.redirect
+  const searchRedirect = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('redirect') : null
+  const raw = queryRedirect ?? searchRedirect
+  const candidate = Array.isArray(raw) ? raw[0] : raw
+  if (typeof candidate !== 'string') return '/'
+  if (!candidate.startsWith('/') || candidate.startsWith('//') || candidate.startsWith('/login')) {
+    return '/'
+  }
+  return candidate
+}
+
 onMounted(async () => {
   try {
     const options = await apiFetch<AuthOptionsPayload>('/api/v1/auth/options')
     totpRequired.value = options.totpRequired
     optionsLoaded.value = true
   } catch {
-    errorMessage.value = '暂时无法获取登录方式，请稍后重试。'
+    errorMessage.value = '暂时无法获取登录方式，请检查网关连接后稍后重试。'
   }
 })
 
@@ -41,11 +63,21 @@ async function submit(): Promise<void> {
       method: 'POST',
       body: JSON.stringify(credentials),
     })
-    await router.push('/')
-  } catch {
-    errorMessage.value = totpRequired.value
-      ? '登录失败，请检查账户、密码或动态验证码。'
-      : '登录失败，请检查账户或密码。'
+    await router.push(safeRedirectTarget())
+  } catch (error) {
+    if (error instanceof APIError) {
+      if (error.status === 429) {
+        errorMessage.value = '登录尝试过于频繁，已被临时限流，请稍后再试。'
+      } else if (error.status >= 500) {
+        errorMessage.value = '后端认证服务暂时异常，请稍后重试。'
+      } else {
+        errorMessage.value = totpRequired.value
+          ? '登录失败，请检查账户、密码或动态验证码。'
+          : '登录失败，请检查账户或密码。'
+      }
+    } else {
+      errorMessage.value = '网络连接失败，无法访问 Aimili Gateway 控制面。'
+    }
   } finally {
     password.value = ''
     totp.value = ''
@@ -57,9 +89,14 @@ async function submit(): Promise<void> {
 <template>
   <main class="login-shell">
     <section class="login-panel" aria-labelledby="login-title">
-      <p class="eyebrow">Aimili Gateway</p>
-      <h1 id="login-title">统一控制台</h1>
-      <p class="intro">使用 Gateway 管理员账户登录。专家模式仍会使用 3x-ui 自己的账户。</p>
+      <div class="login-brand">
+        <span class="brand-mark">A</span>
+        <div>
+          <p class="eyebrow">AIMILI GATEWAY</p>
+          <h1 id="login-title">统一控制台</h1>
+        </div>
+      </div>
+      <p class="intro">使用 Gateway 管理员账户登录。认证凭据仅通过安全会话提交，绝不保存在浏览器本地存储中。</p>
       <form @submit.prevent="submit">
         <label>
           用户名
@@ -71,56 +108,143 @@ async function submit(): Promise<void> {
         </label>
         <label v-if="totpRequired">
           动态验证码
-          <input v-model="totp" name="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required />
+          <input
+            v-model="totp"
+            name="totp"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            maxlength="6"
+            pattern="[0-9]{6}"
+            required
+          />
         </label>
         <p v-if="errorMessage" class="form-error" role="alert">{{ errorMessage }}</p>
-        <button type="submit" :disabled="submitting || !optionsLoaded">{{ submitting ? '正在登录…' : '登录' }}</button>
+        <button type="submit" class="submit-btn" :disabled="submitting || !optionsLoaded">
+          {{ submitting ? '正在登录…' : '登录' }}
+        </button>
       </form>
     </section>
+
+    <button
+      data-theme-toggle
+      type="button"
+      class="ghost-button login-theme"
+      aria-label="切换明暗主题"
+      @click="cycleTheme"
+    >
+      <AppIcon :name="themeIcon" :size="16" />
+    </button>
   </main>
 </template>
 
 <style scoped>
 .login-shell {
+  position: relative;
   min-height: 100vh;
   display: grid;
   place-items: center;
-  padding: 1.5rem;
+  padding: 24px;
+  background:
+    radial-gradient(circle at top right, color-mix(in srgb, var(--accent) 12%, transparent), transparent 45%),
+    var(--bg);
+}
+
+.login-theme {
+  position: fixed;
+  top: 18px;
+  right: 18px;
+  width: 36px;
+  height: 36px;
+  padding: 0;
 }
 
 .login-panel {
-  width: min(100%, 28rem);
-  padding: clamp(1.5rem, 5vw, 2.5rem);
+  width: min(100%, 420px);
+  padding: clamp(24px, 5vw, 36px);
   border: 1px solid var(--border);
-  border-radius: 1.25rem;
+  border-radius: var(--radius-lg);
   background: var(--panel);
   box-shadow: var(--shadow);
 }
 
-.eyebrow {
-  margin: 0 0 0.5rem;
-  color: var(--accent);
-  font-size: 0.8rem;
-  font-weight: 800;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
+.login-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
 }
 
-h1 { margin: 0; }
-.intro { color: var(--muted-text); line-height: 1.6; }
-form { display: grid; gap: 1rem; margin-top: 1.5rem; }
-label { display: grid; gap: 0.45rem; font-weight: 650; }
+.brand-mark {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 70%, #0ea5e9));
+  color: #ffffff;
+  font-size: 18px;
+  font-weight: 850;
+}
+
+.eyebrow {
+  margin: 0 0 3px;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+}
+
+h1 {
+  margin: 0;
+  font-size: 22px;
+  letter-spacing: -0.02em;
+}
+
+.intro {
+  margin: 0;
+  color: var(--muted-text);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+form {
+  display: grid;
+  gap: 14px;
+  margin-top: 22px;
+}
+
+label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
 input {
   width: 100%;
-  box-sizing: border-box;
-  padding: 0.75rem 0.85rem;
+  height: 42px;
+  padding: 0 12px;
   border: 1px solid var(--border);
-  border-radius: 0.65rem;
+  border-radius: var(--radius-sm);
   background: var(--input);
-  color: inherit;
+  color: var(--text);
   font: inherit;
 }
-input:focus { outline: 3px solid var(--focus); border-color: var(--accent); }
-button { width: 100%; }
-.form-error { margin: 0; color: var(--unavailable); }
+
+.submit-btn {
+  width: 100%;
+  min-height: 42px;
+  margin-top: 4px;
+  font-size: 14px;
+}
+
+.form-error {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 600;
+}
 </style>

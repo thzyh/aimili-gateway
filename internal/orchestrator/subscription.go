@@ -331,6 +331,18 @@ func (o *Orchestrator) ReplaceCandidate(ctx context.Context, candidateID, target
 	if candidate == nil {
 		return domain.ProxyGroup{}, &Error{Code: "not_found"}
 	}
+	if candidateExitIP := strings.TrimSpace(candidate.ExitIP); candidateExitIP != "" {
+		if existingGroups, listErr := o.store.ListProxyGroups(ctx); listErr == nil {
+			for _, other := range existingGroups {
+				if other.ID == group.ID || other.Status != domain.ProxyGroupReady {
+					continue
+				}
+				if strings.TrimSpace(other.ExitIP) == candidateExitIP {
+					return domain.ProxyGroup{}, &Error{Code: "candidate_in_use"}
+				}
+			}
+		}
+	}
 	assigned, err := assigner.AssignSlotNode(ctx, group.AimiliSlot, aimili.AssignSlotRequest{CandidateID: candidate.ID, Country: candidate.CountryCode, ProxyType: candidate.ProxyType})
 	if err == nil {
 		assigned, err = o.waitForSlot(ctx, group.AimiliSlot)
@@ -548,6 +560,9 @@ func (o *Orchestrator) repairMainCandidate(ctx context.Context, manager mainAssi
 		checked.ProxyType != normalizedMainProxyType(pending.ProxyType) {
 		return domain.ProxyGroup{}, &Error{Code: "conflict"}
 	}
+	if err := o.store.SaveMainEgress(ctx, checked); err != nil {
+		return domain.ProxyGroup{}, &Error{Code: "storage_failed"}
+	}
 	if pending.State != "committed" {
 		committed, commitErr := commitMainAssignmentIdempotently(ctx, manager, operationID)
 		if commitErr != nil || committed.State != "committed" {
@@ -557,11 +572,13 @@ func (o *Orchestrator) repairMainCandidate(ctx context.Context, manager mainAssi
 			return domain.ProxyGroup{}, operationError(commitErr)
 		}
 	}
-	if err := o.store.SaveMainEgress(ctx, checked); err != nil {
-		return domain.ProxyGroup{}, &Error{Code: "storage_failed"}
-	}
+	// 主连接数据面已提交生效，后续订阅别名刷新属于可重试元数据同步；
+	// 失败时绝不回滚已提交事务，而是标记为待后台退避重试。
 	if err := o.refreshDynamicSubscription(ctx); err != nil {
-		return o.rollbackMainCandidate(ctx, manager, operationID, err)
+		o.markSubscriptionSyncPending(err)
+		log.Printf("post-commit main subscription refresh deferred for retry: code=%s", errorCode(err))
+	} else {
+		o.clearSubscriptionSyncPending()
 	}
 	return mainEgressGroup(checked), nil
 }

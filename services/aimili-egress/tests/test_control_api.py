@@ -259,6 +259,7 @@ class ControlAPITests(unittest.TestCase):
                 "standbys.retry",
                 "recovery.read",
                 "recovery.update",
+                "events.read",
                 "main.read",
                 "main.assignment.read",
                 "main.assign",

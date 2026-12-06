@@ -385,7 +385,7 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
     now = time.time()
 
     for node in nodes:
-        ip = node.get("ip") or node.get("remote_host")
+        ip = node.get("exit_ip") or node.get("ip") or node.get("remote_host")
         if not ip:
             continue
         if ip in cache and now - cache[ip].get("cached_at", 0) < 7 * 24 * 3600:
@@ -396,6 +396,9 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
             node["location"] = cached.get("location", "")
             node["ip_type"] = cached.get("ip_type", "")
             node["quality"] = cached.get("quality", "")
+            node["ip_info_source"] = "exit_ip" if node.get("exit_ip") else "entry_ip"
+            node["ip_info_confidence"] = "high" if node.get("exit_ip") else "entry_only"
+            node["ip_info_updated_at"] = cached.get("cached_at", 0)
         else:
             if ip not in ips_to_query:
                 ips_to_query.append(ip)
@@ -468,7 +471,7 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
 
     # 4. Enrich nodes with newly queried info
     for node in nodes:
-        ip = node.get("ip") or node.get("remote_host")
+        ip = node.get("exit_ip") or node.get("ip") or node.get("remote_host")
         if ip in new_entries:
             cached = new_entries[ip]
             node["owner"] = cached.get("owner", "")
@@ -477,6 +480,9 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
             node["location"] = cached.get("location", "")
             node["ip_type"] = cached.get("ip_type", "")
             node["quality"] = cached.get("quality", "")
+            node["ip_info_source"] = "exit_ip" if node.get("exit_ip") else "entry_ip"
+            node["ip_info_confidence"] = "high" if node.get("exit_ip") else "entry_only"
+            node["ip_info_updated_at"] = cached.get("cached_at", now)
 
 
 def diagnose_api_failure(api_url: str = "https://www.vpngate.net/api/iphone/") -> tuple[int, str]:

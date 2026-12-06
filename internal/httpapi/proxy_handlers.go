@@ -234,6 +234,9 @@ func (s *server) handleReplaceProxyGroup(response http.ResponseWriter, request *
 	}
 	group, err := s.proxyManager.ReplaceCandidate(operationContext, request.PathValue("id"), strings.TrimSpace(input.TargetGroupID))
 	if err != nil {
+		if persistentOperationID != "" {
+			_ = s.store.FailEgressOperation(request.Context(), persistentOperationID, proxyErrorCode(err), s.now().UTC())
+		}
 		writeProxyError(response, err)
 		return
 	}
@@ -794,6 +797,41 @@ func (s *server) authorizeSessionMutation(response http.ResponseWriter, request 
 	}
 	return session, true
 }
+const (
+	idempotencyCacheTTL = 10 * time.Minute
+	idempotencyCacheMax = 1024
+)
+
+func (s *server) pruneIdempotencyLocked(now time.Time) {
+	if s.idempotencyTimes == nil {
+		s.idempotencyTimes = make(map[string]time.Time)
+	}
+	cutoff := now.Add(-idempotencyCacheTTL)
+	for k, ts := range s.idempotencyTimes {
+		if ts.Before(cutoff) {
+			delete(s.idempotencyTimes, k)
+			delete(s.idempotencyRequests, k)
+			delete(s.idempotency, k)
+		}
+	}
+	for len(s.idempotencyTimes) >= idempotencyCacheMax {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, ts := range s.idempotencyTimes {
+			if oldestKey == "" || ts.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = ts
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.idempotencyTimes, oldestKey)
+		delete(s.idempotencyRequests, oldestKey)
+		delete(s.idempotency, oldestKey)
+	}
+}
+
 func (s *server) idempotencyKey(response http.ResponseWriter, request *http.Request, session requestSession, requestValues ...any) (string, *cachedResponse, bool) {
 	raw := strings.TrimSpace(request.Header.Get("Idempotency-Key"))
 	if raw == "" || len(raw) > 128 {
@@ -808,13 +846,16 @@ func (s *server) idempotencyKey(response http.ResponseWriter, request *http.Requ
 	}
 	digest := sha256.Sum256(encoded)
 	requestHash := fmt.Sprintf("%x", digest[:])
+	now := s.now().UTC()
 	s.idempotencyMu.Lock()
 	defer s.idempotencyMu.Unlock()
+	s.pruneIdempotencyLocked(now)
 	if previous, exists := s.idempotencyRequests[key]; exists && previous != requestHash {
 		writeAPIError(response, http.StatusConflict, "idempotency_conflict")
 		return "", nil, false
 	}
 	s.idempotencyRequests[key] = requestHash
+	s.idempotencyTimes[key] = now
 	if cached, exists := s.idempotency[key]; exists {
 		return key, &cached, true
 	}
@@ -833,8 +874,11 @@ func persistentIdempotencyHashes(sessionID int64, method, path, raw string, requ
 }
 func (s *server) storeIdempotent(key string, status int, value any) {
 	body, _ := json.Marshal(value)
+	now := s.now().UTC()
 	s.idempotencyMu.Lock()
+	s.pruneIdempotencyLocked(now)
 	s.idempotency[key] = cachedResponse{status: status, body: body}
+	s.idempotencyTimes[key] = now
 	s.idempotencyMu.Unlock()
 }
 func writeCached(response http.ResponseWriter, cached cachedResponse) {
@@ -866,6 +910,14 @@ func safeProxyGroup(group domain.ProxyGroup) proxyGroupResponse {
 	}
 	return result
 }
+func proxyErrorCode(err error) string {
+	var operationError *orchestrator.Error
+	if errors.As(err, &operationError) && operationError.Code != "" {
+		return operationError.Code
+	}
+	return "internal_error"
+}
+
 func writeProxyError(response http.ResponseWriter, err error) {
 	var operationError *orchestrator.Error
 	if !errors.As(err, &operationError) {

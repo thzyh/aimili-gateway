@@ -134,31 +134,31 @@ func (o *Orchestrator) refreshAssignedGroups(ctx context.Context, groups []domai
 	}
 	drifted := make(map[string]struct{})
 	if slotsErr == nil && len(groups) > 0 {
-		assignments := make(map[string]string, len(groups))
+		// 逐槽独立核对健康槽位的候选漂移，避免单个故障槽位连坐阻断其他健康槽位对账。
+		healthyAssignments := make(map[string]string, len(groups))
 		seenCandidates := make(map[string]struct{}, len(groups))
-		complete := true
+		duplicateFound := false
 		for _, group := range groups {
 			slot, ok := bySlot[group.AimiliSlot]
 			candidateID := strings.TrimSpace(slot.NodeID)
 			if !ok || !slot.EgressOK || (slot.Status != "up" && slot.Status != "ready") || candidateID == "" {
-				complete = false
-				break
+				continue
 			}
 			if _, duplicate := seenCandidates[candidateID]; duplicate {
-				complete = false
-				break
+				duplicateFound = true
+				continue
 			}
 			seenCandidates[candidateID] = struct{}{}
-			assignments[group.ID] = candidateID
 			if candidateID != strings.TrimSpace(group.CandidateID) {
+				healthyAssignments[group.ID] = candidateID
 				drifted[group.ID] = struct{}{}
 			}
 		}
-		if complete && len(drifted) > 0 {
+		if !duplicateFound && len(healthyAssignments) > 0 {
 			persistence, ok := o.store.(candidateReassignmentStore)
 			if !ok {
 				drifted = map[string]struct{}{}
-			} else if err := persistence.ReassignProxyGroupCandidates(ctx, assignments, o.config.Now().UTC()); err != nil {
+			} else if err := persistence.ReassignProxyGroupCandidates(ctx, healthyAssignments, o.config.Now().UTC()); err != nil {
 				log.Printf("reconcile candidate reassignment failed: code=%s", errorCode(err))
 				drifted = map[string]struct{}{}
 			} else if reloaded, err := o.store.ListProxyGroups(ctx); err == nil {
@@ -167,6 +167,8 @@ func (o *Orchestrator) refreshAssignedGroups(ctx context.Context, groups []domai
 				log.Printf("reconcile candidate reload failed: code=%s", errorCode(err))
 				drifted = map[string]struct{}{}
 			}
+		} else if duplicateFound {
+			drifted = map[string]struct{}{}
 		}
 	}
 	for index := range groups {
