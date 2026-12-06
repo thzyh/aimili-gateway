@@ -1,4 +1,5 @@
 import tempfile
+import threading
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -202,6 +203,46 @@ class DedicatedStandbyTests(unittest.TestCase):
             manager.release_candidate_reservation("jp-shared-a")
             self.assertTrue(manager.reserve_candidate("jp-shared-b", set()))
             manager.release_candidate_reservation("jp-shared-b")
+
+    def test_candidate_reservation_does_not_block_pool_writer(self):
+        pool_lock = threading.RLock()
+        reservation_lock = threading.RLock()
+        waiting_for_pool = threading.Event()
+        result = []
+
+        def enter_pool_lock():
+            waiting_for_pool.set()
+            pool_lock.acquire()
+
+        def read_pool():
+            with manager.lock:
+                return []
+
+        observed_pool_lock = mock.MagicMock()
+        observed_pool_lock.__enter__.side_effect = enter_pool_lock
+        observed_pool_lock.__exit__.side_effect = lambda *_: pool_lock.release()
+        reader = threading.Thread(
+            target=lambda: result.append(manager.reserve_candidate("new-standby", set())),
+            daemon=True,
+        )
+        with (
+            mock.patch.object(manager, "lock", observed_pool_lock),
+            mock.patch.object(manager, "candidate_reservation_lock", reservation_lock),
+            mock.patch.object(manager, "pending_candidate_ids", set()),
+            mock.patch.object(manager, "read_nodes", side_effect=read_pool),
+        ):
+            with pool_lock:
+                reader.start()
+                self.assertTrue(waiting_for_pool.wait(2))
+                # The failed-candidate writer reads pending reservations while
+                # holding the pool lock. It must not wait for this reader.
+                can_read_pending = reservation_lock.acquire(timeout=0.25)
+                if can_read_pending:
+                    reservation_lock.release()
+            reader.join(timeout=2)
+            self.assertFalse(reader.is_alive())
+        self.assertTrue(can_read_pending)
+        self.assertEqual(result, [True])
 
     def test_missing_manual_candidate_preserves_healthy_standby_and_recovery(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -380,7 +380,8 @@ def reserve_candidate(candidate_id: str, used_ids: set[str]) -> bool:
     candidate_id = str(candidate_id or "").strip()
     if not candidate_id:
         return False
-    with candidate_reservation_lock:
+    # Pool writers also read pending reservations while holding the pool lock.
+    with lock, candidate_reservation_lock:
         reserved_ids = set(used_ids) | pending_candidate_ids
         candidate = next(
             (node for node in read_nodes() if str(node.get("id") or "").strip() == candidate_id),
