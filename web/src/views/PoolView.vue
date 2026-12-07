@@ -930,7 +930,7 @@ function formatRefreshTime(value?: number): string {
       @close="qrModal = null"
     />
 
-    <div v-if="replacementOpen" class="dialog-backdrop" @click.self="closeReplacement">
+    <div v-if="replacementOpen" class="dialog-backdrop" tabindex="-1" @keydown.esc="closeReplacement" @click.self="closeReplacement">
       <section
         data-replace-dialog
         :data-standby-manual-dialog="replacementMode === 'standby' ? true : undefined"
@@ -938,6 +938,7 @@ function formatRefreshTime(value?: number): string {
         role="dialog"
         aria-modal="true"
         aria-labelledby="replace-title"
+        @keydown.esc="closeReplacement"
       >
         <button class="dialog-close" type="button" aria-label="关闭" :disabled="standbyBusy" @click="closeReplacement">
           <AppIcon name="close" :size="18" />

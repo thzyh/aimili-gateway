@@ -152,6 +152,11 @@ type Slot struct {
 	OK                  bool    `json:"ok"`
 	LatencyMS           int     `json:"latency_ms"`
 	CheckedAt           float64 `json:"checked_at"`
+	DesiredCountry      string  `json:"desired_country,omitempty"`
+	DesiredProxyType    string  `json:"desired_proxy_type,omitempty"`
+	FallbackActive      bool    `json:"fallback_active,omitempty"`
+	FallbackReason      string  `json:"fallback_reason,omitempty"`
+	FallbackSince       float64 `json:"fallback_since,omitempty"`
 	RepairStatus        string  `json:"repair_status"`
 	AutoRepairAttempted bool    `json:"auto_repair_attempted"`
 	AutoRepairPerformed bool    `json:"auto_repair_performed"`
