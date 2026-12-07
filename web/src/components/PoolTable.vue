@@ -30,7 +30,16 @@ const candidateRows = computed(() => props.rows.filter(row => !isRuntimeRow(row)
 const isRowBusy = (row: ProxyGroupPayload) =>
   props.busy !== '' || (props.busyRowIds?.includes(row.id) ?? false)
 
-const typeLabel = (value: string) => value === 'residential' ? '住宅' : '机房'
+const typeKey = (row: ProxyGroupPayload) =>
+  row.proxyType === 'residential' ? 'residential' : row.ipQuality === 'proxy' ? 'proxy' : 'datacenter'
+const typeLabel = (row: ProxyGroupPayload) =>
+  row.proxyType === 'residential' ? '住宅' : row.ipQuality === 'proxy' ? '公开代理' : '机房'
+const typeTooltip = (row: ProxyGroupPayload) =>
+  row.proxyType === 'residential'
+    ? '纯净住宅/家宽 IP（未被 IP 库标记为公开代理或机房）'
+    : row.ipQuality === 'proxy'
+      ? '多为家宽 ISP 志愿节点，但已被 IP 库标记为公开代理，不计入纯净住宅'
+      : '数据中心或未归类机房 IP'
 const latency = (row: ProxyGroupPayload) => props.protocol === 'vless' ? row.vlessLatencyMs : row.socksLatencyMs
 const displayLatency = (row: ProxyGroupPayload) => latency(row) || row.candidateLatencyMs || 0
 const latencyTierClass = (ms: number) => {
@@ -110,7 +119,7 @@ function changeProtocol(row: ProxyGroupPayload, event: Event): void {
                   <strong>{{ countryName(row) }}</strong>
                   <span v-if="row.egressSource === 'main' || row.id === 'agw-main'" class="slot-chip main">主连接</span>
                   <span v-else-if="row.slotNumber" class="slot-chip">出口位 {{ row.slotNumber }}</span>
-                  <span class="type-chip" :data-type="row.proxyType">{{ typeLabel(row.proxyType) }}</span>
+                  <span class="type-chip" :data-type="typeKey(row)" :title="typeTooltip(row)">{{ typeLabel(row) }}</span>
                 </div>
                 <span class="port-sub mono" :data-row-ports="row.id">{{ portText(row) }}</span>
               </div>
@@ -267,7 +276,7 @@ function changeProtocol(row: ProxyGroupPayload, event: Event): void {
                 </div>
               </td>
               <td class="type-cell">
-                <span class="type-chip" :data-type="row.proxyType">{{ typeLabel(row.proxyType) }}</span>
+                <span class="type-chip" :data-type="typeKey(row)" :title="typeTooltip(row)">{{ typeLabel(row) }}</span>
               </td>
               <td class="ip-cell" :data-row-ip="row.id" :data-ip-source="ipSource(row)">
                 <code class="mono">{{ ipText(row) }}</code>
@@ -458,6 +467,11 @@ function changeProtocol(row: ProxyGroupPayload, event: Event): void {
 .type-chip[data-type="datacenter"] {
   color: var(--datacenter-fg);
   background: var(--datacenter-bg);
+}
+
+.type-chip[data-type="proxy"] {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 14%, var(--panel));
 }
 
 .status-stack {

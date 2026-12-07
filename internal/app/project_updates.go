@@ -39,7 +39,14 @@ func (m *projectUpdateManager) List(ctx context.Context) (httpapi.UpdateSummary,
 	if updatetxn.ReadTrustedStateFile(filepath.Join(m.root, "catalog.json"), m.client.TrustedResultUID, &catalog) == nil {
 		summary.CatalogStatus, summary.CatalogLatest = catalog.Status, catalog.Latest
 		if catalog.Capability && catalog.ExpiresAt.After(time.Now()) {
-			summary.Available = catalog.Available
+			filtered := make([]httpapi.UpdateVersion, 0, len(catalog.Available))
+			for _, item := range catalog.Available {
+				if item.Kind == "project" && item.Version == summary.CurrentGateway {
+					continue
+				}
+				filtered = append(filtered, item)
+			}
+			summary.Available = filtered
 		} else if summary.CatalogStatus == "ready" {
 			summary.CatalogStatus = "stale"
 		}

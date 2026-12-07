@@ -704,6 +704,9 @@ func applySlotSnapshot(group *domain.ProxyGroup, slot aimili.Slot) {
 	if proxyType := domain.ProxyType(strings.ToLower(strings.TrimSpace(slot.ProxyType))); proxyType.Valid() {
 		group.ProxyType = proxyType
 	}
+	if ipQuality := strings.ToLower(strings.TrimSpace(slot.IPQuality)); ipQuality != "" {
+		group.IPQuality = ipQuality
+	}
 	group.AutoRepairPerformed = slot.AutoRepairPerformed
 	if slot.LatencyMS >= 0 {
 		group.CandidateLatencyMS = slot.LatencyMS

@@ -85,3 +85,32 @@ func TestProjectCatalogEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectCatalogFiltersAlreadyInstalledVersion(t *testing.T) {
+	root := t.TempDir()
+	currentBytes, _ := json.Marshal(map[string]string{"version": "v0.2.48-vps"})
+	if err := os.WriteFile(filepath.Join(root, "current.json"), currentBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	catalogBytes, _ := json.Marshal(updateCatalog{
+		Capability: true,
+		Status:     "ready",
+		Latest:     "v0.2.48-vps",
+		ExpiresAt:  time.Now().Add(time.Hour),
+		Available: []httpapi.UpdateVersion{
+			{Kind: "project", Version: "v0.2.48-vps", Compatible: true},
+			{Kind: "project", Version: "v0.2.49-vps", Compatible: true},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(root, "catalog.json"), catalogBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := &projectUpdateManager{root: root, client: &updatetxn.Client{RequestDir: filepath.Join(root, "requests"), ResultDir: filepath.Join(root, "results")}}
+	summary, err := m.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.CurrentGateway != "v0.2.48-vps" || len(summary.Available) != 1 || summary.Available[0].Version != "v0.2.49-vps" {
+		t.Fatalf("expected installed version to be filtered out, got %+v", summary)
+	}
+}

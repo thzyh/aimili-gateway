@@ -45,6 +45,7 @@ type ProxyGroup struct {
 	CountryCode           string
 	CountryName           string
 	ProxyType             ProxyType
+	IPQuality             string
 	CandidateID           string
 	CandidateIP           string
 	CandidateLatencyMS    int

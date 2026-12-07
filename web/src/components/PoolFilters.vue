@@ -68,7 +68,7 @@ const emit = defineEmits<{
     >
       <option value="">全部类型</option>
       <option value="residential">住宅</option>
-      <option value="datacenter">机房</option>
+      <option value="datacenter">公开代理 / 机房</option>
     </select>
     <select
       data-status-filter

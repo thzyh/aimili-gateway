@@ -71,6 +71,7 @@ type Candidate struct {
 	ExitIP          string  `json:"exit_ip"`
 	ExitIPCheckedAt float64 `json:"exit_ip_checked_at"`
 	ProxyType       string  `json:"proxy_type"`
+	IPQuality       string  `json:"ip_quality,omitempty"`
 	Owner           string  `json:"owner"`
 	ASN             string  `json:"asn"`
 	ASName          string  `json:"as_name"`
@@ -143,6 +144,7 @@ type Slot struct {
 	Country             string  `json:"country"`
 	CountryName         string  `json:"country_name"`
 	ProxyType           string  `json:"proxy_type"`
+	IPQuality           string  `json:"ip_quality,omitempty"`
 	Port                int     `json:"port"`
 	Status              string  `json:"status"`
 	NodeID              string  `json:"node_id"`
@@ -195,6 +197,7 @@ type MainStatus struct {
 	Country             string `json:"country"`
 	CountryName         string `json:"country_name"`
 	ProxyType           string `json:"proxy_type"`
+	IPQuality           string `json:"ip_quality,omitempty"`
 	ExitIP              string `json:"exit_ip"`
 	Port                int    `json:"port"`
 	EgressOK            bool   `json:"egress_ok"`

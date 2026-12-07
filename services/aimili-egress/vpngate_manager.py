@@ -1026,6 +1026,7 @@ def safe_main_status() -> dict[str, Any]:
         "country": str(active.get("country_short") or active.get("country") or "").upper() if active else "",
         "country_name": str(active.get("country") or "") if active else "",
         "proxy_type": normalize_proxy_type(active.get("ip_type")) if active else "",
+        **({"ip_quality": str(active.get("quality") or "").strip().lower()} if active and str(active.get("quality") or "").strip() else {}),
         "exit_ip": str(state.get("proxy_ip") or "") if running and state.get("proxy_ok") else "",
         "port": int(state.get("proxy_port") or LOCAL_PROXY_PORT),
         "egress_ok": bool(running and active_id and state.get("proxy_ok")),
@@ -5683,6 +5684,9 @@ def safe_candidate_snapshot() -> list[dict[str, Any]]:
         proxy_type = normalize_proxy_type(node.get("ip_type"))
         item = {field: node.get(field) for field in fields}
         item["proxy_type"] = proxy_type
+        ip_quality = str(node.get("quality") or "").strip().lower()
+        if ip_quality:
+            item["ip_quality"] = ip_quality
         result.append(item)
     return result
 
@@ -7702,6 +7706,7 @@ def managed_slot_snapshot(i: int) -> dict[str, Any]:
         "country": country,
         "country_name": country_name,
         "proxy_type": get_slot_type_map().get(str(i)) or normalize_proxy_type(slot.get("ip_type")),
+        **({"ip_quality": str((current_node or {}).get("quality") or slot.get("quality") or "").strip().lower()} if str((current_node or {}).get("quality") or slot.get("quality") or "").strip() else {}),
         "port": parse_int(slot.get("port")) or slot_port(i),
         "status": slot.get("status") or "down",
         "node_id": node_id,

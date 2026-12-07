@@ -168,8 +168,10 @@ const replacementDialogTitle = computed(() =>
 )
 const standbyTargetLabel = (row: DedicatedStandbyPayload) =>
   row.target === 'main' ? '主连接' : /^slot:\d+$/.test(row.target) ? `出口位 ${Number(row.target.split(':')[1]) + 1}` : '未启用'
+const proxyTypeLabel = (row: ProxyGroupPayload) =>
+  row.proxyType === 'residential' ? '住宅' : row.ipQuality === 'proxy' ? '公开代理' : '机房'
 const standbyCandidateLabel = (row: ProxyGroupPayload) =>
-  `${countryDisplayName(row.countryCode, [{ code: row.countryCode, name: row.countryName || row.countryCode }])} · ${row.proxyType === 'residential' ? '住宅' : '机房'} · ${row.exitIp || row.candidateIp || '尚无出口 IP'}${row.candidateLatencyMs ? ` · ${row.candidateLatencyMs} ms` : ''}`
+  `${countryDisplayName(row.countryCode, [{ code: row.countryCode, name: row.countryName || row.countryCode }])} · ${proxyTypeLabel(row)} · ${row.exitIp || row.candidateIp || '尚无出口 IP'}${row.candidateLatencyMs ? ` · ${row.candidateLatencyMs} ms` : ''}`
 const standbySummaryState = (row: DedicatedStandbyPayload) =>
   ({ disabled: '未启用', preparing: '正在准备', ready: '已就绪', degraded: '检查异常', waiting_manual: '等待人工处理', retry_wait: '等待重试' } as Record<string, string>)[row.status] || '尚无状态'
 const standbySummaryMeta = (row: DedicatedStandbyPayload) =>
@@ -980,7 +982,7 @@ function formatRefreshTime(value?: number): string {
             <select data-replacement-type v-model="replacementType" :disabled="!!busy || standbyBusy" @change="selectedCandidateID = ''">
               <option value="">全部类型</option>
               <option value="residential">住宅</option>
-              <option value="datacenter">机房</option>
+              <option value="datacenter">公开代理 / 机房</option>
             </select>
           </label>
           <label class="search-field">

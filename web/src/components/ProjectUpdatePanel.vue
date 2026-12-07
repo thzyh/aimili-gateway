@@ -80,7 +80,7 @@ async function poll(runId: string): Promise<void> {
       if (current.state === 'success') {
         summary.value = await apiFetch<UpdateSummaryPayload>('/api/v1/system/updates')
         if (current.action === 'check') {
-          const latest = summary.value.available.find(x => x.kind === 'project')
+          const latest = summary.value.available.find(x => x.kind === 'project' && x.version !== summary.value.currentGateway)
           candidate.value = latest?.compatible ? latest : null
           confirm.value = !!candidate.value
           guideHref.value = safeGuide(latest?.upgradePath)

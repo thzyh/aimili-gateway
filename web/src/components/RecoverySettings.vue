@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { apiFetch, type RecoveryPayload, type RecoverySettingsPayload } from '../api/client'
+import { onMounted, onUnmounted, ref } from 'vue'
+import { APIError, apiFetch, type RecoveryPayload, type RecoverySettingsPayload } from '../api/client'
 
 const state = ref<RecoveryPayload | null>(null)
 const draft = ref<RecoverySettingsPayload | null>(null)
 const busy = ref(false)
 const message = ref('')
 const failed = ref(false)
+let alive = true
+let retryTimer: ReturnType<typeof setTimeout> | undefined
+let retryCount = 0
+const maxLoadRetries = 4
 
 const fieldGroups = [
   {
@@ -38,14 +42,39 @@ const fieldGroups = [
   },
 ]
 
+function isTransientLoadError(error: unknown): boolean {
+  if (error instanceof APIError && [502, 503, 504].includes(error.status)) return true
+  if (error instanceof TypeError) return true
+  if (error instanceof Error && ['connection_failed', 'timeout', 'invalid_error_response'].includes(error.message.trim())) return true
+  return false
+}
+
 async function load() {
+  if (!alive) return
   try {
     const result = await apiFetch<RecoveryPayload>('/api/v1/settings/recovery')
+    if (!alive) return
     if (result?.settings) {
       state.value = result
       draft.value = { ...result.settings }
+      message.value = ''
+      failed.value = false
+      retryCount = 0
     }
-  } catch {
+  } catch (error) {
+    if (!alive) return
+    if (isTransientLoadError(error)) {
+      if (retryCount < maxLoadRetries) {
+        retryCount += 1
+        message.value = '出口引擎正在重启或暂未就绪，将在几秒后自动重试…'
+        failed.value = false
+        retryTimer = setTimeout(() => void load(), 3000)
+        return
+      }
+      message.value = '暂时无法连接出口引擎，请稍后刷新页面重试。'
+      failed.value = true
+      return
+    }
     message.value = '当前出口引擎未提供恢复策略接口，请在检测更新中升级整套项目后重试。'
     failed.value = true
   }
@@ -71,7 +100,11 @@ async function save() {
   }
 }
 
-onMounted(load)
+onMounted(() => void load())
+onUnmounted(() => {
+  alive = false
+  if (retryTimer) clearTimeout(retryTimer)
+})
 </script>
 
 <template>

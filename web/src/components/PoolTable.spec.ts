@@ -35,3 +35,16 @@ it('opens replacement for the current exit even when its standby index changes',
   await wrapper.setProps({ busy: 'standby' })
   expect(wrapper.get('[data-standby-manual="agw-main"]').attributes('disabled')).toBeDefined()
 })
+
+it('distinguishes flagged public proxy nodes from pure datacenter and residential nodes', () => {
+  const mixedRows = [
+    ...rows,
+    { id: 'cand-proxy', countryCode: 'JP', countryName: '日本', proxyType: 'datacenter', ipQuality: 'proxy', status: 'standby', fixed: false, vlessPort: 0, mixedPort: 0, candidateIp: '198.51.100.50', exitIp: '198.51.100.50', candidateLatencyMs: 90, vlessLatencyMs: 0, socksLatencyMs: 0, version: 1 },
+  ] as ProxyGroupPayload[]
+  const wrapper = mount(PoolTable, { props: { rows: mixedRows, protocol: 'vless', busy: '', standbys } })
+  const chip = wrapper.get('[data-row-id="cand-proxy"] .type-chip')
+  expect(chip.text()).toBe('公开代理')
+  expect(chip.attributes('data-type')).toBe('proxy')
+  expect(wrapper.get('[data-row-id="agw-main"] .type-chip').text()).toBe('机房')
+  expect(wrapper.get('[data-row-id="slot-one"] .type-chip').text()).toBe('住宅')
+})
