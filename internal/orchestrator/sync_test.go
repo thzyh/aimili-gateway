@@ -123,3 +123,50 @@ func TestSyncRuntimeOnceUpdatesHealthySlotAndMainIndependentlyOfDegradedSlot(t *
 		t.Fatalf("expected ReconcileCount >= 1")
 	}
 }
+
+func TestReplaceCandidateSkipsRollbackWhenMBBPreservedPreviousHealthySlot(t *testing.T) {
+	fixture := newFixture()
+	now := fixture.now()
+	fixture.store.groups["agw-slot-1"] = domain.ProxyGroup{
+		ID: "agw-slot-1", ResourceName: "agw-slot-1", Status: domain.ProxyGroupReady,
+		AimiliSlot: 1, PublicInboundID: 3, MixedInboundID: 103, PublicPort: 20001, MixedPort: 30001,
+		CountryCode: "JP", CountryName: "日本", ProxyType: domain.ProxyTypeResidential,
+		CandidateID: "jp-old-healthy", ExitIP: "115.179.206.241", Version: 1,
+	}
+	fixture.aimili.createdSlots = map[int]aimili.Slot{
+		1: {
+			Number: 1, Port: 17929, NodeID: "jp-old-healthy",
+			Country: "JP", CountryName: "日本", ProxyType: "residential",
+			Status: "up", EgressOK: true, ExitIP: "115.179.206.241",
+		},
+	}
+	fixture.aimili.candidates = []aimili.Candidate{
+		{
+			ID: "jp-bad-timeout", IP: "123.1.29.235", CountryCode: "JP", CountryName: "日本",
+			ProxyType: "residential", ProbeStatus: "available", LatencyMS: 180,
+		},
+	}
+	fixture.aimili.assignErrors = []error{
+		&aimili.AdapterError{Code: "candidate_dial_failed", CandidateRejected: true},
+	}
+
+	orch := fixture.orchestrator(t)
+	orch.config.Now = func() time.Time { return now }
+	_, err := orch.ReplaceCandidate(context.Background(), "jp-bad-timeout", "agw-slot-1")
+	if err == nil {
+		t.Fatalf("expected replacement error when candidate dial fails")
+	}
+	if errorCode(err) != "candidate_dial_failed" {
+		t.Fatalf("expected candidate_dial_failed, got %q (%v)", errorCode(err), err)
+	}
+	if len(fixture.aimili.assignRequests) != 1 {
+		t.Fatalf("expected no redundant rollback AssignSlotNode call when MBB preserved healthy previous slot, got %d requests: %#v", len(fixture.aimili.assignRequests), fixture.aimili.assignRequests)
+	}
+	if fixture.aimili.assignRequests[0].CandidateID != "jp-bad-timeout" {
+		t.Fatalf("unexpected assign request: %#v", fixture.aimili.assignRequests[0])
+	}
+	saved := fixture.store.groups["agw-slot-1"]
+	if saved.Status != domain.ProxyGroupReady || saved.CandidateID != "jp-old-healthy" {
+		t.Fatalf("previous healthy group should remain intact: %#v", saved)
+	}
+}

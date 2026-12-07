@@ -436,6 +436,113 @@ class StabilityAndMBBTests(unittest.TestCase):
 
         self.assertEqual(started_targets, [1])
 
+    def test_assign_node_to_slot_is_idempotent_when_same_healthy_node_already_running(self):
+        proc = FakeProcess(alive=True, pid=4321)
+        manager.exit_slots[1] = {
+            "slot": 1,
+            "device": "tun138",
+            "table": 218,
+            "port": manager.slot_port(1),
+            "node_id": "jp-running",
+            "country": "Japan",
+            "country_short": "JP",
+            "ip": "115.179.206.241",
+            "process": proc,
+            "status": "up",
+            "egress_ok": True,
+            "exit_ip": "115.179.206.241",
+        }
+        node = {
+            "id": "jp-running",
+            "country": "Japan",
+            "country_short": "JP",
+            "ip": "115.179.206.241",
+            "probe_status": "available",
+            "config_text": "client",
+        }
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(manager, "get_exit_slot_config", return_value={"active": [0, 1]}))
+            stack.enter_context(mock.patch.object(manager, "read_nodes", return_value=[node]))
+            stack.enter_context(mock.patch.object(manager, "main_reserved_candidate_ids", return_value=set()))
+            stack.enter_context(mock.patch.object(manager, "reserved_slot_candidate_ids", return_value=set()))
+            stack.enter_context(mock.patch.object(manager, "load_ui_config", return_value={}))
+            stack.enter_context(mock.patch.object(manager, "get_paused_slots", return_value=set()))
+            stack.enter_context(mock.patch.object(manager, "_save_slot_lists"))
+            stack.enter_context(mock.patch.object(manager, "set_slot_pin"))
+            stack.enter_context(mock.patch.object(manager, "egress_repair_store"))
+            stack.enter_context(mock.patch.object(manager, "write_slots_state"))
+            tear_down = stack.enter_context(mock.patch.object(manager, "tear_down_slot"))
+            bring_up = stack.enter_context(mock.patch.object(manager, "bring_up_slot"))
+
+            result = manager.assign_node_to_slot(1, "jp-running")
+
+        self.assertTrue(result.get("ok"))
+        self.assertEqual(result.get("ip"), "115.179.206.241")
+        tear_down.assert_not_called()
+        bring_up.assert_not_called()
+
+    def test_bring_up_reserved_slot_avoids_tun_occupied_by_live_standby(self):
+        # 模拟历史热备晋升后，standby 2 正在占用槽位 1 默认的 tun121 / table 201
+        occupied_dev = manager.slot_device(1)
+        occupied_table = manager.slot_table(1)
+        manager.dedicated_standbys[2] = {
+            "index": 2,
+            "device": occupied_dev,
+            "table": occupied_table,
+            "process": FakeProcess(alive=True, pid=9999),
+            "egress_ok": True,
+            "node_id": "jp-standby-live",
+        }
+        node = {
+            "id": "jp-new-slot",
+            "country": "Japan",
+            "country_short": "JP",
+            "ip": "198.51.100.88",
+            "ip_type": "residential",
+            "config_text": "client",
+            "latency_ms": 120,
+        }
+        used_devs = []
+        used_tables = []
+
+        def fake_ovpn(*_args, **kwargs):
+            used_devs.append(kwargs.get("dev"))
+            return True, "ok", FakeProcess(alive=True, pid=5555)
+
+        def fake_route(dev, table):
+            used_tables.append(table)
+            return True
+
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            stack.enter_context(mock.patch.object(manager, "CONFIG_DIR", Path(root)))
+            stack.enter_context(mock.patch.object(manager, "slot_config_path", return_value=Path(root) / "slot_1.ovpn"))
+            stack.enter_context(mock.patch.object(manager, "kill_unregistered_slot_openvpn_processes"))
+            stack.enter_context(mock.patch.object(manager, "run_openvpn_until_ready", side_effect=fake_ovpn))
+            stack.enter_context(mock.patch.object(manager, "setup_policy_routing", side_effect=fake_route))
+            ensure_proxy = stack.enter_context(mock.patch.object(manager, "ensure_slot_proxy"))
+            stack.enter_context(mock.patch.object(manager, "log_to_json"))
+
+            ok = manager._bring_up_reserved_slot(1, node, "jp-new-slot")
+
+        self.assertTrue(ok)
+        self.assertEqual(len(used_devs), 1)
+        self.assertNotEqual(used_devs[0], occupied_dev)
+        self.assertEqual(len(used_tables), 1)
+        self.assertNotEqual(used_tables[0], occupied_table)
+        ensure_proxy.assert_called_once_with(1, used_devs[0])
+        self.assertEqual(manager.exit_slots[1]["device"], used_devs[0])
+        self.assertEqual(manager.exit_slots[1]["table"], used_tables[0])
+
+    def test_candidate_dial_failure_code_classifies_timeout_and_tls_blocked(self):
+        self.assertEqual(
+            manager._candidate_dial_failure_code("TCP: connect to [AF_INET]123.1.29.235:1880 failed: Connection timed out"),
+            "candidate_dial_failed",
+        )
+        self.assertEqual(
+            manager._candidate_dial_failure_code("[ERR_OVPN_TLS_BLOCKED] TLS 握手超时/失败"),
+            "candidate_dial_failed",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

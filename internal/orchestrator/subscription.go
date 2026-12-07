@@ -357,6 +357,9 @@ func (o *Orchestrator) ReplaceCandidate(ctx context.Context, candidateID, target
 		if err == nil {
 			err = &Error{Code: "egress_unavailable"}
 		}
+		if o.slotStillHealthyWithPreviousNode(ctx, group.AimiliSlot, previousSlot.NodeID) {
+			return domain.ProxyGroup{}, operationError(err)
+		}
 		return o.rollbackCandidateReplacement(ctx, group, previousSlot, assigner, err)
 	}
 	group.CandidateID = candidate.ID
@@ -630,6 +633,27 @@ func mainEgressGroup(value store.MainEgress) domain.ProxyGroup {
 		SOCKSLatencyMS: value.SOCKSLatencyMS, LastCheckedAt: value.LastCheckedAt,
 		UpdatedAt: value.UpdatedAt, Version: 1,
 	}
+}
+
+func (o *Orchestrator) slotStillHealthyWithPreviousNode(ctx context.Context, slotNumber int, previousNodeID string) bool {
+	previousNodeID = strings.TrimSpace(previousNodeID)
+	if previousNodeID == "" {
+		return false
+	}
+	slots, err := o.aimili.ListSlots(ctx)
+	if err != nil {
+		return false
+	}
+	for _, slot := range slots {
+		if slot.Number != slotNumber {
+			continue
+		}
+		return slot.Status == "up" &&
+			slot.EgressOK &&
+			net.ParseIP(strings.TrimSpace(slot.ExitIP)) != nil &&
+			strings.TrimSpace(slot.NodeID) == previousNodeID
+	}
+	return false
 }
 
 func (o *Orchestrator) rollbackCandidateReplacement(ctx context.Context, group domain.ProxyGroup, previous aimili.Slot, assigner assignAimiliClient, cause error) (domain.ProxyGroup, error) {

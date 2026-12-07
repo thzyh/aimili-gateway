@@ -2587,9 +2587,11 @@ def _candidate_dial_failure_code(openvpn_message: str) -> str:
             "authentication failed",
             "err_ovpn_auth_failed",
             "connection refused",
+            "connection timed out",
             "err_ovpn_conn_refused",
             "err_ovpn_no_route_to_host",
             "err_ovpn_node_unreachable",
+            "err_ovpn_tls_blocked",
         )
     ):
         return "candidate_dial_failed"
@@ -7056,7 +7058,7 @@ def bring_up_slot(i: int, node: dict[str, Any]) -> bool:
 
 
 def _bring_up_reserved_slot(i: int, node: dict[str, Any], candidate_id: str) -> bool:
-    dev = slot_device(i)
+    dev, table = _allocate_free_tunnel_resource(slot_device(i), slot_table(i))
     kill_unregistered_slot_openvpn_processes(i)
     cfg_path = slot_config_path(i)
     try:
@@ -7086,14 +7088,14 @@ def _bring_up_reserved_slot(i: int, node: dict[str, Any], candidate_id: str) -> 
             main_assignment_thread.slot_candidate_failure_code = failure_code
         return False
 
-    if not setup_policy_routing(dev, slot_table(i)):
+    if not setup_policy_routing(dev, table):
         stop_process(process)
-        cleanup_policy_routing(slot_table(i))
+        cleanup_policy_routing(table)
         return False
-    ensure_slot_proxy(i)
+    ensure_slot_proxy(i, dev)
     with exit_slots_lock:
         exit_slots[i] = {
-            "slot": i, "device": dev, "table": slot_table(i), "port": slot_port(i),
+            "slot": i, "device": dev, "table": table, "port": slot_port(i),
             "node_id": node.get("id"), "country": node.get("country"),
             "country_short": node.get("country_short"),
             "ip": node.get("ip") or node.get("remote_host"),
@@ -7539,7 +7541,18 @@ def assign_node_to_slot(i: int, node_id: str) -> dict[str, Any]:
             existing_proc is not None
             and existing_proc.poll() is None
             and existing_slot.get("status") == "up"
+            and existing_slot.get("egress_ok") is not False
         )
+        if existing_healthy and str(existing_slot.get("node_id") or "") == node_id:
+            set_slot_pin(i, node_id)
+            egress_repair_store.mark_healthy(f"slot:{i}", node_id)
+            write_slots_state()
+            return {
+                "ok": True,
+                "slot": i,
+                "ip": existing_slot.get("ip") or node.get("ip"),
+                "country": existing_slot.get("country") or node.get("country"),
+            }
         if existing_healthy and str(existing_slot.get("node_id") or "") != node_id:
             mbb_result = _replace_healthy_slot_make_before_break(i, node, node_id, existing_slot)
             if mbb_result.get("ok"):
