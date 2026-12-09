@@ -1037,6 +1037,7 @@ def safe_main_status() -> dict[str, Any]:
         "country_name": str(active.get("country") or "") if active else "",
         "proxy_type": normalize_proxy_type(active.get("ip_type")) if active else "",
         **({"ip_quality": str(active.get("quality") or "").strip().lower()} if active and str(active.get("quality") or "").strip() else {}),
+        **(_node_quality_fields({"id": active_id, "checked_at": state.get("checked_at") or state.get("updated_at") or 0}, active) if active else {}),
         **(_favorite_fields_for_node(active) if active else {}),
         "exit_ip": str(state.get("proxy_ip") or "") if running and state.get("proxy_ok") else "",
         "port": int(state.get("proxy_port") or LOCAL_PROXY_PORT),
@@ -5781,6 +5782,55 @@ def safe_candidate_snapshot() -> list[dict[str, Any]]:
     return result
 
 
+def _node_quality_fields(
+    runtime: dict[str, Any] | None,
+    cached_node: dict[str, Any] | None = None,
+    *,
+    now: float | None = None,
+    freshness: int | None = None,
+) -> dict[str, Any]:
+    """为运行中主连接、固定出口、专属热备或收藏节点统一计算优选评分与协议标签。"""
+    if not runtime and not cached_node:
+        return {}
+    merged: dict[str, Any] = {}
+    if isinstance(cached_node, dict):
+        merged.update(cached_node)
+    if isinstance(runtime, dict):
+        for key, value in runtime.items():
+            if value is not None and value != "":
+                merged[key] = value
+    node_id = str(
+        merged.get("id") or merged.get("node_id") or merged.get("candidate_id") or ""
+    ).strip()
+    if node_id:
+        merged["id"] = node_id
+    if not merged.get("ip_type") and merged.get("proxy_type"):
+        merged["ip_type"] = merged["proxy_type"]
+    rt_lat = recovery_policy.number((runtime or {}).get("latency_ms"), 0.0)
+    if rt_lat > 0:
+        merged["latency_ms"] = rt_lat
+    best_checked = max(
+        recovery_policy.number(merged.get("probed_at"), 0.0),
+        recovery_policy.number((runtime or {}).get("egress_checked_at"), 0.0),
+        recovery_policy.number((runtime or {}).get("checked_at"), 0.0),
+    )
+    if best_checked > 0:
+        merged["probed_at"] = best_checked
+    if not node_id and not merged.get("ip_type") and recovery_policy.node_latency_ms(merged, -1.0) <= 0:
+        return {}
+    ts = now if now is not None else time.time()
+    fresh = freshness if freshness is not None else _recovery_settings()["freshnessSeconds"]
+    quality = recovery_policy.node_quality_score(merged, ts, fresh)
+    fields: dict[str, Any] = {
+        "quality_score": quality["score"],
+        "quality_reasons": quality["reasons"],
+    }
+    proto = recovery_policy.node_proto(merged)
+    if proto:
+        fields["proto"] = proto
+    return fields
+
+
 def _favorite_fields_for_node(node: dict[str, Any] | None) -> dict[str, Any]:
     fav = favorite_store.match_node(node)
     if not fav:
@@ -5822,6 +5872,8 @@ def _favorite_in_use_target(fav: dict[str, Any]) -> str:
 def list_favorites() -> dict[str, Any]:
     nodes = read_nodes()
     available_nodes = [n for n in nodes if n.get("probe_status") == "available"]
+    now = time.time()
+    freshness = _recovery_settings()["freshnessSeconds"]
     enriched: list[dict[str, Any]] = []
     for fav in favorite_store.list_items():
         matched_node = None
@@ -5838,7 +5890,17 @@ def list_favorites() -> dict[str, Any]:
             if matched_node and recovery_policy.node_latency_ms(matched_node, -1.0) > 0
             else 0
         )
-        item["in_use_by"] = _favorite_in_use_target(fav)
+        in_use_by = _favorite_in_use_target(fav)
+        item["in_use_by"] = in_use_by
+        quality_source = matched_node
+        if quality_source is None and in_use_by:
+            quality_source = {
+                "id": fav.get("node_id") or "",
+                "ip_type": fav.get("proxy_type") or "",
+                "probed_at": fav.get("last_seen_at") or 0,
+            }
+        if quality_source is not None:
+            item.update(_node_quality_fields(None, quality_source, now=now, freshness=freshness))
         enriched.append(item)
     return {"items": enriched, "max_items": favorites.MAX_FAVORITES}
 
@@ -6557,6 +6619,13 @@ def dedicated_standby_snapshot() -> list[dict[str, Any]]:
     result = []
     with dedicated_standby_lock:
         runtimes = {index: dict(runtime) for index, runtime in dedicated_standbys.items()}
+    nodes_by_id = {
+        str(node.get("id") or "").strip(): node
+        for node in read_nodes()
+        if str(node.get("id") or "").strip()
+    }
+    now = time.time()
+    freshness = _recovery_settings()["freshnessSeconds"]
     for config in configs:
         index = config["index"]
         runtime = runtimes.get(index, {})
@@ -6575,12 +6644,18 @@ def dedicated_standby_snapshot() -> list[dict[str, Any]]:
             status = "retry_wait"
         else:
             status = "preparing"
+        node_id = str(runtime.get("node_id") or "")
+        quality_fields = (
+            _node_quality_fields(runtime, nodes_by_id.get(node_id), now=now, freshness=freshness)
+            if node_id
+            else {}
+        )
         result.append({
             "index": index,
             "target": config["target"],
             "countries": list(config["countries"]),
             "status": status,
-            "node_id": str(runtime.get("node_id") or ""),
+            "node_id": node_id,
             "country": str(runtime.get("country_short") or ""),
             "proxy_type": str(runtime.get("proxy_type") or ""),
             "candidate_ip": str(runtime.get("candidate_ip") or ""),
@@ -6592,6 +6667,7 @@ def dedicated_standby_snapshot() -> list[dict[str, Any]]:
             "next_attempt_at": float(repair.get("next_attempt_at") or 0),
             "started_at": float(repair.get("started_at") or 0),
             "ip_quality_status": "not_implemented",
+            **quality_fields,
             **_favorite_fields_for_node(runtime),
         })
     return result
@@ -8490,13 +8566,18 @@ def managed_slot_snapshot(i: int) -> dict[str, Any]:
         return {"ok": False, "error_code": "slot_not_found"}
     country = str(get_slot_country_map().get(str(i)) or slot.get("country_short") or "").upper()
     node_id = str(slot.get("node_id") or "")
+    nodes_snapshot = read_nodes()
     current_node = next(
         (
             node
-            for node in read_nodes()
+            for node in nodes_snapshot
             if str(node.get("id") or "") == node_id
             and str(node.get("country_short") or "").strip().upper() == country
         ),
+        None,
+    )
+    quality_node = current_node or next(
+        (node for node in nodes_snapshot if str(node.get("id") or "") == node_id),
         None,
     )
     country_name = str((current_node or {}).get("country") or slot.get("country") or "")
@@ -8508,6 +8589,7 @@ def managed_slot_snapshot(i: int) -> dict[str, Any]:
         "country_name": country_name,
         "proxy_type": get_slot_type_map().get(str(i)) or normalize_proxy_type(slot.get("ip_type")),
         **({"ip_quality": str((current_node or {}).get("quality") or slot.get("quality") or "").strip().lower()} if str((current_node or {}).get("quality") or slot.get("quality") or "").strip() else {}),
+        **_node_quality_fields(slot, quality_node),
         **_favorite_fields_for_node(current_node or slot),
         "port": parse_int(slot.get("port")) or slot_port(i),
         "status": slot.get("status") or "down",

@@ -89,8 +89,11 @@ type FavoriteNode struct {
 	LastSeenAt    float64 `json:"last_seen_at"`
 	Online        bool    `json:"online,omitempty"`
 	MatchedNodeID string  `json:"matched_node_id,omitempty"`
-	LatencyMS     int     `json:"latency_ms,omitempty"`
-	InUseBy       string  `json:"in_use_by,omitempty"`
+	LatencyMS      int      `json:"latency_ms,omitempty"`
+	InUseBy        string   `json:"in_use_by,omitempty"`
+	QualityScore   float64  `json:"quality_score,omitempty"`
+	QualityReasons []string `json:"quality_reasons,omitempty"`
+	Proto          string   `json:"proto,omitempty"`
 }
 
 type FavoriteList struct {

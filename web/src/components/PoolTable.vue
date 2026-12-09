@@ -4,6 +4,7 @@ import type { DedicatedStandbyPayload, ProtocolMode, ProxyGroupPayload } from '.
 import AppIcon from './AppIcon.vue'
 import { countryDisplayName } from './errorMessages'
 import { poolStatusDetail, poolStatusGroup, poolStatusLabel } from './poolStatus'
+import { qualityTier, qualityTooltip as formatQualityTooltip } from './qualityScore'
 
 const props = defineProps<{
   rows: ProxyGroupPayload[]
@@ -11,8 +12,6 @@ const props = defineProps<{
   busy: string
   busyRowIds?: string[]
   standbys?: DedicatedStandbyPayload[]
-  favoritesOnly?: boolean
-  favoritesCount?: number
 }>()
 
 export interface ToggleFavoriteTarget {
@@ -35,7 +34,6 @@ const emit = defineEmits<{
   'standby-manual': [row: ProxyGroupPayload]
   'standby-promote': [row: ProxyGroupPayload, standby: DedicatedStandbyPayload]
   'toggle-favorite': [target: ToggleFavoriteTarget]
-  'open-favorites': []
 }>()
 
 const isRuntimeRow = (row: ProxyGroupPayload) =>
@@ -43,12 +41,6 @@ const isRuntimeRow = (row: ProxyGroupPayload) =>
 
 const runtimeRows = computed(() => props.rows.filter(isRuntimeRow))
 const candidateRows = computed(() => props.rows.filter(row => !isRuntimeRow(row)))
-const favoriteRuntimeCount = computed(() => {
-  const runtimeFavs = runtimeRows.value.filter(row => row.isFavorite).length
-  const standbyFavs = (props.standbys ?? []).filter(sb => sb.is_favorite).length
-  return runtimeFavs + standbyFavs
-})
-const totalKnownFavorites = computed(() => Math.max(props.favoritesCount ?? 0, favoriteRuntimeCount.value))
 
 const isRowBusy = (row: ProxyGroupPayload) =>
   props.busy !== '' || (props.busyRowIds?.includes(row.id) ?? false)
@@ -71,45 +63,10 @@ const latencyTierClass = (ms: number) => {
   if (ms <= 1500) return 'latency-medium'
   return 'latency-slow'
 }
-const qualityTier = (score?: number) => {
-  if (!score || score <= 0) return 'muted'
-  if (score >= 75) return 'high'
-  if (score >= 55) return 'mid'
-  return 'low'
-}
-const formatQualityReason = (reason: string): string => {
-  const map: Record<string, string> = {
-    'proto:udp': 'UDP 优先（防 TCP 熔断）',
-    'speed:high': '高带宽 (≥100Mbps)',
-    'speed:good': '较好带宽 (≥30Mbps)',
-    'speed:low': '低带宽 (<5Mbps)',
-    'load:light': '低拥堵 (≤15 人)',
-    'load:heavy': '高拥堵 (≥80 人)',
-    'ip:residential': '纯净住宅 IP',
-    'ip:mobile': '移动住宅 IP',
-    'ip:datacenter': '公开代理 / 机房 IP',
-    'ip:unknown': 'IP 类型未知',
-    'fresh:recent': '近期已验证',
-    'latency:fast': '低延迟 (<150ms)',
-    'latency:good': '延迟良好 (<400ms)',
-    'latency:fair': '延迟一般 (<800ms)',
-    'latency:slow': '延迟偏慢',
-    'latency:high': '高延迟',
-    'latency:unknown': '延迟未知',
-  }
-  if (map[reason]) return map[reason]
-  if (reason.startsWith('verified:')) return `历史验证 ${reason.slice(9).replace('ok', ' 次通过')}`
-  if (reason.startsWith('history:')) return `历史统计 ${reason.slice(8)}`
-  return reason
-}
-const qualityTooltip = (row: ProxyGroupPayload): string => {
-  const parts = (row.qualityReasons ?? []).map(formatQualityReason)
-  if (row.proto === 'tcp') parts.unshift('TCP 隧道')
-  if (parts.length > 0) return `优选依据：${parts.join(' · ')}`
-  return row.qualityScore && row.qualityScore > 0
-    ? `后台综合优选评分 ${Math.round(row.qualityScore)} 分（综合历史稳定性、延迟、IP 类型与传输质量）`
-    : '暂无优选评分'
-}
+const qualityTooltip = (row: ProxyGroupPayload): string =>
+  formatQualityTooltip(row.qualityScore, row.qualityReasons, row.proto)
+const standbyQualityTooltip = (row?: DedicatedStandbyPayload): string =>
+  formatQualityTooltip(row?.quality_score, row?.quality_reasons, row?.proto)
 const checkedAt = (value?: string) =>
   value
     ? new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(value))
@@ -236,9 +193,19 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
           </div>
 
           <div class="card-metrics">
-            <div class="metric-box" :data-row-ip="row.id" :data-ip-source="ipSource(row)">
+            <div class="metric-box metric-ip" :data-row-ip="row.id" :data-ip-source="ipSource(row)">
               <span class="metric-label">真实出口 IP</span>
               <code class="metric-value mono">{{ ipText(row) }}</code>
+            </div>
+            <div class="metric-box metric-quality" :data-row-quality="row.id" :title="qualityTooltip(row)">
+              <span class="metric-label">优选评分</span>
+              <div class="quality-wrap">
+                <span v-if="row.qualityScore && row.qualityScore > 0" :class="['quality-badge', 'compact', 'mono', qualityTier(row.qualityScore)]">
+                  {{ Math.round(row.qualityScore) }} 分
+                </span>
+                <span v-else class="quality-badge compact muted">—</span>
+                <span v-if="row.proto" :class="['proto-tag', 'mono', row.proto]">{{ row.proto.toUpperCase() }}</span>
+              </div>
             </div>
             <div class="metric-box metric-right">
               <span class="metric-label">实测延迟</span>
@@ -308,7 +275,22 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
               </div>
             </div>
             <div v-if="standbyFor(row)" class="standby-row-meta">
-              <span class="standby-meta mono">{{ standbyCountryText(standbyFor(row)) }} · {{ standbyIpText(standbyFor(row)) }}</span>
+              <div class="standby-meta-left">
+                <span class="standby-meta mono">{{ standbyCountryText(standbyFor(row)) }} · {{ standbyIpText(standbyFor(row)) }}</span>
+                <span
+                  v-if="standbyFor(row)?.quality_score && standbyFor(row)!.quality_score! > 0"
+                  :data-standby-quality="row.id"
+                  class="quality-wrap"
+                  :title="standbyQualityTooltip(standbyFor(row))"
+                >
+                  <span :class="['quality-badge', 'mini', 'mono', qualityTier(standbyFor(row)?.quality_score)]">
+                    {{ Math.round(standbyFor(row)!.quality_score!) }} 分
+                  </span>
+                  <span v-if="standbyFor(row)?.proto" :class="['proto-tag', 'mini', 'mono', standbyFor(row)?.proto]">
+                    {{ standbyFor(row)?.proto?.toUpperCase() }}
+                  </span>
+                </span>
+              </div>
               <small :class="standbyFor(row)?.egress_ok ? 'egress-ok' : 'muted-cell'">
                 {{ standbyFor(row)?.egress_ok ? '真实出口有效' : '真实出口未就绪' }}
               </small>
@@ -382,9 +364,6 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
           <h2>
             候选节点池
             <span>{{ candidateRows.length }} 条符合筛选</span>
-            <span v-if="favoritesOnly && favoriteRuntimeCount > 0" class="fav-runtime-hint">
-              · 另有 {{ favoriteRuntimeCount }} 个收藏正在上方运行出口或热备中使用
-            </span>
           </h2>
         </div>
         <p class="zone-desc">仅保留候选节点相关字段；需要替换某条固定出口或专属备用时，请在上方对应出口卡片点击“更换节点”。</p>
@@ -459,29 +438,8 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
           </tbody>
         </table>
         <div v-else class="empty">
-          <template v-if="favoritesOnly && totalKnownFavorites > 0">
-            <strong>
-              {{
-                favoriteRuntimeCount > 0
-                  ? `已收藏 ${totalKnownFavorites} 个节点（其中 ${favoriteRuntimeCount} 个正在上方运行出口或热备中使用）`
-                  : `已收藏 ${totalKnownFavorites} 个节点，当前暂未在候选池上线`
-              }}
-            </strong>
-            <span>
-              {{
-                favoriteRuntimeCount > 0
-                  ? '正在使用的运行出口与专属热备固定展示在上方卡片中，不会重复列在下方未使用的候选池里。'
-                  : '刷新国家节点池时系统会优先探测已收藏节点，节点上线后将自动出现在候选池顶部。'
-              }}
-            </span>
-            <button type="button" class="secondary empty-action" @click="emit('open-favorites')">
-              打开收藏管理 ({{ totalKnownFavorites }})
-            </button>
-          </template>
-          <template v-else>
-            <strong>{{ rows.length === 0 ? '没有符合条件的代理' : '当前筛选下没有额外候选节点' }}</strong>
-            <span>调整筛选条件、清空关键词，或刷新国家节点池获取最新候选。</span>
-          </template>
+          <strong>{{ rows.length === 0 ? '没有符合条件的代理' : '当前筛选下没有额外候选节点' }}</strong>
+          <span>调整筛选条件、清空关键词，或刷新国家节点池获取最新候选。</span>
         </div>
       </div>
     </section>
@@ -787,8 +745,9 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
 
 .card-metrics {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
   padding: 10px 12px;
   border-radius: 9px;
   background: var(--subtle);
@@ -798,6 +757,10 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
   display: grid;
   gap: 3px;
   min-width: 0;
+}
+
+.metric-quality {
+  justify-items: start;
 }
 
 .metric-right {
@@ -890,6 +853,14 @@ code.metric-value {
   justify-content: space-between;
   gap: 8px;
   font-size: 11px;
+}
+
+.standby-meta-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
 }
 
 .standby-meta {
@@ -1030,34 +1001,10 @@ tbody tr:hover {
   font-size: 14px;
 }
 
-.empty-action {
-  margin-top: 8px;
-  min-height: 34px;
-  padding: 0 14px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--subtle);
-  color: var(--text);
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.empty-action:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-.fav-runtime-hint {
-  color: #d97706;
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
 .quality-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
 }
 
 .quality-badge {
@@ -1072,6 +1019,20 @@ tbody tr:hover {
   border: 1px solid var(--border);
   background: var(--subtle);
   color: var(--text-secondary);
+}
+
+.quality-badge.compact {
+  min-width: 40px;
+  padding: 1px 6px;
+  font-size: 11.5px;
+}
+
+.quality-badge.mini {
+  min-width: 34px;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  line-height: 1.5;
 }
 
 .quality-badge.high {
@@ -1104,6 +1065,12 @@ tbody tr:hover {
   color: var(--muted-text);
 }
 
+.proto-tag.mini {
+  padding: 0 4px;
+  font-size: 9.5px;
+  line-height: 1.5;
+}
+
 .proto-tag.udp {
   border-color: color-mix(in srgb, #10b981 45%, var(--border));
   background: color-mix(in srgb, #10b981 12%, var(--panel));
@@ -1128,6 +1095,16 @@ tbody tr:hover {
 
   .exit-card-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 440px) {
+  .card-metrics {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .metric-ip {
+    grid-column: 1 / -1;
   }
 }
 </style>

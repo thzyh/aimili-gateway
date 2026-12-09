@@ -389,6 +389,8 @@ class FavoritesAndStandbyPromoteTests(unittest.TestCase):
                 self.assertEqual(len(listed["items"]), 1)
                 self.assertTrue(listed["items"][0]["online"])
                 self.assertEqual(listed["items"][0]["in_use_by"], "slot:2")
+                self.assertGreater(listed["items"][0]["quality_score"], 0)
+                self.assertEqual(listed["items"][0]["proto"], "tcp")
 
     def test_kill_unregistered_slot_processes_protects_swapped_standby_tunnel(self):
         """互换后原槽位 OpenVPN 进程带有 AIMILI_SLOT=2 但登记在 dedicated_standbys[3]，绝不可被误杀。"""

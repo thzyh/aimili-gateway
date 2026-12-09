@@ -707,6 +707,15 @@ func applySlotSnapshot(group *domain.ProxyGroup, slot aimili.Slot) {
 	if ipQuality := strings.ToLower(strings.TrimSpace(slot.IPQuality)); ipQuality != "" {
 		group.IPQuality = ipQuality
 	}
+	if slot.QualityScore > 0 {
+		group.QualityScore = slot.QualityScore
+	}
+	if len(slot.QualityReasons) > 0 {
+		group.QualityReasons = strings.Join(slot.QualityReasons, ",")
+	}
+	if proto := strings.ToLower(strings.TrimSpace(slot.Proto)); proto != "" {
+		group.Proto = proto
+	}
 	group.IsFavorite = slot.IsFavorite
 	group.FavoriteID = slot.FavoriteID
 	group.FavoriteNote = slot.FavoriteNote

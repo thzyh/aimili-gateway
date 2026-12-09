@@ -215,7 +215,7 @@ func TestReplaceMainAliasWriteFailureRestoresOldMainAndAliases(t *testing.T) {
 
 			_, err := fixture.orchestratorWithMax(t, 3).ReplaceCandidate(context.Background(), "new-main", "agw-main")
 			oldRuntime := aimili.MainStatus{CandidateID: "old-main", Country: "US", CountryName: "United States", ProxyType: "datacenter", ExitIP: "203.0.113.10", Port: 7928, EgressOK: true, Active: true}
-			if fixture.aimili.mainStatus != oldRuntime {
+			if !reflect.DeepEqual(fixture.aimili.mainStatus, oldRuntime) {
 				t.Fatalf("AimiliVPN main runtime not restored: %#v", fixture.aimili.mainStatus)
 			}
 			if len(fixture.xui.updated) != 0 || len(fixture.xui.updateNames) != 0 {

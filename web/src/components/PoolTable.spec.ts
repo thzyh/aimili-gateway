@@ -98,3 +98,32 @@ it('renders candidate quality score, protocol badge, and localized reason toolti
   expect(title).toContain('高带宽')
   expect(title).toContain('低拥堵')
 })
+
+it('renders quality score and protocol badge on active runtime cards and dedicated standbys', () => {
+  const scoredRuntime = rows.map(item => (
+    item.id === 'agw-main'
+      ? { ...item, qualityScore: 91.2, qualityReasons: ['proto:udp', 'ip:residential'], proto: 'udp' }
+      : { ...item, qualityScore: 68.5, qualityReasons: ['latency:good'], proto: 'tcp' }
+  ))
+  const scoredStandbys = standbys.map(sb => (
+    sb.index === 0
+      ? { ...sb, quality_score: 82.6, quality_reasons: ['proto:udp', 'load:light'], proto: 'udp' }
+      : sb
+  ))
+  const wrapper = mount(PoolTable, {
+    props: { rows: scoredRuntime, protocol: 'vless', busy: '', standbys: scoredStandbys },
+  })
+  const mainQuality = wrapper.get('[data-row-quality="agw-main"]')
+  expect(mainQuality.text()).toContain('91 分')
+  expect(mainQuality.text()).toContain('UDP')
+  expect(mainQuality.attributes('title') ?? '').toContain('UDP 优先')
+
+  const slotQuality = wrapper.get('[data-row-quality="slot-one"]')
+  expect(slotQuality.text()).toContain('69 分')
+  expect(slotQuality.text()).toContain('TCP')
+
+  const standbyQuality = wrapper.get('[data-standby-quality="agw-main"]')
+  expect(standbyQuality.text()).toContain('83 分')
+  expect(standbyQuality.text()).toContain('UDP')
+  expect(standbyQuality.attributes('title') ?? '').toContain('低拥堵')
+})

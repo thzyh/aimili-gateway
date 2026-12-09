@@ -12,7 +12,6 @@ defineProps<{
   status: '' | PoolStatusGroup
   sort: string
   search?: string
-  favoritesOnly?: boolean
   favoritesCount?: number
 }>()
 
@@ -23,7 +22,6 @@ const emit = defineEmits<{
   status: [value: '' | PoolStatusGroup]
   sort: [value: string]
   search: [value: string]
-  'update:favoritesOnly': [value: boolean]
   'open-favorites': []
 }>()
 </script>
@@ -99,16 +97,6 @@ const emit = defineEmits<{
     </select>
     <button
       type="button"
-      data-favorites-only
-      :class="['fav-filter-btn', { active: favoritesOnly }]"
-      :aria-pressed="!!favoritesOnly"
-      title="只显示已收藏的候选节点"
-      @click="emit('update:favoritesOnly', !favoritesOnly)"
-    >
-      ★ 仅看收藏
-    </button>
-    <button
-      type="button"
       data-open-favorites
       class="fav-manage-btn"
       title="查看与管理全部收藏节点（含当前离线收藏）"
@@ -155,7 +143,6 @@ const emit = defineEmits<{
   font-size: 13px;
 }
 
-.fav-filter-btn,
 .fav-manage-btn {
   height: 36px;
   padding: 0 11px;
@@ -170,10 +157,9 @@ const emit = defineEmits<{
   cursor: pointer;
 }
 
-.fav-filter-btn.active {
-  border-color: var(--warning);
-  background: color-mix(in srgb, var(--warning) 15%, var(--panel));
-  color: var(--warning);
+.fav-manage-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .filters select {

@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import type { FavoriteNodePayload } from '../api/client'
 import AppIcon from './AppIcon.vue'
 import { countryDisplayName } from './errorMessages'
+import { qualityTier, qualityTooltip } from './qualityScore'
 
 defineProps<{
   items: FavoriteNodePayload[]
@@ -83,6 +84,14 @@ function usageLabel(inUseBy?: string): string {
               <span class="type-pill">{{ typeLabel(item) }}</span>
               <span :class="['online-pill', item.online ? 'online' : 'offline']">
                 {{ item.online ? (item.latency_ms ? `在线 · ${item.latency_ms}ms` : '在线') : '当前离线' }}
+              </span>
+              <span
+                v-if="item.quality_score && item.quality_score > 0"
+                class="fav-quality-wrap"
+                :title="qualityTooltip(item.quality_score, item.quality_reasons, item.proto)"
+              >
+                <span :class="['quality-pill', 'mono', qualityTier(item.quality_score)]">{{ Math.round(item.quality_score) }} 分</span>
+                <span v-if="item.proto" :class="['proto-pill', 'mono', item.proto]">{{ item.proto.toUpperCase() }}</span>
               </span>
               <span v-if="usageLabel(item.in_use_by)" class="usage-pill">{{ usageLabel(item.in_use_by) }}</span>
             </div>
@@ -226,6 +235,40 @@ h2 {
 .online-pill.online { color: var(--healthy); background: color-mix(in srgb, var(--healthy) 12%, var(--panel)); }
 .online-pill.offline { color: var(--muted-text); background: var(--panel); }
 .usage-pill { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); }
+.fav-quality-wrap { display: inline-flex; align-items: center; gap: 4px; }
+.quality-pill {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted-text);
+  font-size: 11px;
+  font-weight: 700;
+}
+.quality-pill.high {
+  border-color: color-mix(in srgb, #10b981 42%, var(--border));
+  background: color-mix(in srgb, #10b981 12%, var(--panel));
+  color: #059669;
+}
+.quality-pill.mid {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  color: var(--accent);
+}
+.proto-pill {
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted-text);
+  font-size: 10px;
+  font-weight: 700;
+}
+.proto-pill.udp {
+  border-color: color-mix(in srgb, #10b981 45%, var(--border));
+  background: color-mix(in srgb, #10b981 12%, var(--panel));
+  color: #059669;
+}
 .fav-meta {
   display: flex;
   flex-wrap: wrap;

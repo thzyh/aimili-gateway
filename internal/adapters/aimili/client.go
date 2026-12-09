@@ -149,9 +149,12 @@ type Slot struct {
 	Number              int     `json:"slot"`
 	Country             string  `json:"country"`
 	CountryName         string  `json:"country_name"`
-	ProxyType           string  `json:"proxy_type"`
-	IPQuality           string  `json:"ip_quality,omitempty"`
-	IsFavorite          bool    `json:"is_favorite,omitempty"`
+	ProxyType           string   `json:"proxy_type"`
+	IPQuality           string   `json:"ip_quality,omitempty"`
+	QualityScore        float64  `json:"quality_score,omitempty"`
+	QualityReasons      []string `json:"quality_reasons,omitempty"`
+	Proto               string   `json:"proto,omitempty"`
+	IsFavorite          bool     `json:"is_favorite,omitempty"`
 	FavoriteID          string  `json:"favorite_id,omitempty"`
 	FavoriteNote        string  `json:"favorite_note,omitempty"`
 	Port                int     `json:"port"`
@@ -193,6 +196,9 @@ type DedicatedStandby struct {
 	NextAttemptAt   float64  `json:"next_attempt_at"`
 	StartedAt       float64  `json:"started_at"`
 	IPQualityStatus string   `json:"ip_quality_status"`
+	QualityScore    float64  `json:"quality_score,omitempty"`
+	QualityReasons  []string `json:"quality_reasons,omitempty"`
+	Proto           string   `json:"proto,omitempty"`
 	IsFavorite      bool     `json:"is_favorite,omitempty"`
 	FavoriteID      string   `json:"favorite_id,omitempty"`
 	FavoriteNote    string   `json:"favorite_note,omitempty"`
@@ -208,9 +214,12 @@ type MainStatus struct {
 	CandidateID         string `json:"candidate_id"`
 	Country             string `json:"country"`
 	CountryName         string `json:"country_name"`
-	ProxyType           string `json:"proxy_type"`
-	IPQuality           string `json:"ip_quality,omitempty"`
-	IsFavorite          bool   `json:"is_favorite,omitempty"`
+	ProxyType           string   `json:"proxy_type"`
+	IPQuality           string   `json:"ip_quality,omitempty"`
+	QualityScore        float64  `json:"quality_score,omitempty"`
+	QualityReasons      []string `json:"quality_reasons,omitempty"`
+	Proto               string   `json:"proto,omitempty"`
+	IsFavorite          bool     `json:"is_favorite,omitempty"`
 	FavoriteID          string `json:"favorite_id,omitempty"`
 	FavoriteNote        string `json:"favorite_note,omitempty"`
 	ExitIP              string `json:"exit_ip"`

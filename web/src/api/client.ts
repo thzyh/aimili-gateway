@@ -72,6 +72,7 @@ export interface DedicatedStandbyPayload {
   node_id?: string; country?: string; proxy_type?: ProxyType; candidate_ip?: string; exit_ip?: string
   egress_ok: boolean; checked_at?: number; last_error_code?: string
   attempt_count?: number; next_attempt_at?: number; started_at?: number; ip_quality_status?: string
+  quality_score?: number; quality_reasons?: string[]; proto?: string
   is_favorite?: boolean; favorite_id?: string; favorite_note?: string
 }
 export interface PromoteStandbyPayload {
@@ -82,6 +83,7 @@ export interface FavoriteNodePayload {
   proxy_type: string; ip_quality?: string; owner?: string; note?: string
   created_at: number; updated_at: number; last_seen_at: number
   online?: boolean; matched_node_id?: string; latency_ms?: number; in_use_by?: string
+  quality_score?: number; quality_reasons?: string[]; proto?: string
 }
 export interface FavoriteListPayload {
   items: FavoriteNodePayload[]; max_items: number

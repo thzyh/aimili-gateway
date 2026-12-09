@@ -689,3 +689,29 @@ func TestApplyLiveSlotHealthTreatsUncheckedFreshSlotAsProvisioningNotFault(t *te
 		t.Fatalf("expected degraded for checked failed slot, got status=%s err=%s", failed.Status, failed.LastErrorCode)
 	}
 }
+
+func TestApplySlotSnapshotCopiesQualityScoreAndProto(t *testing.T) {
+	group := domain.ProxyGroup{
+		ID:         "agw-jp-res-1",
+		AimiliSlot: 0,
+	}
+	applySlotSnapshot(&group, aimili.Slot{
+		Number:         0,
+		NodeID:         "jp_udp_1",
+		Country:        "JP",
+		ProxyType:      "residential",
+		QualityScore:   84.5,
+		QualityReasons: []string{"proto:udp", "ip:residential"},
+		Proto:          "UDP",
+		EgressOK:       true,
+	})
+	if group.QualityScore != 84.5 {
+		t.Fatalf("expected QualityScore 84.5, got %v", group.QualityScore)
+	}
+	if group.QualityReasons != "proto:udp,ip:residential" {
+		t.Fatalf("expected joined QualityReasons, got %q", group.QualityReasons)
+	}
+	if group.Proto != "udp" {
+		t.Fatalf("expected lowercase proto udp, got %q", group.Proto)
+	}
+}

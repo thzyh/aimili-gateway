@@ -28,6 +28,7 @@ import QrCodeDialog from '../components/QrCodeDialog.vue'
 import UiNotice from '../components/UiNotice.vue'
 import { codeFromError, countryDisplayName, messageForCode, type NoticeKind, type UiNoticeData } from '../components/errorMessages'
 import { poolStatusGroup, type PoolStatusGroup } from '../components/poolStatus'
+import { qualityTier, qualityTooltip } from '../components/qualityScore'
 
 const props = defineProps<{ protocol: 'vless' | 'socks5h' }>()
 const groups = ref<ProxyGroupPayload[]>([])
@@ -61,7 +62,6 @@ const replacementCountry = ref('')
 const replacementType = ref('')
 const replacementSearch = ref('')
 const qrModal = ref<{ title: string; subtitle: string; uri: string } | null>(null)
-const favoritesOnly = ref(false)
 const favoritesOpen = ref(false)
 const favoritesBusy = ref(false)
 const favoritesList = ref<FavoriteNodePayload[]>([])
@@ -136,7 +136,6 @@ const rows = computed(() => {
         (!country.value || row.countryCode === country.value)
         && (!proxyType.value || row.proxyType === proxyType.value)
         && (!status.value || poolStatusGroup(row.status) === status.value)
-        && (!favoritesOnly.value || !!row.isFavorite)
         && matchesSearch(row, kw)
       )
     })
@@ -202,8 +201,11 @@ const standbyCandidateLabel = (row: ProxyGroupPayload) => {
 }
 const standbySummaryState = (row: DedicatedStandbyPayload) =>
   ({ disabled: '未启用', preparing: '正在准备', ready: '已就绪', degraded: '检查异常', waiting_manual: '等待人工处理', retry_wait: '等待重试' } as Record<string, string>)[row.status] || '尚无状态'
-const standbySummaryMeta = (row: DedicatedStandbyPayload) =>
-  `${standbyTargetLabel(row)} · ${standbySummaryState(row)} · ${row.egress_ok ? '真实出口有效' : '真实出口未就绪'}${row.exit_ip || row.candidate_ip ? ` · ${row.exit_ip || row.candidate_ip}` : ''}`
+const standbySummaryMeta = (row: DedicatedStandbyPayload) => {
+  const scorePart = row.quality_score && row.quality_score > 0 ? ` · ${Math.round(row.quality_score)}分` : ''
+  const protoPart = row.proto ? ` ${row.proto.toUpperCase()}` : ''
+  return `${standbyTargetLabel(row)} · ${standbySummaryState(row)} · ${row.egress_ok ? '真实出口有效' : '真实出口未就绪'}${row.exit_ip || row.candidate_ip ? ` · ${row.exit_ip || row.candidate_ip}` : ''}${scorePart}${protoPart}`
+}
 const lastSyncedLabel = computed(() => {
   if (!lastSyncedAt.value) return '刚刚同步'
   return new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(lastSyncedAt.value))
@@ -1013,7 +1015,6 @@ function formatRefreshTime(value?: number): string {
         :status="status"
         :sort="sort"
         :search="search"
-        :favorites-only="favoritesOnly"
         :favorites-count="favoritesList.length"
         @country="country = $event"
         @supplement-country="supplementCountry = $event"
@@ -1021,7 +1022,6 @@ function formatRefreshTime(value?: number): string {
         @status="status = $event"
         @sort="sort = $event"
         @search="search = $event"
-        @update:favorites-only="favoritesOnly = $event"
         @open-favorites="favoritesOpen = true; void loadFavorites()"
       />
       <div data-pool-stats class="pool-stats">
@@ -1070,8 +1070,6 @@ function formatRefreshTime(value?: number): string {
       :busy="standbyBusy ? 'standby' : busy"
       :busy-row-ids="busyRowIds"
       :standbys="dedicatedStandbys"
-      :favorites-only="favoritesOnly"
-      :favorites-count="favoritesList.length"
       @copy="copyAddress"
       @qr="openQrDialog"
       @check="checkRow"
@@ -1079,7 +1077,6 @@ function formatRefreshTime(value?: number): string {
       @standby-manual="openStandbyManual"
       @standby-promote="openStandbyPromote"
       @toggle-favorite="toggleFavorite"
-      @open-favorites="favoritesOpen = true; void loadFavorites()"
     />
 
     <FavoritesDialog
@@ -1112,6 +1109,12 @@ function formatRefreshTime(value?: number): string {
             <span class="compare-label">当前运行出口</span>
             <strong>{{ countryDisplayName(promoteModal.row.countryCode, [{ code: promoteModal.row.countryCode, name: promoteModal.row.countryName || promoteModal.row.countryCode }]) }} · {{ proxyTypeLabel(promoteModal.row) }}</strong>
             <code class="mono compare-ip">{{ promoteModal.row.exitIp || promoteModal.row.candidateIp || '—' }}</code>
+            <div class="compare-quality" :title="qualityTooltip(promoteModal.row.qualityScore, promoteModal.row.qualityReasons, promoteModal.row.proto)">
+              <span :class="['quality-badge', 'mono', qualityTier(promoteModal.row.qualityScore)]">
+                {{ promoteModal.row.qualityScore && promoteModal.row.qualityScore > 0 ? `${Math.round(promoteModal.row.qualityScore)} 分` : '评分 —' }}
+              </span>
+              <span v-if="promoteModal.row.proto" :class="['proto-tag', 'mono', promoteModal.row.proto]">{{ promoteModal.row.proto.toUpperCase() }}</span>
+            </div>
           </div>
           <span class="compare-arrow" :class="{ swap: promoteModal.swap && promoteModal.row.status === 'ready' }" aria-hidden="true">
             {{ promoteModal.swap && promoteModal.row.status === 'ready' ? '⇄' : '→' }}
@@ -1123,6 +1126,12 @@ function formatRefreshTime(value?: number): string {
             </span>
             <strong>{{ countryDisplayName(promoteModal.standby.country || '', [{ code: promoteModal.standby.country || '', name: promoteModal.standby.country || '' }]) }} · {{ promoteModal.standby.proxy_type === 'residential' ? '住宅' : '公开代理 / 机房' }}</strong>
             <code class="mono compare-ip">{{ promoteModal.standby.exit_ip || promoteModal.standby.candidate_ip || '—' }}</code>
+            <div class="compare-quality" :title="qualityTooltip(promoteModal.standby.quality_score, promoteModal.standby.quality_reasons, promoteModal.standby.proto)">
+              <span :class="['quality-badge', 'mono', qualityTier(promoteModal.standby.quality_score)]">
+                {{ promoteModal.standby.quality_score && promoteModal.standby.quality_score > 0 ? `${Math.round(promoteModal.standby.quality_score)} 分` : '评分 —' }}
+              </span>
+              <span v-if="promoteModal.standby.proto" :class="['proto-tag', 'mono', promoteModal.standby.proto]">{{ promoteModal.standby.proto.toUpperCase() }}</span>
+            </div>
           </div>
         </div>
 
@@ -1266,6 +1275,14 @@ function formatRefreshTime(value?: number): string {
         <p v-if="!replacementCandidates.length" class="empty-hint">当前筛选没有可用候选，请调整国家、IP 类型或关键词。</p>
 
         <template v-if="replacementMode === 'active'">
+          <div v-if="replacementTargetRow" class="replace-current-summary" :title="qualityTooltip(replacementTargetRow.qualityScore, replacementTargetRow.qualityReasons, replacementTargetRow.proto)">
+            <span class="replace-current-label">当前运行</span>
+            <span class="mono">{{ countryDisplayName(replacementTargetRow.countryCode, [{ code: replacementTargetRow.countryCode, name: replacementTargetRow.countryName || replacementTargetRow.countryCode }]) }} · {{ replacementTargetRow.exitIp || replacementTargetRow.candidateIp || '—' }}</span>
+            <span :class="['quality-badge', 'mono', qualityTier(replacementTargetRow.qualityScore)]">
+              {{ replacementTargetRow.qualityScore && replacementTargetRow.qualityScore > 0 ? `${Math.round(replacementTargetRow.qualityScore)} 分` : '评分 —' }}
+            </span>
+            <span v-if="replacementTargetRow.proto" :class="['proto-tag', 'mono', replacementTargetRow.proto]">{{ replacementTargetRow.proto.toUpperCase() }}</span>
+          </div>
           <p class="mode-desc">
             目标为 <strong>{{ replacementTargetLabel(replacementTargetRow) }}</strong>。系统优先采用先建后拆替换当前出口位，保留公网端口和入站；新候选验证失败时自动保留原健康出口。
           </p>
@@ -1296,6 +1313,13 @@ function formatRefreshTime(value?: number): string {
           </p>
           <dl class="standby-details">
             <div><dt>当前状态</dt><dd>{{ standbySummaryState(standbyManualRow) }}</dd></div>
+            <div v-if="standbyManualRow.quality_score && standbyManualRow.quality_score > 0">
+              <dt>当前热备评分</dt>
+              <dd class="compare-quality" :title="qualityTooltip(standbyManualRow.quality_score, standbyManualRow.quality_reasons, standbyManualRow.proto)">
+                <span :class="['quality-badge', 'mono', qualityTier(standbyManualRow.quality_score)]">{{ Math.round(standbyManualRow.quality_score) }} 分</span>
+                <span v-if="standbyManualRow.proto" :class="['proto-tag', 'mono', standbyManualRow.proto]">{{ standbyManualRow.proto.toUpperCase() }}</span>
+              </dd>
+            </div>
             <div><dt>恢复轮次</dt><dd class="mono">{{ standbyManualRow.attempt_count ?? 0 }}</dd></div>
             <div v-if="standbyManualRow.last_error_code">
               <dt>最近原因</dt>
@@ -1384,6 +1408,79 @@ function formatRefreshTime(value?: number): string {
 .compare-ip {
   font-size: 12.5px;
   color: var(--text-secondary);
+}
+
+.compare-quality {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.replace-current-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--subtle);
+  font-size: 12px;
+}
+
+.replace-current-label {
+  color: var(--muted-text);
+  font-weight: 700;
+}
+
+.quality-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 40px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-secondary);
+}
+
+.quality-badge.high {
+  border-color: color-mix(in srgb, #10b981 42%, var(--border));
+  background: color-mix(in srgb, #10b981 12%, var(--panel));
+  color: #059669;
+}
+
+.quality-badge.mid {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  color: var(--accent);
+}
+
+.quality-badge.low,
+.quality-badge.muted {
+  color: var(--muted-text);
+}
+
+.proto-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted-text);
+}
+
+.proto-tag.udp {
+  border-color: color-mix(in srgb, #10b981 45%, var(--border));
+  background: color-mix(in srgb, #10b981 12%, var(--panel));
+  color: #059669;
 }
 
 .compare-arrow {
