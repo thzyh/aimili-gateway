@@ -1031,17 +1031,28 @@ def safe_main_status() -> dict[str, Any]:
     if not active and active_openvpn_identity.get("id") == active_id:
         active = dict(active_openvpn_identity)
     repair = egress_repair_store.get("main")
+    main_egress_ok = bool(running and active_id and state.get("proxy_ok"))
+    main_runtime = {
+        "id": active_id,
+        "egress_ok": main_egress_ok,
+        "checked_at": (
+            state.get("last_check_at")
+            or state.get("checked_at")
+            or state.get("updated_at")
+            or 0
+        ),
+    }
     return {
         "candidate_id": active_id,
         "country": str(active.get("country_short") or active.get("country") or "").upper() if active else "",
         "country_name": str(active.get("country") or "") if active else "",
         "proxy_type": normalize_proxy_type(active.get("ip_type")) if active else "",
         **({"ip_quality": str(active.get("quality") or "").strip().lower()} if active and str(active.get("quality") or "").strip() else {}),
-        **(_node_quality_fields({"id": active_id, "checked_at": state.get("checked_at") or state.get("updated_at") or 0}, active) if active else {}),
+        **(_node_quality_fields(main_runtime, active) if active else {}),
         **(_favorite_fields_for_node(active) if active else {}),
         "exit_ip": str(state.get("proxy_ip") or "") if running and state.get("proxy_ok") else "",
         "port": int(state.get("proxy_port") or LOCAL_PROXY_PORT),
-        "egress_ok": bool(running and active_id and state.get("proxy_ok")),
+        "egress_ok": main_egress_ok,
         "active": bool(running and active_id),
         "repair_status": repair.get("status", ""),
         "auto_repair_attempted": int(repair.get("attempt_count") or 0) > 0,
@@ -5809,11 +5820,15 @@ def _node_quality_fields(
     rt_lat = recovery_policy.number((runtime or {}).get("latency_ms"), 0.0)
     if rt_lat > 0:
         merged["latency_ms"] = rt_lat
-    best_checked = max(
-        recovery_policy.number(merged.get("probed_at"), 0.0),
-        recovery_policy.number((runtime or {}).get("egress_checked_at"), 0.0),
-        recovery_policy.number((runtime or {}).get("checked_at"), 0.0),
-    )
+    runtime_healthy = not isinstance(runtime, dict) or runtime.get("egress_ok") is not False
+    checked_candidates = [recovery_policy.number(merged.get("probed_at"), 0.0)]
+    if runtime_healthy and isinstance(runtime, dict):
+        checked_candidates.extend([
+            recovery_policy.number(runtime.get("egress_checked_at"), 0.0),
+            recovery_policy.number(runtime.get("checked_at"), 0.0),
+            recovery_policy.number(runtime.get("last_check_at"), 0.0),
+        ])
+    best_checked = max(checked_candidates)
     if best_checked > 0:
         merged["probed_at"] = best_checked
     if not node_id and not merged.get("ip_type") and recovery_policy.node_latency_ms(merged, -1.0) <= 0:
@@ -5845,33 +5860,49 @@ def _favorite_fields_for_node(node: dict[str, Any] | None) -> dict[str, Any]:
     return fields
 
 
-def _favorite_in_use_target(fav: dict[str, Any]) -> str:
-    """检查收藏条目当前是否正在被主连接、普通出口或专属热备使用。"""
-    main = safe_main_status()
+def _favorite_in_use_runtime(
+    fav: dict[str, Any],
+    *,
+    main_snapshot: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """检查收藏条目当前是否正在被主连接、普通出口或专属热备使用，并返回实时运行态快照。"""
+    main = main_snapshot if main_snapshot is not None else safe_main_status()
     if main.get("active"):
         matched_main = favorite_store.match_node(main)
         if matched_main and matched_main.get("id") == fav.get("id"):
-            return "main"
+            return "main", dict(main)
     with exit_slots_lock:
         for slot_idx, slot in exit_slots.items():
             proc = slot.get("process")
             if proc is not None and proc.poll() is None:
                 matched = favorite_store.match_node(slot)
                 if matched and matched.get("id") == fav.get("id"):
-                    return f"slot:{slot_idx}"
+                    return f"slot:{slot_idx}", dict(slot)
     with dedicated_standby_lock:
         for sb_idx, rt in dedicated_standbys.items():
             proc = rt.get("process")
             if proc is not None and proc.poll() is None:
                 matched = favorite_store.match_node(rt)
                 if matched and matched.get("id") == fav.get("id"):
-                    return f"standby:{sb_idx}"
-    return ""
+                    return f"standby:{sb_idx}", dict(rt)
+    return "", None
+
+
+def _favorite_in_use_target(fav: dict[str, Any]) -> str:
+    """检查收藏条目当前是否正在被主连接、普通出口或专属热备使用。"""
+    target, _ = _favorite_in_use_runtime(fav)
+    return target
 
 
 def list_favorites() -> dict[str, Any]:
     nodes = read_nodes()
+    nodes_by_id = {
+        str(node.get("id") or "").strip(): node
+        for node in nodes
+        if str(node.get("id") or "").strip()
+    }
     available_nodes = [n for n in nodes if n.get("probe_status") == "available"]
+    main_snapshot = safe_main_status()
     now = time.time()
     freshness = _recovery_settings()["freshnessSeconds"]
     enriched: list[dict[str, Any]] = []
@@ -5882,25 +5913,44 @@ def list_favorites() -> dict[str, Any]:
             if m and m.get("id") == fav.get("id"):
                 matched_node = node
                 break
+        in_use_by, in_use_runtime = _favorite_in_use_runtime(fav, main_snapshot=main_snapshot)
+        cached_node = matched_node
+        if cached_node is None and in_use_runtime:
+            rt_nid = str(
+                in_use_runtime.get("node_id")
+                or in_use_runtime.get("candidate_id")
+                or fav.get("node_id")
+                or ""
+            ).strip()
+            cached_node = nodes_by_id.get(rt_nid)
         item = dict(fav)
-        item["online"] = matched_node is not None
-        item["matched_node_id"] = str(matched_node.get("id") or "") if matched_node else ""
+        item["online"] = matched_node is not None or bool(in_use_by)
+        item["matched_node_id"] = str(matched_node.get("id") or "") if matched_node else (
+            str((in_use_runtime or {}).get("node_id") or (in_use_runtime or {}).get("candidate_id") or "")
+        )
         item["latency_ms"] = (
             int(recovery_policy.node_latency_ms(matched_node, 0.0))
             if matched_node and recovery_policy.node_latency_ms(matched_node, -1.0) > 0
             else 0
         )
-        in_use_by = _favorite_in_use_target(fav)
         item["in_use_by"] = in_use_by
-        quality_source = matched_node
-        if quality_source is None and in_use_by:
-            quality_source = {
-                "id": fav.get("node_id") or "",
-                "ip_type": fav.get("proxy_type") or "",
-                "probed_at": fav.get("last_seen_at") or 0,
-            }
-        if quality_source is not None:
-            item.update(_node_quality_fields(None, quality_source, now=now, freshness=freshness))
+        if in_use_by == "main" and in_use_runtime and in_use_runtime.get("quality_score"):
+            item["quality_score"] = in_use_runtime["quality_score"]
+            item["quality_reasons"] = list(in_use_runtime.get("quality_reasons") or [])
+            if in_use_runtime.get("proto"):
+                item["proto"] = in_use_runtime["proto"]
+        else:
+            fallback_node = cached_node
+            if fallback_node is None and in_use_by:
+                fallback_node = {
+                    "id": fav.get("node_id") or "",
+                    "ip_type": fav.get("proxy_type") or "",
+                    "probed_at": fav.get("last_seen_at") or 0,
+                }
+            if in_use_runtime is not None or fallback_node is not None:
+                item.update(
+                    _node_quality_fields(in_use_runtime, fallback_node, now=now, freshness=freshness)
+                )
         enriched.append(item)
     return {"items": enriched, "max_items": favorites.MAX_FAVORITES}
 

@@ -429,6 +429,110 @@ class FavoritesAndStandbyPromoteTests(unittest.TestCase):
             self.assertNotIn(42001, killed)
             self.assertIn(42099, killed)
 
+    def test_quality_score_consistent_between_runtime_standby_and_favorites(self):
+        """同一节点在运行出口、专属热备、主连接与收藏管理中的优选评分必须完全一致。"""
+        with tempfile.TemporaryDirectory() as root:
+            fstore = favorites.FavoriteStore(Path(root) / "favorites.json")
+            now = 1_800_000_000.0
+            stale_probe = now - 3600.0  # 1 小时前的旧候选探测时间
+            fresh_check = now - 15.0    # 15 秒前的实时健康巡检时间
+
+            slot_node = {
+                "id": "JP_217.178.24.158_58154_udp",
+                "ip": "217.178.24.158",
+                "exit_ip": "217.178.24.158",
+                "country_short": "JP",
+                "country": "日本",
+                "ip_type": "residential",
+                "quality": "normal",
+                "probe_status": "available",
+                "egress_latency_ms": 608,
+                "speed": 150_000_000,
+                "sessions": 8,
+                "probed_at": stale_probe,
+            }
+            standby_node = {
+                "id": "JP_60.121.52.130_1945_tcp",
+                "ip": "60.121.52.130",
+                "exit_ip": "60.121.52.130",
+                "country_short": "JP",
+                "country": "日本",
+                "ip_type": "datacenter",
+                "quality": "proxy",
+                "probe_status": "available",
+                "egress_latency_ms": 1148,
+                "speed": 120_000_000,
+                "sessions": 30,
+                "probed_at": stale_probe,
+            }
+            main_node = {
+                "id": "JP_183.180.185.73_1024_udp",
+                "ip": "183.180.185.73",
+                "exit_ip": "1.21.53.180",
+                "country_short": "JP",
+                "country": "日本",
+                "ip_type": "residential",
+                "quality": "normal",
+                "probe_status": "available",
+                "egress_latency_ms": 500,
+                "speed": 140_000_000,
+                "sessions": 25,
+                "probed_at": stale_probe,
+            }
+
+            fstore.upsert(node_id=slot_node["id"], ip=slot_node["ip"], exit_ip=slot_node["exit_ip"], country_short="JP", country="日本", proxy_type="residential")
+            fstore.upsert(node_id=standby_node["id"], ip=standby_node["ip"], exit_ip=standby_node["exit_ip"], country_short="JP", country="日本", proxy_type="datacenter")
+            fstore.upsert(node_id=main_node["id"], ip=main_node["ip"], exit_ip=main_node["exit_ip"], country_short="JP", country="日本", proxy_type="residential")
+
+            manager.exit_slots[1] = {
+                "slot": 1,
+                "node_id": slot_node["id"],
+                "ip": slot_node["ip"],
+                "exit_ip": slot_node["exit_ip"],
+                "country_short": "JP",
+                "country": "日本",
+                "ip_type": "residential",
+                "status": "up",
+                "egress_ok": True,
+                "egress_checked_at": fresh_check,
+                "latency_ms": 12,
+                "process": FakeProcess(alive=True),
+            }
+            manager.dedicated_standbys[2] = {
+                "index": 2,
+                "target": "slot:1",
+                "node_id": standby_node["id"],
+                "candidate_ip": standby_node["ip"],
+                "exit_ip": standby_node["exit_ip"],
+                "country_short": "JP",
+                "proxy_type": "datacenter",
+                "egress_ok": True,
+                "checked_at": fresh_check,
+                "process": FakeProcess(alive=True),
+            }
+
+            nodes = [slot_node, standby_node, main_node]
+            main_state = {"proxy_ok": True, "proxy_ip": main_node["exit_ip"], "proxy_port": 7928, "last_check_at": fresh_check}
+            with mock.patch.object(manager, "favorite_store", fstore), \
+                 mock.patch.object(manager, "read_nodes", return_value=nodes), \
+                 mock.patch.object(manager, "get_state", return_value=main_state), \
+                 mock.patch.object(manager, "active_openvpn_running", return_value=True), \
+                 mock.patch.object(manager, "active_openvpn_node_id", main_node["id"]), \
+                 mock.patch.object(manager, "dedicated_standby_config_snapshot", return_value=[{"index": 2, "target": "slot:1", "countries": []}]), \
+                 mock.patch.object(manager.time, "time", return_value=now):
+                main_status = manager.safe_main_status()
+                slot_snap = manager.managed_slot_snapshot(1)
+                standby_snap = manager.dedicated_standby_snapshot()[0]
+                fav_by_id = {item["node_id"]: item for item in manager.list_favorites()["items"]}
+
+            self.assertIn("fresh:recent", main_status["quality_reasons"])
+            self.assertEqual(fav_by_id[main_node["id"]]["quality_score"], main_status["quality_score"])
+            self.assertEqual(fav_by_id[main_node["id"]]["quality_reasons"], main_status["quality_reasons"])
+            self.assertEqual(fav_by_id[slot_node["id"]]["quality_score"], slot_snap["quality_score"])
+            self.assertEqual(fav_by_id[slot_node["id"]]["quality_reasons"], slot_snap["quality_reasons"])
+            self.assertEqual(fav_by_id[standby_node["id"]]["quality_score"], standby_snap["quality_score"])
+            self.assertEqual(fav_by_id[standby_node["id"]]["quality_reasons"], standby_snap["quality_reasons"])
+
 
 if __name__ == "__main__":
     unittest.main()
