@@ -143,6 +143,16 @@ class NetworkStabilityOptimizationTests(unittest.TestCase):
         ranked = recovery_policy.rank_candidates([tcp_congested, udp_fast], "JP", recovery_policy.DEFAULTS, now)
         self.assertEqual(ranked[0]["id"], udp_fast["id"])
 
+        with mock.patch.object(manager, "read_nodes", return_value=[udp_fast]), \
+             mock.patch.object(manager, "reserved_slot_candidate_ids", return_value=set()), \
+             mock.patch.object(manager, "active_openvpn_node_id", ""), \
+             mock.patch.object(manager.main_assignment_coordinator, "reserved_candidate_ids", return_value=set()):
+            exported = manager.safe_candidate_snapshot()
+        self.assertEqual(len(exported), 1)
+        self.assertGreater(exported[0]["quality_score"], 70.0)
+        self.assertIn("proto:udp", exported[0]["quality_reasons"])
+        self.assertEqual(exported[0]["proto"], "udp")
+
     def test_background_scan_yields_on_1vcpu_when_user_traffic_or_load_is_high(self):
         busy_load = capacity.HostFacts(458 * 1048576, 160 * 1048576, 1, 1.05)
         idle_facts = capacity.HostFacts(458 * 1048576, 160 * 1048576, 1, 0.25)

@@ -5755,6 +5755,8 @@ def safe_candidate_snapshot() -> list[dict[str, Any]]:
     reserved.discard("")
     reserved_ips = candidate_ip_identities(reserved)
     result: list[dict[str, Any]] = []
+    now = time.time()
+    freshness = _recovery_settings()["freshnessSeconds"]
     for node in read_nodes():
         if (
             node.get("probe_status") != "available"
@@ -5768,6 +5770,12 @@ def safe_candidate_snapshot() -> list[dict[str, Any]]:
         ip_quality = str(node.get("quality") or "").strip().lower()
         if ip_quality:
             item["ip_quality"] = ip_quality
+        quality = recovery_policy.node_quality_score(node, now, freshness)
+        item["quality_score"] = quality["score"]
+        item["quality_reasons"] = quality["reasons"]
+        proto = recovery_policy.node_proto(node)
+        if proto:
+            item["proto"] = proto
         item.update(_favorite_fields_for_node(node))
         result.append(item)
     return result

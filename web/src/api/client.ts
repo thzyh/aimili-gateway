@@ -37,7 +37,7 @@ export type SubscriptionState = 'ready' | 'pending' | 'repair_required' | 'unava
 
 export interface CountryPayload { code: string; name: string; residentialCount: number; datacenterCount: number }
 export interface ProxyGroupPayload {
-  id: string; countryCode: string; countryName: string; proxyType: ProxyType; ipQuality?: string; isFavorite?: boolean; favoriteId?: string; favoriteNote?: string; status: ProxyGroupStatus
+  id: string; countryCode: string; countryName: string; proxyType: ProxyType; ipQuality?: string; qualityScore?: number; qualityReasons?: string[]; proto?: string; isFavorite?: boolean; favoriteId?: string; favoriteNote?: string; status: ProxyGroupStatus
   egressSource?: 'slot' | 'main'
 	  slotNumber?: number; fixed?: boolean
   publicPort?: number

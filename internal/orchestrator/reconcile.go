@@ -373,6 +373,11 @@ func (o *Orchestrator) Pool(ctx context.Context) ([]domain.ProxyGroup, error) {
 		}
 		standby.CountryName = candidate.CountryName
 		standby.IPQuality = strings.ToLower(strings.TrimSpace(candidate.IPQuality))
+		standby.QualityScore = candidate.QualityScore
+		if len(candidate.QualityReasons) > 0 {
+			standby.QualityReasons = strings.Join(candidate.QualityReasons, ",")
+		}
+		standby.Proto = strings.ToLower(strings.TrimSpace(candidate.Proto))
 		standby.IsFavorite = candidate.IsFavorite
 		standby.FavoriteID = candidate.FavoriteID
 		standby.FavoriteNote = candidate.FavoriteNote

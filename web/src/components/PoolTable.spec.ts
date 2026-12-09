@@ -65,3 +65,36 @@ it('shows proactive promote button only for ready standbys and emits promote and
     isFavorite: false,
   })
 })
+
+it('renders candidate quality score, protocol badge, and localized reason tooltip', () => {
+  const scoredRows = [
+    ...rows,
+    {
+      id: 'cand-udp-good',
+      countryCode: 'JP',
+      countryName: '日本',
+      proxyType: 'residential',
+      qualityScore: 86.4,
+      qualityReasons: ['proto:udp', 'speed:high', 'load:light', 'ip:residential'],
+      proto: 'udp',
+      status: 'standby',
+      fixed: false,
+      vlessPort: 0,
+      mixedPort: 0,
+      candidateIp: '198.51.100.88',
+      exitIp: '198.51.100.88',
+      candidateLatencyMs: 180,
+      vlessLatencyMs: 0,
+      socksLatencyMs: 0,
+      version: 1,
+    },
+  ] as ProxyGroupPayload[]
+  const wrapper = mount(PoolTable, { props: { rows: scoredRows, protocol: 'vless', busy: '', standbys } })
+  const cell = wrapper.get('[data-row-quality="cand-udp-good"]')
+  expect(cell.text()).toContain('86 分')
+  expect(cell.text()).toContain('UDP')
+  const title = cell.get('.quality-wrap').attributes('title') ?? ''
+  expect(title).toContain('UDP 优先')
+  expect(title).toContain('高带宽')
+  expect(title).toContain('低拥堵')
+})

@@ -71,6 +71,45 @@ const latencyTierClass = (ms: number) => {
   if (ms <= 1500) return 'latency-medium'
   return 'latency-slow'
 }
+const qualityTier = (score?: number) => {
+  if (!score || score <= 0) return 'muted'
+  if (score >= 75) return 'high'
+  if (score >= 55) return 'mid'
+  return 'low'
+}
+const formatQualityReason = (reason: string): string => {
+  const map: Record<string, string> = {
+    'proto:udp': 'UDP 优先（防 TCP 熔断）',
+    'speed:high': '高带宽 (≥100Mbps)',
+    'speed:good': '较好带宽 (≥30Mbps)',
+    'speed:low': '低带宽 (<5Mbps)',
+    'load:light': '低拥堵 (≤15 人)',
+    'load:heavy': '高拥堵 (≥80 人)',
+    'ip:residential': '纯净住宅 IP',
+    'ip:mobile': '移动住宅 IP',
+    'ip:datacenter': '公开代理 / 机房 IP',
+    'ip:unknown': 'IP 类型未知',
+    'fresh:recent': '近期已验证',
+    'latency:fast': '低延迟 (<150ms)',
+    'latency:good': '延迟良好 (<400ms)',
+    'latency:fair': '延迟一般 (<800ms)',
+    'latency:slow': '延迟偏慢',
+    'latency:high': '高延迟',
+    'latency:unknown': '延迟未知',
+  }
+  if (map[reason]) return map[reason]
+  if (reason.startsWith('verified:')) return `历史验证 ${reason.slice(9).replace('ok', ' 次通过')}`
+  if (reason.startsWith('history:')) return `历史统计 ${reason.slice(8)}`
+  return reason
+}
+const qualityTooltip = (row: ProxyGroupPayload): string => {
+  const parts = (row.qualityReasons ?? []).map(formatQualityReason)
+  if (row.proto === 'tcp') parts.unshift('TCP 隧道')
+  if (parts.length > 0) return `优选依据：${parts.join(' · ')}`
+  return row.qualityScore && row.qualityScore > 0
+    ? `后台综合优选评分 ${Math.round(row.qualityScore)} 分（综合历史稳定性、延迟、IP 类型与传输质量）`
+    : '暂无优选评分'
+}
 const checkedAt = (value?: string) =>
   value
     ? new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(value))
@@ -359,6 +398,7 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
               <th>IP 类型</th>
               <th>出口 / 节点 IP</th>
               <th>候选延迟</th>
+              <th>优选评分</th>
               <th>状态</th>
               <th>最近检测</th>
             </tr>
@@ -394,6 +434,15 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
                 <span :class="['mono', latencyTierClass(displayLatency(row))]">
                   {{ displayLatency(row) ? `${displayLatency(row)} ms` : '—' }}
                 </span>
+              </td>
+              <td class="quality-cell" :data-row-quality="row.id">
+                <div class="quality-wrap" :title="qualityTooltip(row)">
+                  <span v-if="row.qualityScore && row.qualityScore > 0" :class="['quality-badge', 'mono', qualityTier(row.qualityScore)]">
+                    {{ Math.round(row.qualityScore) }} 分
+                  </span>
+                  <span v-else class="quality-badge muted">—</span>
+                  <span v-if="row.proto" :class="['proto-tag', 'mono', row.proto]">{{ row.proto.toUpperCase() }}</span>
+                </div>
               </td>
               <td class="status-cell">
                 <div class="status-content">
@@ -1003,6 +1052,62 @@ tbody tr:hover {
   color: #d97706;
   font-size: 12.5px;
   font-weight: 600;
+}
+
+.quality-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.quality-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  border: 1px solid var(--border);
+  background: var(--subtle);
+  color: var(--text-secondary);
+}
+
+.quality-badge.high {
+  border-color: color-mix(in srgb, #10b981 42%, var(--border));
+  background: color-mix(in srgb, #10b981 12%, var(--panel));
+  color: #059669;
+}
+
+.quality-badge.mid {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  color: var(--accent);
+}
+
+.quality-badge.low,
+.quality-badge.muted {
+  color: var(--muted-text);
+}
+
+.proto-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  border: 1px solid var(--border);
+  background: var(--subtle);
+  color: var(--muted-text);
+}
+
+.proto-tag.udp {
+  border-color: color-mix(in srgb, #10b981 45%, var(--border));
+  background: color-mix(in srgb, #10b981 12%, var(--panel));
+  color: #059669;
 }
 
 @media (max-width: 1180px) {

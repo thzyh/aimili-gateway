@@ -70,9 +70,12 @@ type Candidate struct {
 	IP              string  `json:"ip"`
 	ExitIP          string  `json:"exit_ip"`
 	ExitIPCheckedAt float64 `json:"exit_ip_checked_at"`
-	ProxyType       string  `json:"proxy_type"`
-	IPQuality       string  `json:"ip_quality,omitempty"`
-	IsFavorite      bool    `json:"is_favorite,omitempty"`
+	ProxyType       string   `json:"proxy_type"`
+	IPQuality       string   `json:"ip_quality,omitempty"`
+	QualityScore    float64  `json:"quality_score,omitempty"`
+	QualityReasons  []string `json:"quality_reasons,omitempty"`
+	Proto           string   `json:"proto,omitempty"`
+	IsFavorite      bool     `json:"is_favorite,omitempty"`
 	FavoriteID      string  `json:"favorite_id,omitempty"`
 	FavoriteNote    string  `json:"favorite_note,omitempty"`
 	Owner           string  `json:"owner"`

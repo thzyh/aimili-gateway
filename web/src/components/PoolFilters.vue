@@ -87,11 +87,13 @@ const emit = defineEmits<{
       <option value="fault">故障</option>
     </select>
     <select
+      data-sort-filter
       :value="sort"
       aria-label="排序"
       @change="emit('sort', ($event.target as HTMLSelectElement).value)"
     >
       <option value="latency">延迟从低到高</option>
+      <option value="quality">按优选评分排序</option>
       <option value="country">按国家排序</option>
       <option value="updated">最近检测优先</option>
     </select>

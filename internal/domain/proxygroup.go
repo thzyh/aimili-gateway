@@ -46,6 +46,9 @@ type ProxyGroup struct {
 	CountryName           string
 	ProxyType             ProxyType
 	IPQuality             string
+	QualityScore          float64
+	QualityReasons        string
+	Proto                 string
 	IsFavorite            bool
 	FavoriteID            string
 	FavoriteNote          string

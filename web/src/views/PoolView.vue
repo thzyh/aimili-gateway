@@ -145,6 +145,10 @@ const rows = computed(() => {
       const rightRank = runtimeRank(b)
       if (leftRank !== null || rightRank !== null) return (leftRank ?? 100) - (rightRank ?? 100)
       if (!!a.isFavorite !== !!b.isFavorite) return a.isFavorite ? -1 : 1
+      if (sort.value === 'quality') {
+        const scoreDiff = (b.qualityScore ?? -1) - (a.qualityScore ?? -1)
+        if (scoreDiff !== 0) return scoreDiff
+      }
       if (sort.value === 'country') return a.countryCode.localeCompare(b.countryCode)
       if (sort.value === 'updated') return (b.lastCheckedAt ?? '').localeCompare(a.lastCheckedAt ?? '')
       const left = (props.protocol === 'vless' ? a.vlessLatencyMs : a.socksLatencyMs) || a.candidateLatencyMs
@@ -171,7 +175,13 @@ const replacementCandidates = computed(() => {
       && (!replacementType.value || row.proxyType === replacementType.value)
       && matchesSearch(row, kw),
     )
-    .sort((a, b) => (a.isFavorite ? 0 : 1) - (b.isFavorite ? 0 : 1))
+    .sort((a, b) => {
+      const favDiff = (a.isFavorite ? 0 : 1) - (b.isFavorite ? 0 : 1)
+      if (favDiff !== 0) return favDiff
+      const scoreDiff = (b.qualityScore ?? -1) - (a.qualityScore ?? -1)
+      if (scoreDiff !== 0) return scoreDiff
+      return (a.candidateLatencyMs || Number.MAX_SAFE_INTEGER) - (b.candidateLatencyMs || Number.MAX_SAFE_INTEGER)
+    })
 })
 const replacementTargetRow = computed(() => groups.value.find(row => row.id === replacementTarget.value) ?? null)
 const replacementTargetLabel = (row: ProxyGroupPayload | null) =>
@@ -185,8 +195,11 @@ const standbyTargetLabel = (row: DedicatedStandbyPayload) =>
   row.target === 'main' ? '主连接' : /^slot:\d+$/.test(row.target) ? `出口位 ${Number(row.target.split(':')[1]) + 1}` : '未启用'
 const proxyTypeLabel = (row: ProxyGroupPayload) =>
   row.proxyType === 'residential' ? '住宅' : row.ipQuality === 'proxy' ? '公开代理' : '机房'
-const standbyCandidateLabel = (row: ProxyGroupPayload) =>
-  `${row.isFavorite ? '★ ' : ''}${countryDisplayName(row.countryCode, [{ code: row.countryCode, name: row.countryName || row.countryCode }])} · ${proxyTypeLabel(row)} · ${row.exitIp || row.candidateIp || '尚无出口 IP'}${row.candidateLatencyMs ? ` · ${row.candidateLatencyMs} ms` : ''}`
+const standbyCandidateLabel = (row: ProxyGroupPayload) => {
+  const scorePart = row.qualityScore && row.qualityScore > 0 ? ` · ${Math.round(row.qualityScore)}分` : ''
+  const protoPart = row.proto ? ` · ${row.proto.toUpperCase()}` : ''
+  return `${row.isFavorite ? '★ ' : ''}${countryDisplayName(row.countryCode, [{ code: row.countryCode, name: row.countryName || row.countryCode }])} · ${proxyTypeLabel(row)}${scorePart}${protoPart} · ${row.exitIp || row.candidateIp || '尚无出口 IP'}${row.candidateLatencyMs ? ` · ${row.candidateLatencyMs} ms` : ''}`
+}
 const standbySummaryState = (row: DedicatedStandbyPayload) =>
   ({ disabled: '未启用', preparing: '正在准备', ready: '已就绪', degraded: '检查异常', waiting_manual: '等待人工处理', retry_wait: '等待重试' } as Record<string, string>)[row.status] || '尚无状态'
 const standbySummaryMeta = (row: DedicatedStandbyPayload) =>
