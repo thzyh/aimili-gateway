@@ -151,3 +151,15 @@ def clamp_settings(target: int, emergency: int, limits: CapacityLimits) -> tuple
 def pool_probe_allowed(facts: HostFacts) -> bool:
     """压力只阻止新增拨号，不删除已有节点或关闭代理。"""
     return facts.memory_available_bytes >= 96 * 1024 * 1024 and facts.load1 <= facts.cpu_count * 1.75
+
+
+def background_scan_allowed(facts: HostFacts, *, active_proxy_conns: int = 0) -> bool:
+    """后台常规补池扫描更保守：在低核 VPS 存在活跃代理流量或 CPU 拥挤时主动让路，避免与上网流量争抢单核。"""
+    if not pool_probe_allowed(facts):
+        return False
+    if facts.cpu_count <= 2:
+        if facts.load1 > facts.cpu_count * 0.9:
+            return False
+        if active_proxy_conns >= 20:
+            return False
+    return True

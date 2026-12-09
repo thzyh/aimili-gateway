@@ -2301,12 +2301,20 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0", ext
     except Exception:
         pass
 
+    lower_cfg = content.lower()
+    if not re.search(r"(?m)^\s*(mssfix|fragment)\b", lower_cfg):
+        # 规避日韩家宽 PPPoE Path-MTU=1432 引起的 EMSGSIZE 分片丢包
+        command.extend(["--mssfix", "1360"])
+
     if keep_alive:
-        lower_cfg = content.lower()
         if not re.search(r"(?m)^\s*persist-tun\b", lower_cfg):
             command.append("--persist-tun")
+        if not re.search(r"(?m)^\s*persist-key\b", lower_cfg):
+            command.append("--persist-key")
+        # 屏蔽 VPN Gate 服务端推送的激进 ping-restart 10，避免跨洋轻微抖动即撕毁隧道
+        command.extend(["--pull-filter", "ignore", "ping", "--pull-filter", "ignore", "ping-restart"])
         if not re.search(r"(?m)^\s*(keepalive|ping-restart)\b", lower_cfg):
-            command.extend(["--keepalive", "10", "45"])
+            command.extend(["--keepalive", "15", "60"])
 
     if route_nopull:
         command.append("--route-nopull")
@@ -3489,9 +3497,14 @@ def replenish_valid_pool(
 
     while len(pool) < TARGET_VALID_POOL_SIZE:
         if bounded:
+            host_facts = capacity.read_host_facts()
+            bg_pressure = not capacity.pool_probe_allowed(host_facts)
+            if not bg_pressure and len(pool) >= 40 and active_openvpn_running():
+                active_conns = int(proxy_server.proxy_capacity.snapshot().get("active", 0))
+                bg_pressure = not capacity.background_scan_allowed(host_facts, active_proxy_conns=active_conns)
             reason = (
                 "assignment_priority" if stop_requested and stop_requested() else
-                "resource_pressure" if not capacity.pool_probe_allowed(capacity.read_host_facts()) else
+                "resource_pressure" if bg_pressure else
                 "batch_budget" if tested_count >= 32 or time.monotonic() >= deadline else ""
             )
             if reason:

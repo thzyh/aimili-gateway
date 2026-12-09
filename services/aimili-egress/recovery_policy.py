@@ -80,8 +80,28 @@ def node_latency_ms(node: dict, default: float = 999999.0) -> float:
     return positive_latency(node.get('latency_ms'), default)
 
 
+def node_proto(node: dict) -> str:
+    raw = str(node.get('proto') or '').strip().lower()
+    if raw in ('udp', 'tcp'):
+        return raw
+    node_id = str(node.get('id') or '').strip().lower()
+    if node_id.endswith('_udp'):
+        return 'udp'
+    if node_id.endswith('_tcp'):
+        return 'tcp'
+    return ''
+
+
+def node_speed_mbps(node: dict) -> float:
+    mbps = number(node.get('speed_mbps'), 0.0)
+    if mbps > 0:
+        return mbps
+    bps = number(node.get('speed'), 0.0)
+    return bps / 1_000_000.0 if bps > 0 else 0.0
+
+
 def node_quality_score(node: dict, now: float = 0.0, freshness: int = 120) -> dict:
-    """轻量可解释节点质量评分（0-100），稳定性与已知有效延迟权重高于单次噪声。"""
+    """轻量可解释节点质量评分（0-100），稳定性与已知有效延迟权重高于单次噪声，并优先 UDP 与低拥堵高带宽节点。"""
     reasons: list[str] = []
     successes = int(number(node.get('success_count'), 0))
     failures = int(number(node.get('failure_count'), 0))
@@ -134,8 +154,32 @@ def node_quality_score(node: dict, now: float = 0.0, freshness: int = 120) -> di
     else:
         fresh_pts = 2.0
 
+    # 传输与拥堵质量加权：跨洋高延迟链路下 UDP 避免 TCP-over-TCP 熔断；高带宽/低在线人数节点更稳
+    transport_pts = 0.0
+    proto = node_proto(node)
+    if proto == 'udp':
+        transport_pts += 6.0
+        reasons.append('proto:udp')
+    speed_mbps = node_speed_mbps(node)
+    if speed_mbps >= 100.0:
+        transport_pts += 4.0
+        reasons.append('speed:high')
+    elif speed_mbps >= 30.0:
+        transport_pts += 2.0
+        reasons.append('speed:good')
+    elif 0.0 < speed_mbps < 5.0:
+        transport_pts -= 4.0
+        reasons.append('speed:low')
+    sessions = int(number(node.get('sessions'), 0))
+    if 0 < sessions <= 15:
+        transport_pts += 2.0
+        reasons.append('load:light')
+    elif sessions >= 80:
+        transport_pts -= 4.0
+        reasons.append('load:heavy')
+
     uptime_pts = min(5.0, number(node.get('uptime_seconds'), 0.0) / 3600.0)
-    total = round(max(0.0, min(100.0, reliability_pts + latency_pts + ip_pts + fresh_pts + uptime_pts)), 1)
+    total = round(max(0.0, min(100.0, reliability_pts + latency_pts + ip_pts + fresh_pts + uptime_pts + transport_pts)), 1)
     return {
         'score': total,
         'latency_ms': round(latency, 1) if latency > 0 else None,

@@ -356,15 +356,18 @@ def check_credentials(username: str | None, password: str | None) -> bool:
         return True
     return secrets.compare_digest(username or "", expected_user) and secrets.compare_digest(password or "", expected_pass)
 
-DNS_QUERY_TIMEOUT = parse_positive_float(os.environ.get("LOCAL_PROXY_DNS_TIMEOUT"), 1.0)
-DNS_TOTAL_TIMEOUT = parse_positive_float(os.environ.get("LOCAL_PROXY_DNS_TOTAL_TIMEOUT"), 2.5)
+DNS_QUERY_TIMEOUT = parse_positive_float(os.environ.get("LOCAL_PROXY_DNS_TIMEOUT"), 1.8)
+DNS_TOTAL_TIMEOUT = parse_positive_float(os.environ.get("LOCAL_PROXY_DNS_TOTAL_TIMEOUT"), 4.5)
+DNS_SERVER_DEMOTE_SECONDS = parse_positive_float(os.environ.get("LOCAL_PROXY_DNS_DEMOTE_SECONDS"), 600.0)
+DNS_BG_REFRESH_LIMIT = 16
 
 def dns_query_over_tun0(host: str, qtype: int, dns_server: str, timeout: float, device: str = "tun0") -> str | None:
     import random
     sock = None
     started = time.monotonic()
     deadline = started + max(0.001, timeout)
-    udp_deadline = started + max(0.001, timeout) / 2
+    # 跨洋链路往返常在 180-350ms，给 UDP 65% 预算（默认 ~1.17s），剩余 35% 给同隧道 TCP 回退
+    udp_deadline = started + max(0.001, timeout) * 0.65
     used_tcp = False
     try:
         tx_id = random.getrandbits(16).to_bytes(2, "big")
@@ -485,12 +488,41 @@ def dns_query_over_tun0(host: str, qtype: int, dns_server: str, timeout: float, 
     return None
 
 DNS_CACHE_TTL = parse_positive_int(os.environ.get("LOCAL_PROXY_DNS_TTL"), 300)
+DNS_STALE_TTL = max(DNS_CACHE_TTL, parse_positive_int(os.environ.get("LOCAL_PROXY_DNS_STALE_TTL"), 1800))
 DNS_CACHE_MAX = parse_positive_int(os.environ.get("LOCAL_PROXY_DNS_CACHE_MAX"), 4096)
 _dns_cache: OrderedDict[str, tuple[str, float]] = OrderedDict()
 _dns_cache_lock = threading.Lock()
 _tun_dns_servers: dict[str, tuple[str, ...]] = {}
+_dns_server_penalties: dict[tuple[str, str], tuple[int, float]] = {}
 _dns_pending: dict[str, threading.Event] = {}
+_dns_bg_refreshing: set[str] = set()
 _dns_generation: dict[str, int] = {}
+
+def _clear_dns_penalties_locked(device: str | None = None) -> None:
+    if device is None:
+        _dns_server_penalties.clear()
+        return
+    for key in [k for k in _dns_server_penalties if k[0] == device]:
+        _dns_server_penalties.pop(key, None)
+
+def _record_dns_server_outcome(device: str, server: str, *, ok: bool, immediate_demote: bool = False) -> None:
+    if not device or not server:
+        return
+    now = time.monotonic()
+    key = (device, server)
+    with _dns_cache_lock:
+        if ok:
+            _dns_server_penalties.pop(key, None)
+            return
+        fail_count, _demote_until = _dns_server_penalties.get(key, (0, 0.0))
+        fail_count += 1
+        demote_until = now + DNS_SERVER_DEMOTE_SECONDS if (immediate_demote or fail_count >= 2) else 0.0
+        _dns_server_penalties[key] = (fail_count, demote_until)
+        if len(_dns_server_penalties) > 512:
+            for k in [k for k, (_, until) in list(_dns_server_penalties.items()) if until and until <= now]:
+                _dns_server_penalties.pop(k, None)
+            while len(_dns_server_penalties) > 512:
+                _dns_server_penalties.pop(next(iter(_dns_server_penalties)), None)
 
 def register_tun_dns_servers(device: str, servers: list[str]) -> None:
     """登记某条 OpenVPN 隧道 PUSH_REPLY 提供的 DNS，供该隧道优先使用。"""
@@ -508,19 +540,27 @@ def register_tun_dns_servers(device: str, servers: list[str]) -> None:
         if _tun_dns_servers.get(device) == tuple(normalized):
             return
         _tun_dns_servers[device] = tuple(normalized)
+        _clear_dns_penalties_locked(device)
         _purge_dns_cache_locked(device)
     print(f"[DNS登记] device={device} servers={','.join(normalized)}", flush=True)
 
 def clear_tun_dns_servers(device: str) -> None:
     with _dns_cache_lock:
         _tun_dns_servers.pop(device, None)
+        _clear_dns_penalties_locked(device)
         _purge_dns_cache_locked(device)
 
 def get_tun_dns_servers(device: str | None = None) -> list[str]:
     raw = os.environ.get("OPENVPN_TUN_DNS", "8.8.8.8,1.1.1.1")
     configured = [s.strip() for s in raw.split(",") if s.strip()]
+    now = time.monotonic()
     with _dns_cache_lock:
         registered = list(_tun_dns_servers.get(device or "", ()))
+        demoted = {
+            srv
+            for (dev, srv), (_, until) in _dns_server_penalties.items()
+            if dev == (device or "") and until > now
+        }
     servers: list[str] = []
     for server in registered + configured:
         try:
@@ -529,7 +569,90 @@ def get_tun_dns_servers(device: str | None = None) -> list[str]:
             continue
         if server not in servers:
             servers.append(server)
-    return servers or ["8.8.8.8"]
+    if not servers:
+        return ["8.8.8.8"]
+    if not demoted:
+        return servers
+    healthy = [s for s in servers if s not in demoted]
+    penalized = [s for s in servers if s in demoted]
+    return healthy + penalized
+
+def _store_dns_cache_locked(cache_key: str, resolved: str, stored_at: float) -> None:
+    if len(_dns_cache) >= DNS_CACHE_MAX:
+        expired_keys = [
+            k for k, (_, ts) in _dns_cache.items()
+            if stored_at - ts >= DNS_STALE_TTL
+        ]
+        for k in expired_keys:
+            _dns_cache.pop(k, None)
+        while len(_dns_cache) >= DNS_CACHE_MAX:
+            _dns_cache.popitem(last=False)
+    _dns_cache[cache_key] = (resolved, stored_at)
+    _dns_cache.move_to_end(cache_key)
+
+def _query_dns_servers(
+    host: str,
+    servers: list[str],
+    qtypes: list[int],
+    deadline: float,
+    device: str,
+) -> str | None:
+    failed_servers: list[str] = []
+    resolved = None
+    succeeded_server = ""
+    for qtype in qtypes:
+        for server in servers:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            resolved = dns_query_over_tun0(host, qtype, server, min(DNS_QUERY_TIMEOUT, remaining), device)
+            if resolved:
+                succeeded_server = server
+                break
+            if qtype == 1 and server not in failed_servers:
+                failed_servers.append(server)
+        if resolved:
+            break
+    if succeeded_server:
+        _record_dns_server_outcome(device, succeeded_server, ok=True)
+        # 若排在前面的 DNS（如 10.211.254.254）无响应而后续公共 DNS 成功，立即降权避免后续每次白等
+        for srv in failed_servers:
+            if srv != succeeded_server:
+                _record_dns_server_outcome(device, srv, ok=False, immediate_demote=True)
+    else:
+        for srv in failed_servers:
+            _record_dns_server_outcome(device, srv, ok=False, immediate_demote=False)
+    return resolved
+
+def _trigger_background_dns_refresh(
+    host: str,
+    cache_key: str,
+    device: str,
+    ipv4_only: bool,
+    generation: int,
+) -> None:
+    refresh_key = f"{cache_key}|{'A' if ipv4_only else 'any'}"
+    with _dns_cache_lock:
+        if refresh_key in _dns_bg_refreshing or len(_dns_bg_refreshing) >= DNS_BG_REFRESH_LIMIT:
+            return
+        _dns_bg_refreshing.add(refresh_key)
+
+    def _worker() -> None:
+        try:
+            servers = get_tun_dns_servers(device)
+            deadline = time.monotonic() + DNS_TOTAL_TIMEOUT
+            resolved = _query_dns_servers(host, servers, [1] if ipv4_only else [1, 28], deadline, device)
+            if resolved:
+                with _dns_cache_lock:
+                    if generation == _dns_generation.get(device, 0):
+                        _store_dns_cache_locked(cache_key, resolved, time.time())
+        except Exception:
+            pass
+        finally:
+            with _dns_cache_lock:
+                _dns_bg_refreshing.discard(refresh_key)
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 def resolve_dns_over_tun0(host: str, dns_server: str | None = None, timeout: float = DNS_TOTAL_TIMEOUT, device: str = "tun0", ipv4_only: bool = False) -> str | None:
     try:
@@ -547,18 +670,42 @@ def resolve_dns_over_tun0(host: str, dns_server: str | None = None, timeout: flo
     deadline = time.monotonic() + max(0.001, timeout)
     cache_key = f"{device}|{host}"
     pending_key = f"{cache_key}|{dns_server or ''}|{'A' if ipv4_only else 'any'}"
+    stale_fallback: str | None = None
     with _dns_cache_lock:
         cached = _dns_cache.get(cache_key)
-        if cached and now - cached[1] < DNS_CACHE_TTL and not (ipv4_only and ":" in cached[0]):
-            _dns_cache.move_to_end(cache_key)
-            return cached[0]
-        if cached and now - cached[1] >= DNS_CACHE_TTL:
-            _dns_cache.pop(cache_key, None)
-        pending = _dns_pending.get(pending_key)
-        owner = pending is None
-        if owner:
-            pending = _dns_pending[pending_key] = threading.Event()
         generation = _dns_generation.get(device, 0)
+        if cached and not (ipv4_only and ":" in cached[0]):
+            age = now - cached[1]
+            if age < DNS_CACHE_TTL:
+                _dns_cache.move_to_end(cache_key)
+                return cached[0]
+            if age < DNS_STALE_TTL:
+                stale_fallback = cached[0]
+                if dns_server is None:
+                    _dns_cache.move_to_end(cache_key)
+                    # Stale-While-Revalidate：立即返回未过宽限期的旧记录并后台静默刷新，消除缓存到期抖动
+                    stale_hit = cached[0]
+                else:
+                    stale_hit = None
+            else:
+                _dns_cache.pop(cache_key, None)
+                stale_hit = None
+        else:
+            if cached and now - cached[1] >= DNS_STALE_TTL:
+                _dns_cache.pop(cache_key, None)
+            stale_hit = None
+
+        if stale_hit is not None:
+            pass
+        else:
+            pending = _dns_pending.get(pending_key)
+            owner = pending is None
+            if owner:
+                pending = _dns_pending[pending_key] = threading.Event()
+
+    if stale_hit is not None:
+        _trigger_background_dns_refresh(host, cache_key, device, ipv4_only, generation)
+        return stale_hit
 
     # Concurrent requests for the same host on the same tunnel share one DNS
     # exchange. Other tunnels remain independent, including failures.
@@ -566,7 +713,7 @@ def resolve_dns_over_tun0(host: str, dns_server: str | None = None, timeout: flo
         pending.wait(max(0.0, deadline - time.monotonic()))
         with _dns_cache_lock:
             cached = _dns_cache.get(cache_key)
-            if (cached and time.time() - cached[1] < DNS_CACHE_TTL and
+            if (cached and time.time() - cached[1] < DNS_STALE_TTL and
                     generation == _dns_generation.get(device, 0) and
                     not (ipv4_only and ":" in cached[0])):
                 return cached[0]
@@ -577,33 +724,15 @@ def resolve_dns_over_tun0(host: str, dns_server: str | None = None, timeout: flo
     resolved = None
     try:
         servers = [dns_server] if dns_server else get_tun_dns_servers(device)
-        for qtype in ([1] if ipv4_only else [1, 28]):
-            for server in servers:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                resolved = dns_query_over_tun0(host, qtype, server, min(DNS_QUERY_TIMEOUT, remaining), device)
-                if resolved:
-                    break
-            if resolved:
-                break
+        resolved = _query_dns_servers(host, servers, [1] if ipv4_only else [1, 28], deadline, device)
     finally:
         with _dns_cache_lock:
             if generation != _dns_generation.get(device, 0):
                 resolved = None
-            if resolved:
-                stored_at = time.time()
-                if len(_dns_cache) >= DNS_CACHE_MAX:
-                    expired_keys = [
-                        k for k, (_, ts) in _dns_cache.items()
-                        if stored_at - ts >= DNS_CACHE_TTL
-                    ]
-                    for k in expired_keys:
-                        _dns_cache.pop(k, None)
-                    while len(_dns_cache) >= DNS_CACHE_MAX:
-                        _dns_cache.popitem(last=False)
-                _dns_cache[cache_key] = (resolved, stored_at)
-                _dns_cache.move_to_end(cache_key)
+            elif resolved:
+                _store_dns_cache_locked(cache_key, resolved, time.time())
+            elif stale_fallback:
+                resolved = stale_fallback
             _dns_pending.pop(pending_key, None)
             pending.set()
     return resolved
@@ -626,9 +755,11 @@ def purge_dns_cache(device: str | None = None) -> int:
         if device is None:
             n = len(_dns_cache)
             _dns_cache.clear()
+            _clear_dns_penalties_locked(None)
             for dev in set(_dns_generation) | set(_tun_dns_servers):
                 _dns_generation[dev] = _dns_generation.get(dev, 0) + 1
             return n
+        _clear_dns_penalties_locked(device)
         return _purge_dns_cache_locked(device)
 
 def create_connection(address: tuple[str, int], timeout: float = 20, device: str = "tun0") -> socket.socket:
@@ -670,6 +801,10 @@ def _create_connection(address: tuple[str, int], timeout: float, device: str, ip
         try:
             sock = socket.socket(af, socktype, proto)
             sock.settimeout(timeout)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             if not hasattr(socket, "SO_BINDTODEVICE"):
                 raise OSError("[错误代码 3006] [ERR_PROXY_BIND_TUN_UNSUPPORTED] 当前系统不支持 SO_BINDTODEVICE，拒绝经默认网络出站。")
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode("utf-8"))
@@ -726,6 +861,11 @@ def relay(
     """使用 selectors (Linux epoll) 双向转发，规避 select 1024 FD 上限并完整处理半关闭与背压。"""
     timeout = RELAY_IDLE_TIMEOUT if idle_timeout is None else max(0.05, float(idle_timeout))
     water = RELAY_HIGH_WATER if high_water is None else max(4096, int(high_water))
+    for sock in (left, right):
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except (OSError, AttributeError):
+            pass
     left.setblocking(False)
     right.setblocking(False)
     peer = {left: right, right: left}
