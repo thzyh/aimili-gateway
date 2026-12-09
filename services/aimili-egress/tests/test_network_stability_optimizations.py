@@ -101,9 +101,11 @@ class NetworkStabilityOptimizationTests(unittest.TestCase):
         self.assertIn("--persist-tun", cmd_long)
         self.assertIn("--persist-key", cmd_long)
         self.assertIn("--keepalive", cmd_long)
-        # 必须忽略服务端推送的 ping-restart，避免 10 秒跨洋抖动反复断线重连
+        # 必须忽略服务端推送的 ping-restart，但绝不能忽略 ping 心跳（否则 SoftEther 会按 10s 空闲踢断隧道）
         joined = " ".join(cmd_long)
         self.assertIn("--pull-filter ignore ping-restart", joined)
+        self.assertNotIn("--pull-filter ignore ping ", joined)
+        self.assertIn("--keepalive 3 45", joined)
         self.assertIn("--mssfix 1360", " ".join(cmd_probe))
         self.assertNotIn("--persist-tun", cmd_probe)
 

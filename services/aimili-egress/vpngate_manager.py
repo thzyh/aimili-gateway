@@ -2311,10 +2311,11 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0", ext
             command.append("--persist-tun")
         if not re.search(r"(?m)^\s*persist-key\b", lower_cfg):
             command.append("--persist-key")
-        # 屏蔽 VPN Gate 服务端推送的激进 ping-restart 10，避免跨洋轻微抖动即撕毁隧道
-        command.extend(["--pull-filter", "ignore", "ping", "--pull-filter", "ignore", "ping-restart"])
+        # 只屏蔽服务端推送的激进 ping-restart 10，保留 ping 3 心跳频率，
+        # 避免 SoftEther 服务端 10 秒收不到客户端心跳将空闲主连接/热备踢下线。
+        command.extend(["--pull-filter", "ignore", "ping-restart"])
         if not re.search(r"(?m)^\s*(keepalive|ping-restart)\b", lower_cfg):
-            command.extend(["--keepalive", "15", "60"])
+            command.extend(["--keepalive", "3", "45"])
 
     if route_nopull:
         command.append("--route-nopull")
