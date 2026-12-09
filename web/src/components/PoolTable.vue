@@ -13,12 +13,26 @@ const props = defineProps<{
   standbys?: DedicatedStandbyPayload[]
 }>()
 
+export interface ToggleFavoriteTarget {
+  nodeId: string
+  ip: string
+  exitIp: string
+  countryCode: string
+  countryName: string
+  proxyType: string
+  ipQuality?: string
+  isFavorite: boolean
+  favoriteId?: string
+}
+
 const emit = defineEmits<{
   copy: [row: ProxyGroupPayload]
   qr: [row: ProxyGroupPayload]
   check: [row: ProxyGroupPayload]
   protocol: [row: ProxyGroupPayload, mode: ProtocolMode]
   'standby-manual': [row: ProxyGroupPayload]
+  'standby-promote': [row: ProxyGroupPayload, standby: DedicatedStandbyPayload]
+  'toggle-favorite': [target: ToggleFavoriteTarget]
 }>()
 
 const isRuntimeRow = (row: ProxyGroupPayload) =>
@@ -88,6 +102,33 @@ const standbyCountryText = (row?: DedicatedStandbyPayload) =>
 function changeProtocol(row: ProxyGroupPayload, event: Event): void {
   emit('protocol', row, (event.target as HTMLSelectElement).value as ProtocolMode)
 }
+
+function toggleRowFavorite(row: ProxyGroupPayload): void {
+  emit('toggle-favorite', {
+    nodeId: row.id.startsWith('agw-') ? '' : row.id,
+    ip: row.candidateIp || row.exitIp || '',
+    exitIp: row.exitIp || '',
+    countryCode: row.countryCode,
+    countryName: row.countryName || row.countryCode,
+    proxyType: row.proxyType,
+    ipQuality: row.ipQuality,
+    isFavorite: !!row.isFavorite,
+    favoriteId: row.favoriteId,
+  })
+}
+
+function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
+  emit('toggle-favorite', {
+    nodeId: sb.node_id || '',
+    ip: sb.candidate_ip || sb.exit_ip || '',
+    exitIp: sb.exit_ip || '',
+    countryCode: sb.country || '',
+    countryName: sb.country || '',
+    proxyType: sb.proxy_type || '',
+    isFavorite: !!sb.is_favorite,
+    favoriteId: sb.favorite_id,
+  })
+}
 </script>
 
 <template>
@@ -120,6 +161,18 @@ function changeProtocol(row: ProxyGroupPayload, event: Event): void {
                   <span v-if="row.egressSource === 'main' || row.id === 'agw-main'" class="slot-chip main">主连接</span>
                   <span v-else-if="row.slotNumber" class="slot-chip">出口位 {{ row.slotNumber }}</span>
                   <span class="type-chip" :data-type="typeKey(row)" :title="typeTooltip(row)">{{ typeLabel(row) }}</span>
+                  <button
+                    type="button"
+                    class="star-btn"
+                    :class="{ active: row.isFavorite }"
+                    :data-favorite-toggle="row.id"
+                    :disabled="isRowBusy(row)"
+                    :title="row.isFavorite ? (row.favoriteNote ? `已收藏：${row.favoriteNote}（点击取消）` : '已收藏（点击取消）') : '收藏该节点，下次刷新优先连接'"
+                    :aria-label="row.isFavorite ? '取消收藏' : '收藏节点'"
+                    @click="toggleRowFavorite(row)"
+                  >
+                    {{ row.isFavorite ? '★' : '☆' }}
+                  </button>
                 </div>
                 <span class="port-sub mono" :data-row-ports="row.id">{{ portText(row) }}</span>
               </div>
@@ -167,16 +220,44 @@ function changeProtocol(row: ProxyGroupPayload, event: Event): void {
 
           <div class="card-standby" :data-standby-cell="row.id">
             <div class="standby-row-top">
-              <span class="standby-kicker">专属热备用</span>
-              <span
-                v-if="standbyFor(row)"
-                class="standby-state"
-                :data-standby-status="row.id"
-                :data-state="standbyFor(row)?.status"
-              >
-                {{ standbyStatusLabel(standbyFor(row)) }}
-              </span>
-              <span v-else class="muted-cell">—</span>
+              <div class="standby-title-group">
+                <span class="standby-kicker">专属热备用</span>
+                <span v-if="standbyFor(row)?.is_favorite" class="fav-mini-badge" :title="standbyFor(row)?.favorite_note || '已收藏节点占位中'">★ 收藏</span>
+              </div>
+              <div class="standby-top-actions">
+                <button
+                  v-if="standbyFor(row)?.node_id"
+                  type="button"
+                  class="star-btn small"
+                  :class="{ active: standbyFor(row)?.is_favorite }"
+                  :data-standby-favorite="row.id"
+                  :disabled="isRowBusy(row)"
+                  :title="standbyFor(row)?.is_favorite ? '取消收藏此热备节点' : '收藏此热备节点'"
+                  @click="toggleStandbyFavorite(standbyFor(row)!)"
+                >
+                  {{ standbyFor(row)?.is_favorite ? '★' : '☆' }}
+                </button>
+                <button
+                  v-if="standbyFor(row)?.status === 'ready' && standbyFor(row)?.egress_ok"
+                  type="button"
+                  class="promote-standby-btn"
+                  :data-standby-promote="row.id"
+                  :disabled="isRowBusy(row)"
+                  title="手动提前将此专属热备切换为当前运行出口"
+                  @click="emit('standby-promote', row, standbyFor(row)!)"
+                >
+                  提前切换
+                </button>
+                <span
+                  v-if="standbyFor(row)"
+                  class="standby-state"
+                  :data-standby-status="row.id"
+                  :data-state="standbyFor(row)?.status"
+                >
+                  {{ standbyStatusLabel(standbyFor(row)) }}
+                </span>
+                <span v-else class="muted-cell">—</span>
+              </div>
             </div>
             <div v-if="standbyFor(row)" class="standby-row-meta">
               <span class="standby-meta mono">{{ standbyCountryText(standbyFor(row)) }} · {{ standbyIpText(standbyFor(row)) }}</span>
@@ -271,8 +352,21 @@ function changeProtocol(row: ProxyGroupPayload, event: Event): void {
             <tr v-for="row in candidateRows" :key="row.id" data-pool-row :data-row-id="row.id">
               <td class="country-cell">
                 <div class="country-content">
+                  <button
+                    type="button"
+                    class="star-btn small"
+                    :class="{ active: row.isFavorite }"
+                    :data-favorite-toggle="row.id"
+                    :disabled="isRowBusy(row)"
+                    :title="row.isFavorite ? (row.favoriteNote ? `已收藏：${row.favoriteNote}（点击取消）` : '已收藏（点击取消）') : '收藏该节点'"
+                    :aria-label="row.isFavorite ? '取消收藏' : '收藏节点'"
+                    @click="toggleRowFavorite(row)"
+                  >
+                    {{ row.isFavorite ? '★' : '☆' }}
+                  </button>
                   <span class="country-code">{{ row.countryCode }}</span>
                   <strong>{{ countryName(row) }}</strong>
+                  <small v-if="row.favoriteNote" class="fav-note-chip" :title="row.favoriteNote">{{ row.favoriteNote }}</small>
                 </div>
               </td>
               <td class="type-cell">
@@ -472,6 +566,79 @@ function changeProtocol(row: ProxyGroupPayload, event: Event): void {
 .type-chip[data-type="proxy"] {
   color: var(--warning);
   background: color-mix(in srgb, var(--warning) 14%, var(--panel));
+}
+
+.star-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted-text);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.star-btn.small {
+  width: 22px;
+  height: 22px;
+  font-size: 14px;
+}
+
+.star-btn:hover {
+  border-color: var(--border);
+  background: var(--subtle);
+}
+
+.star-btn.active {
+  color: #f59e0b;
+}
+
+.standby-title-group,
+.standby-top-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fav-mini-badge,
+.fav-note-chip {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warning) 14%, var(--panel));
+  color: var(--warning);
+  font-size: 10.5px;
+  font-weight: 650;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.promote-standby-btn {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.promote-standby-btn:hover:not(:disabled) {
+  background: var(--accent);
+  color: #fff;
+}
+
+.promote-standby-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .status-stack {

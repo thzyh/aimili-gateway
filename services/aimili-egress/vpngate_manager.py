@@ -88,6 +88,7 @@ import egress_repair
 import node_pool
 import capacity
 import recovery_policy
+import favorites
 from main_assignment import MainAssignmentCoordinator
 
 def env_int(name: str, default: int, min_value: int | None = None, max_value: int | None = None) -> int:
@@ -309,6 +310,15 @@ main_bad_nodes: dict[str, float] = {}            # node_id -> 冷却到期时间
 main_proxy_registry = proxy_server.ConnRegistry()  # 主代理活跃下游连接登记，切换成功后强制下游重连
 main_assignment_coordinator = MainAssignmentCoordinator(MAIN_ASSIGNMENT_FILE)
 egress_repair_store = egress_repair.RepairStore(EGRESS_REPAIR_FILE)
+FAVORITES_FILE = DATA_DIR / "favorites.json"
+favorite_store = favorites.FavoriteStore(FAVORITES_FILE)
+standby_manual_pins_lock = threading.Lock()
+standby_manual_pins: set[int] = set()
+standby_favorite_replace_cooldown: dict[int, float] = {}
+last_favorite_standby_upgrade_at: float = 0.0
+FAVORITE_STANDBY_COOLDOWN_SECONDS = env_int("FAVORITE_STANDBY_COOLDOWN_SECONDS", 1800, 60, 86400)
+FAVORITE_STANDBY_GLOBAL_INTERVAL_SECONDS = env_int("FAVORITE_STANDBY_GLOBAL_INTERVAL_SECONDS", 120, 10, 3600)
+FAVORITE_STANDBY_MIN_FREE_BYTES = env_int("FAVORITE_STANDBY_MIN_FREE_MIB", 112, 64, 1024) * 1024 * 1024
 main_assignment_thread = threading.local()
 _initial_slot_count = env_int("MULTI_EXIT_SLOTS", 0, 0, 16)
 # 网页持久化的出口数量优先于首次部署留下的环境默认值。
@@ -1027,6 +1037,7 @@ def safe_main_status() -> dict[str, Any]:
         "country_name": str(active.get("country") or "") if active else "",
         "proxy_type": normalize_proxy_type(active.get("ip_type")) if active else "",
         **({"ip_quality": str(active.get("quality") or "").strip().lower()} if active and str(active.get("quality") or "").strip() else {}),
+        **(_favorite_fields_for_node(active) if active else {}),
         "exit_ip": str(state.get("proxy_ip") or "") if running and state.get("proxy_ok") else "",
         "port": int(state.get("proxy_port") or LOCAL_PROXY_PORT),
         "egress_ok": bool(running and active_id and state.get("proxy_ok")),
@@ -3479,6 +3490,7 @@ def replenish_valid_pool(
             tested_ids,
             checked_at,
             preferred_ids,
+            favorite_matcher=favorite_store.is_favorite,
         )
         if not queue:
             return pool, failed_entries, {
@@ -3909,6 +3921,7 @@ def refresh_country_nodes(
                 tested_ids,
                 time.time(),
                 preferred_ids,
+                favorite_matcher=favorite_store.is_favorite,
             )
             if not queue:
                 stop_reason = "candidates_exhausted"
@@ -3990,12 +4003,18 @@ def refresh_country_nodes(
             if item.get("probe_status") == "available"
             and str(item.get("id") or "").strip() not in protected_ids
         }
-        manual_ids = selected_available_ids - existing_country_available_ids
+        favorite_available_ids = {
+            str(item.get("id") or "").strip()
+            for item in [*existing_nodes, *selected]
+            if item.get("probe_status") == "available" and favorite_store.is_favorite(item)
+        }
+        manual_ids = (selected_available_ids - existing_country_available_ids) | favorite_available_ids
         metadata = load_pool_metadata()
         merged = node_pool.rebalance_valid_pool(
             [item for item in existing_nodes if str(item.get("id") or "").strip() not in failed_ids],
             selected, protected_ids, manual_ids, limit=MAX_VALID_POOL_SIZE
         )
+        favorite_store.touch_seen_nodes(merged)
         for item in merged:
             config_file = str(item.get("config_file") or "")
             config_text = str(item.get("config_text") or "")
@@ -4819,13 +4838,19 @@ def maintain_valid_nodes(
             if str(item.get("id") or "").strip() not in blacklist
             or str(item.get("id") or "").strip() in protected_ids
         ]
+        favorite_available_ids = {
+            str(item.get("id") or "").strip()
+            for item in [*eligible_existing_nodes, *merged]
+            if item.get("probe_status") == "available" and favorite_store.is_favorite(item)
+        }
         merged = node_pool.rebalance_valid_pool(
             eligible_existing_nodes,
             merged,
             protected_ids,
-            manual_ids,
+            manual_ids | favorite_available_ids,
             limit=TARGET_VALID_POOL_SIZE,
         )
+        favorite_store.touch_seen_nodes(merged)
         merged = sort_all_nodes(merged)
         for node in merged:
             config_file = str(node.get("config_file") or "")
@@ -5687,8 +5712,123 @@ def safe_candidate_snapshot() -> list[dict[str, Any]]:
         ip_quality = str(node.get("quality") or "").strip().lower()
         if ip_quality:
             item["ip_quality"] = ip_quality
+        item.update(_favorite_fields_for_node(node))
         result.append(item)
     return result
+
+
+def _favorite_fields_for_node(node: dict[str, Any] | None) -> dict[str, Any]:
+    fav = favorite_store.match_node(node)
+    if not fav:
+        return {}
+    fields: dict[str, Any] = {
+        "is_favorite": True,
+        "favorite_id": str(fav.get("id") or ""),
+    }
+    note = str(fav.get("note") or "").strip()
+    if note:
+        fields["favorite_note"] = note
+    return fields
+
+
+def _favorite_in_use_target(fav: dict[str, Any]) -> str:
+    """检查收藏条目当前是否正在被主连接、普通出口或专属热备使用。"""
+    main = main_status()
+    if main.get("active") and favorite_store.match_node(main) and favorite_store.match_node(main).get("id") == fav.get("id"):
+        return "main"
+    with exit_slots_lock:
+        for slot_idx, slot in exit_slots.items():
+            proc = slot.get("process")
+            if proc is not None and proc.poll() is None:
+                matched = favorite_store.match_node(slot)
+                if matched and matched.get("id") == fav.get("id"):
+                    return f"slot:{slot_idx}"
+    with dedicated_standby_lock:
+        for sb_idx, rt in dedicated_standbys.items():
+            proc = rt.get("process")
+            if proc is not None and proc.poll() is None:
+                matched = favorite_store.match_node(rt)
+                if matched and matched.get("id") == fav.get("id"):
+                    return f"standby:{sb_idx}"
+    return ""
+
+
+def list_favorites() -> dict[str, Any]:
+    nodes = read_nodes()
+    available_nodes = [n for n in nodes if n.get("probe_status") == "available"]
+    enriched: list[dict[str, Any]] = []
+    for fav in favorite_store.list_items():
+        matched_node = None
+        for node in available_nodes:
+            m = favorite_store.match_node(node)
+            if m and m.get("id") == fav.get("id"):
+                matched_node = node
+                break
+        item = dict(fav)
+        item["online"] = matched_node is not None
+        item["matched_node_id"] = str(matched_node.get("id") or "") if matched_node else ""
+        item["latency_ms"] = (
+            int(recovery_policy.node_latency_ms(matched_node, 0.0))
+            if matched_node and recovery_policy.node_latency_ms(matched_node, -1.0) > 0
+            else 0
+        )
+        item["in_use_by"] = _favorite_in_use_target(fav)
+        enriched.append(item)
+    return {"items": enriched, "max_items": favorites.MAX_FAVORITES}
+
+
+def save_favorite(payload: dict[str, Any]) -> dict[str, Any]:
+    node_id = str(payload.get("node_id") or "").strip()
+    ip = str(payload.get("ip") or "").strip()
+    exit_ip = str(payload.get("exit_ip") or "").strip()
+    country_short = str(payload.get("country_short") or "").strip().upper()
+    country = str(payload.get("country") or "").strip()
+    proxy_type = normalize_proxy_type(payload.get("proxy_type"))
+    ip_quality = str(payload.get("ip_quality") or "").strip().lower()
+    owner = str(payload.get("owner") or "").strip()
+    note = payload.get("note") if "note" in payload else None
+
+    # 若传了 node_id，从本地节点缓存补齐缺失的元数据
+    if node_id:
+        cached = next((n for n in read_nodes() if str(n.get("id") or "").strip() == node_id), None)
+        if cached:
+            ip = ip or str(cached.get("ip") or cached.get("remote_host") or "")
+            exit_ip = exit_ip or str(cached.get("exit_ip") or "")
+            country_short = country_short or str(cached.get("country_short") or "").upper()
+            country = country or str(cached.get("country") or "")
+            proxy_type = proxy_type or normalize_proxy_type(cached.get("ip_type"))
+            ip_quality = ip_quality or str(cached.get("quality") or "").strip().lower()
+            owner = owner or str(cached.get("owner") or "")
+    try:
+        saved = favorite_store.upsert(
+            node_id=node_id,
+            ip=ip,
+            exit_ip=exit_ip,
+            country_short=country_short,
+            country=country,
+            proxy_type=proxy_type,
+            ip_quality=ip_quality,
+            owner=owner,
+            note=str(note) if note is not None else None,
+        )
+    except OverflowError:
+        return {"ok": False, "error_code": "favorites_limit_exceeded"}
+    except ValueError:
+        return {"ok": False, "error_code": "invalid_request"}
+    return {"ok": True, "item": saved}
+
+
+def update_favorite_note(fav_id: str, note: str) -> dict[str, Any]:
+    updated = favorite_store.update_note(fav_id, note)
+    if updated is None:
+        return {"ok": False, "error_code": "not_found"}
+    return {"ok": True, "item": updated}
+
+
+def delete_favorite(fav_id: str) -> dict[str, Any]:
+    if not favorite_store.delete(fav_id):
+        return {"ok": False, "error_code": "not_found"}
+    return {"ok": True}
 
 def get_slot_type_map() -> dict[str, str]:
     cfg = load_ui_config()
@@ -6009,7 +6149,9 @@ def select_dedicated_standby_candidates(index: int, *, include_bad: bool = False
         and (include_bad or (slot_bad_nodes.get(str(node.get("id") or ""), 0) <= now
                              and cooldowns.get(str(node.get("id") or ""), 0) <= now))
     ]
-    return recovery_policy.rank_candidates(candidates, country, _recovery_settings(), now)
+    return recovery_policy.rank_candidates(
+        candidates, country, _recovery_settings(), now, favorite_matcher=favorite_store.is_favorite
+    )
 
 
 def _standby_proxy_bound_device(index: int) -> str:
@@ -6339,6 +6481,7 @@ def dedicated_standby_snapshot() -> list[dict[str, Any]]:
             "next_attempt_at": float(repair.get("next_attempt_at") or 0),
             "started_at": float(repair.get("started_at") or 0),
             "ip_quality_status": "not_implemented",
+            **_favorite_fields_for_node(runtime),
         })
     return result
 
@@ -6427,6 +6570,8 @@ def assign_dedicated_standby(index: int, candidate_id: str) -> dict[str, Any]:
             recovery_event(f"standby:{index}", "manual_failed", reason="candidate_validation_failed")
             write_dedicated_standby_state()
             return {"ok": False, "error_code": "candidate_unavailable"}
+        with standby_manual_pins_lock:
+            standby_manual_pins.add(index)
         recovery_event(f"standby:{index}", "manual_ready", country=node.get("country_short"))
         standby = next((row for row in dedicated_standby_snapshot() if row["index"] == index), {})
         return {"ok": True, "standby": standby}
@@ -6694,6 +6839,142 @@ def maintain_dedicated_standbys_once() -> None:
                 recovery_workers.discard(index)
                 raise
 
+    _maybe_schedule_favorite_standby_upgrade(configs, settings, now)
+
+
+def _standby_strict_favorite_candidate(index: int, config: dict[str, Any]) -> dict[str, Any] | None:
+    """严格同策略匹配可用的收藏节点：不跨国、不降级、不冲突、不在冷却期。"""
+    target = str(config.get("target") or "")
+    profile = _standby_target_profile(target)
+    desired_country = str(profile.get("country") or "").strip().upper()
+    desired_proxy_type = str(profile.get("proxy_type") or "").strip().lower()
+    if not desired_country:
+        return None
+    used = reserved_slot_candidate_ids() | main_reserved_candidate_ids() | dedicated_standby_candidate_ids()
+    used_ips = candidate_ip_identities(used)
+    now = time.time()
+    cooldowns = egress_repair_store.active_cooldowns(f"standby:{index}")
+    strict_settings = dict(_recovery_settings())
+    strict_settings["allowCrossCountry"] = False
+    strict_settings["allowDatacenter"] = desired_proxy_type != "residential"
+
+    fav_candidates = []
+    for node in read_nodes():
+        nid = str(node.get("id") or "").strip()
+        if (
+            node.get("probe_status") != "available"
+            or not node.get("config_text")
+            or not nid
+            or nid in used
+            or candidate_ip_identity(node) in used_ips
+            or not favorite_store.is_favorite(node)
+        ):
+            continue
+        if slot_bad_nodes.get(nid, 0) > now or cooldowns.get(nid, 0) > now:
+            continue
+        if str(node.get("country_short") or "").strip().upper() != desired_country:
+            continue
+        if desired_proxy_type == "residential" and not recovery_policy.residential(node):
+            continue
+        fav_candidates.append(node)
+    if not fav_candidates:
+        return None
+    ranked = recovery_policy.rank_candidates(
+        fav_candidates, desired_country, strict_settings, now, favorite_matcher=favorite_store.is_favorite
+    )
+    return ranked[0] if ranked else None
+
+
+def _maybe_schedule_favorite_standby_upgrade(
+    configs: list[dict[str, Any]], settings: dict[str, Any], now: float
+) -> bool:
+    """扩展 2B（带 4 条 512 MiB 保守护栏）：将刚上线的同策略收藏节点串行先建后拆占位到非收藏热备。"""
+    global last_favorite_standby_upgrade_at
+    if not settings.get("autoPromoteFavoriteStandby", True):
+        return False
+    if favorite_store.count() == 0:
+        return False
+    # 护栏 1：512 MiB 内存与负载余量充足，且无任何恢复/拨号/主切换/等待接管任务
+    if now - last_favorite_standby_upgrade_at < FAVORITE_STANDBY_GLOBAL_INTERVAL_SECONDS:
+        return False
+    facts = capacity.read_host_facts()
+    if facts.memory_available_bytes < FAVORITE_STANDBY_MIN_FREE_BYTES:
+        return False
+    if facts.load1 > max(1.5, float(facts.cpu_count) * 1.5):
+        return False
+    if not main_mutation_allowed():
+        return False
+    with recovery_workers_lock:
+        if recovery_workers or standby_health_workers:
+            return False
+    if any(egress_repair_store.get(str(c.get("target") or "")).get("status") == "waiting_standby" for c in configs):
+        return False
+
+    for config in configs:
+        index = int(config["index"])
+        target = str(config.get("target") or "")
+        if not target or not _standby_enabled(config):
+            continue
+        # 护栏 2：尊重人工锁定热备与已占位收藏的热备
+        with standby_manual_pins_lock:
+            if index in standby_manual_pins:
+                continue
+        # 护栏 4：单热备位 30 分钟防抖冷却
+        if now - standby_favorite_replace_cooldown.get(index, 0.0) < FAVORITE_STANDBY_COOLDOWN_SECONDS:
+            continue
+        with dedicated_standby_lock:
+            runtime = dict(dedicated_standbys.get(index) or {})
+        proc = runtime.get("process")
+        if proc is None or proc.poll() is not None or not runtime.get("egress_ok"):
+            continue
+        if favorite_store.is_favorite(runtime):
+            continue
+        # 护栏 3：严格同国家同类型策略匹配，绝不降级
+        candidate = _standby_strict_favorite_candidate(index, config)
+        if candidate is None:
+            continue
+
+        candidate_id = str(candidate.get("id") or "").strip()
+        with recovery_workers_lock:
+            if index in recovery_workers or recovery_workers:
+                return False
+            recovery_workers.add(index)
+        last_favorite_standby_upgrade_at = now
+        standby_favorite_replace_cooldown[index] = now
+
+        def _upgrade_worker(sb_index: int = index, sb_target: str = target, cand_id: str = candidate_id, cand: dict[str, Any] = candidate) -> None:
+            op_lock = standby_operation_lock(sb_index)
+            acquired = op_lock.acquire(blocking=False)
+            try:
+                if not acquired:
+                    return
+                recovery_event(sb_target, "favorite_standby_upgrade_started", country=cand.get("country_short"))
+                if bring_up_dedicated_standby(sb_index, cand):
+                    egress_repair_store.mark_healthy(f"standby:{sb_index}", cand_id)
+                    write_dedicated_standby_state()
+                    recovery_event(sb_target, "favorite_standby_upgraded", country=cand.get("country_short"))
+                    log_to_json("INFO", "Standby", f"已通过先建后拆将收藏节点 {cand_id} 提前占位至专属热备 {sb_index + 1}")
+                else:
+                    egress_repair_store.cool_candidate(
+                        f"standby:{sb_index}", cand_id, _recovery_settings()["candidateCooldownSeconds"],
+                        scope="node_global", reason="favorite_standby_upgrade_failed",
+                    )
+                    recovery_event(sb_target, "favorite_standby_upgrade_failed", country=cand.get("country_short"), reason="candidate_validation_failed")
+            finally:
+                if acquired:
+                    op_lock.release()
+                with recovery_workers_lock:
+                    recovery_workers.discard(sb_index)
+
+        try:
+            threading.Thread(target=_upgrade_worker, daemon=True).start()
+            return True
+        except Exception:
+            with recovery_workers_lock:
+                recovery_workers.discard(index)
+            return False
+    return False
+
 
 def retry_dedicated_standby(index: int) -> dict[str, Any]:
     config = next((row for row in dedicated_standby_config_snapshot() if row["index"] == index), None)
@@ -6703,6 +6984,8 @@ def retry_dedicated_standby(index: int) -> dict[str, Any]:
     if not operation_lock.acquire(blocking=False):
         return {"ok": False, "error_code": "operation_busy"}
     try:
+        with standby_manual_pins_lock:
+            standby_manual_pins.discard(index)
         egress_repair_store.clear(f"standby:{index}")
         target = config["target"]
         pending = egress_repair_store.get(target)
@@ -6993,6 +7276,394 @@ def promote_dedicated_standby_to_main() -> bool:
         return True
     finally:
         operation_lock.release()
+
+
+def manual_promote_dedicated_standby(index: int, *, swap: bool = False) -> dict[str, Any]:
+    """手动提前将已就绪的专属热备切换为正式出口（支持主连接与普通出口位，支持零拨号互换 Swap）。
+
+    安全边界：
+    1. 切换前先复检热备自身真实出网；若热备已失效则原健康出口零中断。
+    2. 保留原健康隧道直至正式代理链路实测通过；若正式链路失败则原子回滚到原隧道。
+    3. swap=True 且原出口健康时，直接将原健康隧道降级为专属热备（零额外拨号、无内存峰值）。
+    4. swap=False 时，旧健康隧道走有界连接排空后安全释放，并异步补齐新热备。
+    """
+    global active_openvpn_process, active_openvpn_node_id
+    global active_openvpn_identity
+    global active_openvpn_device, active_openvpn_table, active_openvpn_config_path
+
+    if index not in standby_target_indices():
+        return {"ok": False, "error_code": "invalid_request"}
+    config = next((row for row in dedicated_standby_config_snapshot() if row["index"] == index), None)
+    if not config or not config.get("target"):
+        return {"ok": False, "error_code": "standby_disabled"}
+    target = str(config["target"])
+
+    if target == "main":
+        if not main_mutation_allowed():
+            return {"ok": False, "error_code": "operation_busy"}
+        if not _acquire_runtime_mutation(assignment_action=False):
+            return {"ok": False, "error_code": "operation_busy"}
+        try:
+            op_lock = standby_operation_lock(index)
+            if not op_lock.acquire(blocking=False):
+                return {"ok": False, "error_code": "operation_busy"}
+            try:
+                with dedicated_standby_lock:
+                    sb_rt = dict(dedicated_standbys.get(index) or {})
+                sb_proc = sb_rt.get("process")
+                if sb_proc is None or sb_proc.poll() is not None or not sb_rt.get("egress_ok"):
+                    return {"ok": False, "error_code": "standby_not_ready"}
+                sb_dev = str(sb_rt.get("device") or standby_device(index))
+                sb_table = parse_int(sb_rt.get("table")) or standby_table(index)
+                if not ensure_policy_routing(sb_dev, sb_table):
+                    return {"ok": False, "error_code": "standby_unhealthy", "preserved_previous": True}
+                # Step 1: 切换前强制复检热备自身真实出口，绝不把失活热备切上主连接
+                pre_ok, pre_ip = check_interface_exit_ip(sb_dev, timeout=6)
+                if not pre_ok:
+                    with dedicated_standby_lock:
+                        cur = dedicated_standbys.get(index)
+                        if cur is not None:
+                            cur.update(egress_ok=False, exit_ip="", checked_at=time.time(), status="degraded")
+                    write_dedicated_standby_state()
+                    threading.Thread(target=maintain_dedicated_standbys_once, daemon=True).start()
+                    recovery_event("main", "manual_standby_promote_rejected", reason="standby_unhealthy")
+                    return {"ok": False, "error_code": "standby_unhealthy", "preserved_previous": True}
+
+                # Step 2: 备份当前主连接运行态（暂不销毁，以便失败时原子回滚）
+                with lock:
+                    prev_proc = active_openvpn_process
+                    prev_node_id = str(active_openvpn_node_id or "")
+                    prev_identity = dict(active_openvpn_identity or {})
+                    prev_dev = str(active_openvpn_device or "tun0")
+                    prev_table = int(active_openvpn_table or 100)
+                    prev_cfg = str(active_openvpn_config_path or "")
+                    prev_exit_ip = str(state.get("proxy_ip") or "")
+                    prev_ok_flag = bool(state.get("proxy_ok"))
+                prev_healthy = bool(prev_proc is not None and prev_proc.poll() is None and prev_node_id and prev_ok_flag)
+                can_swap = bool(swap and prev_healthy)
+
+                # 从热备表摘出隧道（不杀进程）
+                with dedicated_standby_lock:
+                    promoted_rt = dedicated_standbys.pop(index, None) or dict(sb_rt)
+                promoted_cfg = detach_promoted_standby_config(index, promoted_rt, "main")
+                new_node_id = str(promoted_rt.get("node_id") or "")
+
+                with lock:
+                    active_openvpn_process = sb_proc
+                    active_openvpn_node_id = new_node_id
+                    active_openvpn_identity = {
+                        "id": new_node_id,
+                        "country_short": promoted_rt.get("country_short", ""),
+                        "country": promoted_rt.get("country", ""),
+                        "ip_type": promoted_rt.get("proxy_type", ""),
+                    }
+                    active_openvpn_device = sb_dev
+                    active_openvpn_table = sb_table
+                    active_openvpn_config_path = promoted_cfg
+                reset_main_proxy_connections()
+
+                # Step 3: 实测正式主代理链路；失败则原子切回原健康主隧道
+                validation: dict[str, Any] = {"ok": False}
+                for attempt in range(2):
+                    validation = check_proxy_health()
+                    if validation.get("ok"):
+                        break
+                    if attempt == 0:
+                        time.sleep(0.5)
+                if not validation.get("ok"):
+                    with lock:
+                        active_openvpn_process = prev_proc
+                        active_openvpn_node_id = prev_node_id
+                        active_openvpn_identity = prev_identity
+                        active_openvpn_device = prev_dev
+                        active_openvpn_table = prev_table
+                        active_openvpn_config_path = prev_cfg
+                    reset_main_proxy_connections()
+                    _cleanup_staged_tunnel(sb_proc, sb_table, promoted_cfg)
+                    egress_repair_store.clear(f"standby:{index}")
+                    write_dedicated_standby_state()
+                    threading.Thread(target=maintain_dedicated_standbys_once, daemon=True).start()
+                    recovery_event("main", "manual_standby_promote_failed", reason="standby_promote_failed")
+                    return {"ok": False, "error_code": "standby_promote_failed", "preserved_previous": prev_healthy}
+
+                # Step 4: 正式主代理已切通，处置旧主连接（互换 Swap 或清理并补齐新热备）
+                final_exit_ip = str(validation.get("ip") or pre_ip or promoted_rt.get("exit_ip") or "")
+                with lock:
+                    nodes = read_nodes()
+                    for n in nodes:
+                        n["active"] = str(n.get("id") or "") == new_node_id
+                    write_json(NODES_FILE, sort_all_nodes(nodes))
+                set_state(
+                    active_openvpn_node_id=new_node_id,
+                    proxy_ok=True,
+                    proxy_ip=final_exit_ip,
+                    proxy_latency_ms=int(validation.get("latency_ms") or 0),
+                    proxy_error="",
+                    last_check_message="已手动切换至专属热备" + ("（并互换原节点为热备）" if can_swap else ""),
+                )
+                with standby_manual_pins_lock:
+                    standby_manual_pins.discard(index)
+                egress_repair_store.mark_healthy("main", new_node_id)
+
+                if can_swap:
+                    swapped_rt = {
+                        "index": index,
+                        "device": prev_dev,
+                        "table": prev_table,
+                        "port": standby_port(index),
+                        "node_id": prev_node_id,
+                        "country": str(prev_identity.get("country") or ""),
+                        "country_short": str(prev_identity.get("country_short") or "").upper(),
+                        "proxy_type": normalize_proxy_type(prev_identity.get("ip_type")),
+                        "candidate_ip": prev_exit_ip,
+                        "latency_ms": 0,
+                        "process": prev_proc,
+                        "config_path": prev_cfg,
+                        "status": "ready",
+                        "egress_ok": True,
+                        "exit_ip": prev_exit_ip,
+                        "checked_at": time.time(),
+                    }
+                    with dedicated_standby_lock:
+                        dedicated_standbys[index] = swapped_rt
+                        dedicated_standby_resources[index] = {"device": prev_dev, "table": prev_table}
+                    ensure_dedicated_standby_proxy(index)
+                    egress_repair_store.mark_healthy(f"standby:{index}", prev_node_id)
+                    standby_favorite_replace_cooldown[index] = time.time()
+                    recovery_event("main", "manual_standby_swapped", country=promoted_rt.get("country_short"))
+                else:
+                    with dedicated_standby_lock:
+                        dedicated_standby_resources[index] = {"device": prev_dev, "table": prev_table}
+                    _cleanup_staged_tunnel(prev_proc, prev_table, prev_cfg)
+                    egress_repair_store.clear(f"standby:{index}")
+                    recovery_event("main", "manual_standby_promoted", country=promoted_rt.get("country_short"))
+                    threading.Thread(target=maintain_dedicated_standbys_once, daemon=True).start()
+
+                write_dedicated_standby_state()
+                log_to_json("INFO", "Standby", f"主连接已手动切换至专属备用 {index + 1} (swap={can_swap})")
+                return {
+                    "ok": True,
+                    "target": "main",
+                    "swapped": can_swap,
+                    "node_id": new_node_id,
+                    "exit_ip": final_exit_ip,
+                    "country": str(promoted_rt.get("country_short") or "").upper(),
+                    "proxy_type": normalize_proxy_type(promoted_rt.get("proxy_type")),
+                }
+            finally:
+                op_lock.release()
+        finally:
+            _release_runtime_mutation()
+
+    # 普通出口位 slot:i
+    if not target.startswith("slot:"):
+        return {"ok": False, "error_code": "invalid_request"}
+    try:
+        slot = int(target.split(":", 1)[1])
+    except ValueError:
+        return {"ok": False, "error_code": "invalid_request"}
+
+    slot_lock = slot_operation_lock(slot)
+    if not slot_lock.acquire(blocking=False):
+        return {"ok": False, "error_code": "operation_busy"}
+    try:
+        op_lock = standby_operation_lock(index)
+        if not op_lock.acquire(blocking=False):
+            return {"ok": False, "error_code": "operation_busy"}
+        try:
+            with dedicated_standby_lock:
+                sb_rt = dict(dedicated_standbys.get(index) or {})
+            sb_proc = sb_rt.get("process")
+            if sb_proc is None or sb_proc.poll() is not None or not sb_rt.get("egress_ok"):
+                return {"ok": False, "error_code": "standby_not_ready"}
+            sb_dev = str(sb_rt.get("device") or standby_device(index))
+            sb_table = parse_int(sb_rt.get("table")) or standby_table(index)
+            if not ensure_policy_routing(sb_dev, sb_table):
+                return {"ok": False, "error_code": "standby_unhealthy", "preserved_previous": True}
+            # Step 1: 切换前强制复检热备自身真实出口
+            pre_ok, pre_ip = check_interface_exit_ip(sb_dev, timeout=6)
+            if not pre_ok:
+                with dedicated_standby_lock:
+                    cur = dedicated_standbys.get(index)
+                    if cur is not None:
+                        cur.update(egress_ok=False, exit_ip="", checked_at=time.time(), status="degraded")
+                write_dedicated_standby_state()
+                threading.Thread(target=maintain_dedicated_standbys_once, daemon=True).start()
+                recovery_event(target, "manual_standby_promote_rejected", reason="standby_unhealthy")
+                return {"ok": False, "error_code": "standby_unhealthy", "preserved_previous": True}
+
+            # Step 2: 快照旧出口（暂不拆毁，支持失败回滚与优雅排空/互换）
+            with exit_slots_lock:
+                old_slot = dict(exit_slots.get(slot) or {})
+                registry = exit_slot_proxy_registries.get(slot)
+                old_gen = registry.current_generation if registry is not None else 0
+            old_proc = old_slot.get("process")
+            old_healthy = bool(
+                old_proc is not None
+                and old_proc.poll() is None
+                and old_slot.get("status") == "up"
+                and old_slot.get("egress_ok") is not False
+            )
+            can_swap = bool(swap and old_healthy)
+            desired_country = str(
+                old_slot.get("desired_country")
+                or per_slot_country(slot)
+                or old_slot.get("country_short")
+                or ""
+            ).strip().upper()
+            desired_proxy_type = normalize_proxy_type(
+                old_slot.get("desired_proxy_type")
+                or per_slot_type(slot)
+                or old_slot.get("ip_type")
+            )
+            released_device = str(old_slot.get("device") or slot_device(slot))
+            released_table = parse_int(old_slot.get("table")) or slot_table(slot)
+
+            with dedicated_standby_lock:
+                promoted_rt = dedicated_standbys.pop(index, None) or dict(sb_rt)
+            promoted_cfg = detach_promoted_standby_config(index, promoted_rt, f"slot-{slot}")
+            running_country = str(promoted_rt.get("country_short") or "").strip().upper()
+            running_proxy_type = normalize_proxy_type(promoted_rt.get("proxy_type"))
+            fallback_reasons: list[str] = []
+            if desired_country and running_country and desired_country != running_country:
+                fallback_reasons.append("cross_country_fallback")
+            if desired_proxy_type == "residential" and running_proxy_type and running_proxy_type != "residential":
+                fallback_reasons.append("datacenter_fallback")
+            fallback_active = bool(fallback_reasons)
+            now = time.time()
+            new_node_id = str(promoted_rt.get("node_id") or "")
+
+            with exit_slots_lock:
+                exit_slots[slot] = {
+                    "slot": slot,
+                    "device": sb_dev,
+                    "table": sb_table,
+                    "port": slot_port(slot),
+                    "node_id": new_node_id,
+                    "country": promoted_rt.get("country"),
+                    "country_short": running_country,
+                    "ip": promoted_rt.get("candidate_ip"),
+                    "ip_type": promoted_rt.get("proxy_type"),
+                    "desired_country": desired_country or running_country,
+                    "desired_proxy_type": desired_proxy_type or running_proxy_type,
+                    "fallback_active": fallback_active,
+                    "fallback_reason": ",".join(fallback_reasons),
+                    "fallback_since": now if fallback_active else 0.0,
+                    "location": "",
+                    "owner": "",
+                    "latency_ms": parse_int(promoted_rt.get("latency_ms")) or 0,
+                    "process": sb_proc,
+                    "status": "checking",
+                    "since": now,
+                    "message": "正在验证手动切换的专属热备链路",
+                    "config_path": promoted_cfg,
+                    "egress_ok": False,
+                    "exit_ip": "",
+                    "egress_checked_at": 0.0,
+                }
+            # 0ms 动态设备切换（不关闭 127.0.0.1:17928+i 监听）
+            ensure_slot_proxy(slot, sb_dev)
+
+            # Step 3: 实测正式槽位 SOCKS 链路；失败则原子切回原健康出口
+            socks_ok, socks_ip, measured_ms = False, "", 0
+            for attempt in range(2):
+                t0 = time.monotonic()
+                socks_ok, socks_ip = check_slot_egress(slot_port(slot))
+                if socks_ok:
+                    measured_ms = max(1, int((time.monotonic() - t0) * 1000))
+                    break
+                if attempt == 0:
+                    time.sleep(0.35)
+            if not socks_ok:
+                if old_healthy:
+                    with exit_slots_lock:
+                        exit_slots[slot] = old_slot
+                    ensure_slot_proxy(slot, released_device)
+                else:
+                    tear_down_slot(slot, stop_proxy=False)
+                _cleanup_staged_tunnel(sb_proc, sb_table, promoted_cfg)
+                egress_repair_store.clear(f"standby:{index}")
+                write_slots_state()
+                write_dedicated_standby_state()
+                threading.Thread(target=maintain_dedicated_standbys_once, daemon=True).start()
+                recovery_event(target, "manual_standby_promote_failed", reason="standby_promote_failed")
+                return {"ok": False, "error_code": "standby_promote_failed", "preserved_previous": old_healthy}
+
+            # Step 4: 切换成功，持久化状态并处置旧出口（互换 Swap 或优雅排空后补热备）
+            final_exit_ip = socks_ip or pre_ip or str(promoted_rt.get("exit_ip") or "")
+            final_latency = parse_int(promoted_rt.get("latency_ms")) or measured_ms
+            with exit_slots_lock:
+                cur_slot = exit_slots.get(slot)
+                if cur_slot is not None:
+                    cur_slot.update({
+                        "status": "up",
+                        "egress_ok": True,
+                        "exit_ip": final_exit_ip,
+                        "latency_ms": final_latency,
+                        "egress_checked_at": time.time(),
+                        "message": "已手动切换至专属热备" + ("（已互换）" if can_swap else ""),
+                    })
+            set_slot_pin(slot, "")
+            with standby_manual_pins_lock:
+                standby_manual_pins.discard(index)
+            egress_repair_store.mark_healthy(target, new_node_id)
+
+            if can_swap:
+                swapped_rt = {
+                    "index": index,
+                    "device": released_device,
+                    "table": released_table,
+                    "port": standby_port(index),
+                    "node_id": str(old_slot.get("node_id") or ""),
+                    "country": str(old_slot.get("country") or ""),
+                    "country_short": str(old_slot.get("country_short") or "").upper(),
+                    "proxy_type": normalize_proxy_type(old_slot.get("ip_type")),
+                    "candidate_ip": str(old_slot.get("ip") or ""),
+                    "latency_ms": parse_int(old_slot.get("latency_ms")) or 0,
+                    "process": old_proc,
+                    "config_path": str(old_slot.get("config_path") or ""),
+                    "status": "ready",
+                    "egress_ok": True,
+                    "exit_ip": str(old_slot.get("exit_ip") or ""),
+                    "checked_at": time.time(),
+                }
+                with dedicated_standby_lock:
+                    dedicated_standbys[index] = swapped_rt
+                    dedicated_standby_resources[index] = {"device": released_device, "table": released_table}
+                ensure_dedicated_standby_proxy(index)
+                egress_repair_store.mark_healthy(f"standby:{index}", str(old_slot.get("node_id") or ""))
+                standby_favorite_replace_cooldown[index] = time.time()
+                recovery_event(target, "manual_standby_swapped", country=running_country)
+            else:
+                egress_repair_store.clear(f"standby:{index}")
+                recovery_event(target, "manual_standby_promoted", country=running_country)
+
+                def _drain_and_refill(reg=registry, gen=old_gen, prev=old_slot, sb_idx=index, r_dev=released_device, r_tbl=released_table, was_healthy=old_healthy) -> None:
+                    if was_healthy and reg is not None:
+                        reg.drain_generation(gen, timeout=12.0)
+                    _cleanup_staged_tunnel(prev.get("process"), r_tbl if prev.get("process") else 0, prev.get("config_path"))
+                    with dedicated_standby_lock:
+                        dedicated_standby_resources[sb_idx] = {"device": r_dev, "table": r_tbl}
+                    maintain_dedicated_standbys_once()
+
+                threading.Thread(target=_drain_and_refill, daemon=True).start()
+
+            write_slots_state()
+            write_dedicated_standby_state()
+            log_to_json("INFO", "Standby", f"出口位 {slot} 已手动切换至专属备用 {index + 1} (swap={can_swap})")
+            return {
+                "ok": True,
+                "target": target,
+                "swapped": can_swap,
+                "node_id": new_node_id,
+                "exit_ip": final_exit_ip,
+                "country": running_country,
+                "proxy_type": running_proxy_type,
+            }
+        finally:
+            op_lock.release()
+    finally:
+        slot_lock.release()
 
 def _slot_proxy_bound_device(i: int) -> str:
     with exit_slots_lock:
@@ -7707,6 +8378,7 @@ def managed_slot_snapshot(i: int) -> dict[str, Any]:
         "country_name": country_name,
         "proxy_type": get_slot_type_map().get(str(i)) or normalize_proxy_type(slot.get("ip_type")),
         **({"ip_quality": str((current_node or {}).get("quality") or slot.get("quality") or "").strip().lower()} if str((current_node or {}).get("quality") or slot.get("quality") or "").strip() else {}),
+        **_favorite_fields_for_node(current_node or slot),
         "port": parse_int(slot.get("port")) or slot_port(i),
         "status": slot.get("status") or "down",
         "node_id": node_id,

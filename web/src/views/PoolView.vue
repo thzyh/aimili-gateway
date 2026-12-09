@@ -8,6 +8,9 @@ import {
   type ConnectionsPayload,
   type CountryRefreshPayload,
   type DedicatedStandbyPayload,
+  type FavoriteListPayload,
+  type FavoriteNodePayload,
+  type PromoteStandbyPayload,
   type ProtocolMode,
   type ProtocolModePayload,
   type ProxyGroupPayload,
@@ -17,9 +20,10 @@ import {
 import AppIcon from '../components/AppIcon.vue'
 import AppShell from '../components/AppShell.vue'
 import CountryAvailability from '../components/CountryAvailability.vue'
+import FavoritesDialog from '../components/FavoritesDialog.vue'
 import PoolFilters from '../components/PoolFilters.vue'
 import PoolSummaryBar from '../components/PoolSummaryBar.vue'
-import PoolTable from '../components/PoolTable.vue'
+import PoolTable, { type ToggleFavoriteTarget } from '../components/PoolTable.vue'
 import QrCodeDialog from '../components/QrCodeDialog.vue'
 import UiNotice from '../components/UiNotice.vue'
 import { codeFromError, countryDisplayName, messageForCode, type NoticeKind, type UiNoticeData } from '../components/errorMessages'
@@ -57,6 +61,13 @@ const replacementCountry = ref('')
 const replacementType = ref('')
 const replacementSearch = ref('')
 const qrModal = ref<{ title: string; subtitle: string; uri: string } | null>(null)
+const favoritesOnly = ref(false)
+const favoritesOpen = ref(false)
+const favoritesBusy = ref(false)
+const favoritesList = ref<FavoriteNodePayload[]>([])
+const favoritesMax = ref(100)
+const promoteModal = ref<{ row: ProxyGroupPayload; standby: DedicatedStandbyPayload; swap: boolean } | null>(null)
+const promoteNotice = ref<UiNoticeData | null>(null)
 
 let refreshTimer: ReturnType<typeof setTimeout> | undefined
 let standbyTimer: ReturnType<typeof setTimeout> | undefined
@@ -125,6 +136,7 @@ const rows = computed(() => {
         (!country.value || row.countryCode === country.value)
         && (!proxyType.value || row.proxyType === proxyType.value)
         && (!status.value || poolStatusGroup(row.status) === status.value)
+        && (!favoritesOnly.value || !!row.isFavorite)
         && matchesSearch(row, kw)
       )
     })
@@ -132,6 +144,7 @@ const rows = computed(() => {
       const leftRank = runtimeRank(a)
       const rightRank = runtimeRank(b)
       if (leftRank !== null || rightRank !== null) return (leftRank ?? 100) - (rightRank ?? 100)
+      if (!!a.isFavorite !== !!b.isFavorite) return a.isFavorite ? -1 : 1
       if (sort.value === 'country') return a.countryCode.localeCompare(b.countryCode)
       if (sort.value === 'updated') return (b.lastCheckedAt ?? '').localeCompare(a.lastCheckedAt ?? '')
       const left = (props.protocol === 'vless' ? a.vlessLatencyMs : a.socksLatencyMs) || a.candidateLatencyMs
@@ -151,12 +164,14 @@ const standbyManualRow = computed(() => standbyManualIndex.value === null ? null
 
 const replacementCandidates = computed(() => {
   const kw = replacementSearch.value.trim().toLowerCase()
-  return groups.value.filter(row =>
-    row.status === 'standby'
-    && (!replacementCountry.value || row.countryCode === replacementCountry.value)
-    && (!replacementType.value || row.proxyType === replacementType.value)
-    && matchesSearch(row, kw),
-  )
+  return groups.value
+    .filter(row =>
+      row.status === 'standby'
+      && (!replacementCountry.value || row.countryCode === replacementCountry.value)
+      && (!replacementType.value || row.proxyType === replacementType.value)
+      && matchesSearch(row, kw),
+    )
+    .sort((a, b) => (a.isFavorite ? 0 : 1) - (b.isFavorite ? 0 : 1))
 })
 const replacementTargetRow = computed(() => groups.value.find(row => row.id === replacementTarget.value) ?? null)
 const replacementTargetLabel = (row: ProxyGroupPayload | null) =>
@@ -171,7 +186,7 @@ const standbyTargetLabel = (row: DedicatedStandbyPayload) =>
 const proxyTypeLabel = (row: ProxyGroupPayload) =>
   row.proxyType === 'residential' ? '住宅' : row.ipQuality === 'proxy' ? '公开代理' : '机房'
 const standbyCandidateLabel = (row: ProxyGroupPayload) =>
-  `${countryDisplayName(row.countryCode, [{ code: row.countryCode, name: row.countryName || row.countryCode }])} · ${proxyTypeLabel(row)} · ${row.exitIp || row.candidateIp || '尚无出口 IP'}${row.candidateLatencyMs ? ` · ${row.candidateLatencyMs} ms` : ''}`
+  `${row.isFavorite ? '★ ' : ''}${countryDisplayName(row.countryCode, [{ code: row.countryCode, name: row.countryName || row.countryCode }])} · ${proxyTypeLabel(row)} · ${row.exitIp || row.candidateIp || '尚无出口 IP'}${row.candidateLatencyMs ? ` · ${row.candidateLatencyMs} ms` : ''}`
 const standbySummaryState = (row: DedicatedStandbyPayload) =>
   ({ disabled: '未启用', preparing: '正在准备', ready: '已就绪', degraded: '检查异常', waiting_manual: '等待人工处理', retry_wait: '等待重试' } as Record<string, string>)[row.status] || '尚无状态'
 const standbySummaryMeta = (row: DedicatedStandbyPayload) =>
@@ -264,8 +279,124 @@ onBeforeUnmount(() => {
 })
 
 async function loadInitial(): Promise<void> {
-  await Promise.all([loadGroups(), loadCatalog(), readRefreshStatus(), loadDedicatedStandbys()])
+  await Promise.all([loadGroups(), loadCatalog(), readRefreshStatus(), loadDedicatedStandbys(), loadFavorites()])
   scheduleStandbyPoll()
+}
+
+async function loadFavorites(): Promise<void> {
+  try {
+    const result = await apiFetch<FavoriteListPayload>('/api/v1/favorites')
+    favoritesList.value = Array.isArray(result?.items) ? result.items : []
+    if (typeof result?.max_items === 'number' && result.max_items > 0) {
+      favoritesMax.value = result.max_items
+    }
+  } catch {
+    // 旧版或测试环境未实现收藏接口时静默兼容
+  }
+}
+
+async function toggleFavorite(target: ToggleFavoriteTarget): Promise<void> {
+  if (favoritesBusy.value) return
+  favoritesBusy.value = true
+  try {
+    if (target.isFavorite && target.favoriteId) {
+      await apiFetch(`/api/v1/favorites/${target.favoriteId}`, { method: 'DELETE' })
+      topNotice.value = makeNotice('info', '已取消收藏', '该节点不再享有刷新优先探测与热备占位。')
+    } else {
+      await apiFetch('/api/v1/favorites', {
+        method: 'POST',
+        body: JSON.stringify({
+          node_id: target.nodeId || undefined,
+          ip: target.ip || undefined,
+          exit_ip: target.exitIp || undefined,
+          country_short: target.countryCode || undefined,
+          country: target.countryName || undefined,
+          proxy_type: target.proxyType || undefined,
+          ip_quality: target.ipQuality || undefined,
+        }),
+      })
+      topNotice.value = makeNotice('success', '已收藏节点', '下次刷新出现该节点时将优先探测、保留并优先用于热备与选路。')
+    }
+    await Promise.all([loadGroups(false), loadDedicatedStandbys(true), loadFavorites()])
+  } catch (error) {
+    topNotice.value = makeNotice('error', '收藏操作失败', localizedError(error, '收藏状态未能保存，请稍后重试。'))
+  } finally {
+    favoritesBusy.value = false
+  }
+}
+
+async function saveFavoriteNote(id: string, note: string): Promise<void> {
+  if (favoritesBusy.value) return
+  favoritesBusy.value = true
+  try {
+    await apiFetch(`/api/v1/favorites/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ note }),
+    })
+    await Promise.all([loadFavorites(), loadGroups(false), loadDedicatedStandbys(true)])
+  } catch (error) {
+    topNotice.value = makeNotice('error', '备注保存失败', localizedError(error, '备注未能保存，请稍后重试。'))
+  } finally {
+    favoritesBusy.value = false
+  }
+}
+
+async function removeFavorite(id: string): Promise<void> {
+  if (favoritesBusy.value) return
+  favoritesBusy.value = true
+  try {
+    await apiFetch(`/api/v1/favorites/${id}`, { method: 'DELETE' })
+    await Promise.all([loadFavorites(), loadGroups(false), loadDedicatedStandbys(true)])
+  } catch (error) {
+    topNotice.value = makeNotice('error', '取消收藏失败', localizedError(error, '请稍后重试。'))
+  } finally {
+    favoritesBusy.value = false
+  }
+}
+
+function openStandbyPromote(row: ProxyGroupPayload, standby: DedicatedStandbyPayload): void {
+  if (busy.value || standbyBusy.value) return
+  promoteNotice.value = null
+  promoteModal.value = {
+    row,
+    standby,
+    swap: row.status === 'ready',
+  }
+}
+
+function closeStandbyPromote(): void {
+  if (standbyBusy.value) return
+  promoteModal.value = null
+  promoteNotice.value = null
+}
+
+async function confirmStandbyPromote(): Promise<void> {
+  const modal = promoteModal.value
+  if (!modal || standbyBusy.value || busy.value) return
+  standbyBusy.value = true
+  promoteNotice.value = makeNotice('progress', '正在复检并切换至专属热备', '将先复测热备真实出口；若失败则自动保留原健康出口。')
+  try {
+    const result = await apiFetch<PromoteStandbyPayload>(`/api/v1/settings/aimilivpn/standbys/${modal.standby.index}/promote`, {
+      method: 'POST',
+      body: JSON.stringify({ swap: modal.swap && modal.row.status === 'ready' }),
+    })
+    promoteModal.value = null
+    promoteNotice.value = null
+    const label = replacementTargetLabel(modal.row)
+    topNotice.value = makeNotice(
+      'success',
+      result.swapped ? `${label}已与专属热备互换` : `${label}已提前切换至专属热备`,
+      result.swapped
+        ? `当前出口 IP 已切换为 ${result.exit_ip || '已验证出口'}，原健康节点已零拨号转入热备位。`
+        : `当前出口 IP 已切换为 ${result.exit_ip || '已验证出口'}，旧连接排空后后台将自动补齐新热备。`,
+    )
+    await Promise.all([loadGroups(false), loadDedicatedStandbys(true), loadFavorites()])
+  } catch (error) {
+    promoteNotice.value = makeNotice('error', '提前切换失败', localizedError(error, '热备切换未通过验证，原健康出口保持不变。'))
+    await Promise.all([loadGroups(false), loadDedicatedStandbys(true)])
+  } finally {
+    standbyBusy.value = false
+  }
 }
 
 async function loadDedicatedStandbys(preserveCurrent = false): Promise<void> {
@@ -864,12 +995,16 @@ function formatRefreshTime(value?: number): string {
         :status="status"
         :sort="sort"
         :search="search"
+        :favorites-only="favoritesOnly"
+        :favorites-count="favoritesList.length"
         @country="country = $event"
         @supplement-country="supplementCountry = $event"
         @proxy-type="proxyType = $event"
         @status="status = $event"
         @sort="sort = $event"
         @search="search = $event"
+        @update:favorites-only="favoritesOnly = $event"
+        @open-favorites="favoritesOpen = true; void loadFavorites()"
       />
       <div data-pool-stats class="pool-stats">
         <span data-pool-stats-official class="pool-stat official">官方 <strong class="mono">{{ officialCandidateTotal }}</strong></span>
@@ -922,7 +1057,91 @@ function formatRefreshTime(value?: number): string {
       @check="checkRow"
       @protocol="switchProtocol"
       @standby-manual="openStandbyManual"
+      @standby-promote="openStandbyPromote"
+      @toggle-favorite="toggleFavorite"
     />
+
+    <FavoritesDialog
+      v-if="favoritesOpen"
+      :items="favoritesList"
+      :max-items="favoritesMax"
+      :busy="favoritesBusy"
+      @close="favoritesOpen = false"
+      @save-note="saveFavoriteNote"
+      @remove="removeFavorite"
+    />
+
+    <div v-if="promoteModal" class="dialog-backdrop" tabindex="-1" @keydown.esc="closeStandbyPromote" @click.self="closeStandbyPromote">
+      <section
+        data-standby-promote-dialog
+        class="replace-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="promote-title"
+        @keydown.esc="closeStandbyPromote"
+      >
+        <button class="dialog-close" type="button" aria-label="关闭" :disabled="standbyBusy" @click="closeStandbyPromote">
+          <AppIcon name="close" :size="18" />
+        </button>
+        <p class="eyebrow">PROACTIVE STANDBY SWITCH</p>
+        <h2 id="promote-title">提前切换使用专属热备 · {{ replacementTargetLabel(promoteModal.row) }}</h2>
+
+        <div class="promote-compare">
+          <div class="compare-card">
+            <span class="compare-label">当前运行出口</span>
+            <strong>{{ countryDisplayName(promoteModal.row.countryCode, [{ code: promoteModal.row.countryCode, name: promoteModal.row.countryName || promoteModal.row.countryCode }]) }} · {{ proxyTypeLabel(promoteModal.row) }}</strong>
+            <code class="mono">{{ promoteModal.row.exitIp || promoteModal.row.candidateIp || '—' }}</code>
+          </div>
+          <span class="compare-arrow" aria-hidden="true">→</span>
+          <div class="compare-card target">
+            <span class="compare-label">专属热备用 {{ promoteModal.standby.is_favorite ? '★ 收藏' : '' }}</span>
+            <strong>{{ countryDisplayName(promoteModal.standby.country || '', [{ code: promoteModal.standby.country || '', name: promoteModal.standby.country || '' }]) }} · {{ promoteModal.standby.proxy_type === 'residential' ? '住宅' : '公开代理 / 机房' }}</strong>
+            <code class="mono">{{ promoteModal.standby.exit_ip || promoteModal.standby.candidate_ip || '—' }}</code>
+          </div>
+        </div>
+
+        <p v-if="promoteModal.row.egressSource === 'main' || promoteModal.row.id === 'agw-main'" class="promote-warn">
+          注意：切换<strong>主连接</strong>会重置当前经主连接建立的长连接（浏览器/客户端会自动重连）。
+        </p>
+        <p
+          v-if="(promoteModal.standby.country && promoteModal.standby.country !== promoteModal.row.countryCode) || (promoteModal.row.proxyType === 'residential' && promoteModal.standby.proxy_type !== 'residential')"
+          class="promote-warn"
+        >
+          提示：该专属热备的国家或 IP 类型与当前出口不同（属于兜底热备），切换不会永久覆盖您的长期期望策略。
+        </p>
+
+        <label class="swap-option">
+          <input
+            v-model="promoteModal.swap"
+            data-standby-promote-swap
+            type="checkbox"
+            :disabled="standbyBusy || promoteModal.row.status !== 'ready'"
+          />
+          <span>与当前健康节点互换（推荐：零额外拨号、无 512 MiB 内存峰值，原节点直接转入热备位，随时可切回）</span>
+        </label>
+
+        <UiNotice
+          v-if="promoteNotice"
+          :key="promoteNotice.id"
+          data-standby-promote-notice
+          class="replacement-notice"
+          :notice="promoteNotice"
+          @close="promoteNotice = null"
+        />
+
+        <div class="dialog-actions">
+          <button class="secondary" type="button" :disabled="standbyBusy" @click="closeStandbyPromote">取消</button>
+          <button
+            data-standby-promote-confirm
+            type="button"
+            :disabled="standbyBusy || busy !== ''"
+            @click="confirmStandbyPromote"
+          >
+            {{ standbyBusy ? '正在复检并切换…' : promoteModal.swap && promoteModal.row.status === 'ready' ? '确认与热备互换' : '确认切换至热备' }}
+          </button>
+        </div>
+      </section>
+    </div>
 
     <QrCodeDialog
       v-if="qrModal"
@@ -1084,6 +1303,72 @@ function formatRefreshTime(value?: number): string {
   justify-content: space-between;
   gap: 20px;
   margin-bottom: 18px;
+}
+
+.promote-compare {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  margin: 14px 0;
+}
+
+.compare-card {
+  display: grid;
+  gap: 4px;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--subtle);
+  font-size: 12.5px;
+}
+
+.compare-card.target {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--panel));
+}
+
+.compare-label {
+  color: var(--muted-text);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.compare-arrow {
+  color: var(--accent);
+  font-size: 18px;
+  font-weight: 800;
+}
+
+.promote-warn {
+  margin: 8px 0;
+  padding: 9px 11px;
+  border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warning) 10%, var(--panel));
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.swap-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 12px 0 14px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+@media (max-width: 560px) {
+  .promote-compare {
+    grid-template-columns: 1fr;
+  }
+  .compare-arrow {
+    justify-self: center;
+    transform: rotate(90deg);
+  }
 }
 
 .eyebrow {

@@ -37,7 +37,7 @@ export type SubscriptionState = 'ready' | 'pending' | 'repair_required' | 'unava
 
 export interface CountryPayload { code: string; name: string; residentialCount: number; datacenterCount: number }
 export interface ProxyGroupPayload {
-  id: string; countryCode: string; countryName: string; proxyType: ProxyType; ipQuality?: string; status: ProxyGroupStatus
+  id: string; countryCode: string; countryName: string; proxyType: ProxyType; ipQuality?: string; isFavorite?: boolean; favoriteId?: string; favoriteNote?: string; status: ProxyGroupStatus
   egressSource?: 'slot' | 'main'
 	  slotNumber?: number; fixed?: boolean
   publicPort?: number
@@ -72,11 +72,25 @@ export interface DedicatedStandbyPayload {
   node_id?: string; country?: string; proxy_type?: ProxyType; candidate_ip?: string; exit_ip?: string
   egress_ok: boolean; checked_at?: number; last_error_code?: string
   attempt_count?: number; next_attempt_at?: number; started_at?: number; ip_quality_status?: string
+  is_favorite?: boolean; favorite_id?: string; favorite_note?: string
+}
+export interface PromoteStandbyPayload {
+  target: string; swapped: boolean; node_id: string; exit_ip: string; country: string; proxy_type: string
+}
+export interface FavoriteNodePayload {
+  id: string; node_id: string; ip: string; exit_ip: string; country_short: string; country: string
+  proxy_type: string; ip_quality?: string; owner?: string; note?: string
+  created_at: number; updated_at: number; last_seen_at: number
+  online?: boolean; matched_node_id?: string; latency_ms?: number; in_use_by?: string
+}
+export interface FavoriteListPayload {
+  items: FavoriteNodePayload[]; max_items: number
 }
 export interface RecoverySettingsPayload {
  failureThreshold: number; healthIntervalSeconds: number; standbyIntervalSeconds: number; standbyFailureThreshold: number
  dialTimeoutSeconds: number; candidatesPerRound: number; maxConcurrentDials: number; retryInitialSeconds: number; retryMaxSeconds: number
  candidateCooldownSeconds: number; recoveryBudgetSeconds: number; freshnessSeconds: number; allowCrossCountry: boolean; allowDatacenter: boolean
+ autoPromoteFavoriteStandby?: boolean
 }
 export interface RecoveryPayload {
  settings: RecoverySettingsPayload; bounds: Record<string, number[]>; activeTargetCount: number; standbyTargetCount: number

@@ -373,6 +373,9 @@ func (o *Orchestrator) Pool(ctx context.Context) ([]domain.ProxyGroup, error) {
 		}
 		standby.CountryName = candidate.CountryName
 		standby.IPQuality = strings.ToLower(strings.TrimSpace(candidate.IPQuality))
+		standby.IsFavorite = candidate.IsFavorite
+		standby.FavoriteID = candidate.FavoriteID
+		standby.FavoriteNote = candidate.FavoriteNote
 		standby.CandidateIP = candidate.IP
 		if normalizedExit, ok := normalizeExitIP(candidate.ExitIP); ok {
 			standby.ExitIP = normalizedExit
@@ -438,7 +441,7 @@ func (o *Orchestrator) Pool(ctx context.Context) ([]domain.ProxyGroup, error) {
 		} else if mainErr == nil && main.Active && main.EgressOK {
 			status, lastError = domain.ProxyGroupReady, ""
 		}
-		mainGroup := domain.ProxyGroup{ID: "agw-main", ResourceName: "agw-main", CountryCode: country, CountryName: countryName, ProxyType: proxyType, IPQuality: strings.ToLower(strings.TrimSpace(main.IPQuality)), CandidateID: candidateID, Status: status, EgressSource: domain.EgressSourceMain, AimiliSlot: -1, PublicPort: publicPort, MixedPort: mixedPort, ExitIP: exitIP, LastErrorCode: lastError, Version: 1, LastCheckedAt: o.config.Now().UTC()}
+		mainGroup := domain.ProxyGroup{ID: "agw-main", ResourceName: "agw-main", CountryCode: country, CountryName: countryName, ProxyType: proxyType, IPQuality: strings.ToLower(strings.TrimSpace(main.IPQuality)), IsFavorite: main.IsFavorite, FavoriteID: main.FavoriteID, FavoriteNote: main.FavoriteNote, CandidateID: candidateID, Status: status, EgressSource: domain.EgressSourceMain, AimiliSlot: -1, PublicPort: publicPort, MixedPort: mixedPort, ExitIP: exitIP, LastErrorCode: lastError, Version: 1, LastCheckedAt: o.config.Now().UTC()}
 		if storedMainErr == nil {
 			mainGroup.CandidateLatencyMS = storedMain.CandidateLatencyMS
 			mainGroup.VLESSLatencyMS = storedMain.VLESSLatencyMS

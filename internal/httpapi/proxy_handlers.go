@@ -25,6 +25,9 @@ type proxyGroupResponse struct {
 	CountryName            string                  `json:"countryName"`
 	ProxyType              domain.ProxyType        `json:"proxyType"`
 	IPQuality              string                  `json:"ipQuality,omitempty"`
+	IsFavorite             bool                    `json:"isFavorite,omitempty"`
+	FavoriteID             string                  `json:"favoriteId,omitempty"`
+	FavoriteNote           string                  `json:"favoriteNote,omitempty"`
 	Status                 domain.ProxyGroupStatus `json:"status"`
 	EgressSource           domain.EgressSource     `json:"egressSource"`
 	PublicPort             int                     `json:"publicPort"`
@@ -893,7 +896,7 @@ func safeProxyGroup(group domain.ProxyGroup) proxyGroupResponse {
 		slotNumber = group.AimiliSlot + 1
 	}
 	fixed := group.EgressSource == domain.EgressSourceMain || (group.Status != domain.ProxyGroupStandby && group.AimiliSlot >= 0 && group.PublicPort > 0)
-	result := proxyGroupResponse{ID: group.ID, CountryCode: group.CountryCode, CountryName: group.CountryName, ProxyType: group.ProxyType, IPQuality: group.IPQuality, Status: group.Status, EgressSource: group.EgressSource, PublicPort: group.PublicPort, VLESSPort: group.PublicPort, MixedPort: group.MixedPort, CandidateIP: group.CandidateIP, ExitIP: group.ExitIP, ExitIPCheckedAt: group.ExitIPCheckedAt, CandidateLatencyMS: group.CandidateLatencyMS, VLESSLatencyMS: group.VLESSLatencyMS, SOCKSLatencyMS: group.SOCKSLatencyMS, LastErrorCode: group.LastErrorCode, AutoRepairPerformed: group.AutoRepairPerformed, Version: group.Version, SlotNumber: slotNumber, Fixed: fixed}
+	result := proxyGroupResponse{ID: group.ID, CountryCode: group.CountryCode, CountryName: group.CountryName, ProxyType: group.ProxyType, IPQuality: group.IPQuality, IsFavorite: group.IsFavorite, FavoriteID: group.FavoriteID, FavoriteNote: group.FavoriteNote, Status: group.Status, EgressSource: group.EgressSource, PublicPort: group.PublicPort, VLESSPort: group.PublicPort, MixedPort: group.MixedPort, CandidateIP: group.CandidateIP, ExitIP: group.ExitIP, ExitIPCheckedAt: group.ExitIPCheckedAt, CandidateLatencyMS: group.CandidateLatencyMS, VLESSLatencyMS: group.VLESSLatencyMS, SOCKSLatencyMS: group.SOCKSLatencyMS, LastErrorCode: group.LastErrorCode, AutoRepairPerformed: group.AutoRepairPerformed, Version: group.Version, SlotNumber: slotNumber, Fixed: fixed}
 	if group.ProtocolState.Valid() {
 		protocol := safeProtocolMode(domain.EgressProtocolMode{ActiveMode: group.ProtocolMode, DesiredMode: group.DesiredProtocolMode, State: group.ProtocolState, LastErrorCode: group.ProtocolLastErrorCode})
 		result.ProtocolMode = protocol.ProtocolMode

@@ -96,6 +96,7 @@ def candidate_queue(
     tested_ids: set[str],
     now: float,
     preferred_ids: set[str],
+    favorite_matcher: Any = None,
 ) -> list[Node]:
     """构建未测试候选队列，并优先复验上一轮的有效节点。"""
     excluded = {_node_id(node) for node in retained} | set(tested_ids)
@@ -108,6 +109,14 @@ def candidate_queue(
             queue.append(node)
             seen.add(node_id)
     preferred = set(preferred_ids)
+    if callable(favorite_matcher):
+        return sorted(
+            queue,
+            key=lambda node: (
+                0 if favorite_matcher(node) else 1,
+                0 if _node_id(node) in preferred else 1,
+            ),
+        )
     return sorted(queue, key=lambda node: 0 if _node_id(node) in preferred else 1)
 
 

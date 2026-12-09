@@ -48,3 +48,20 @@ it('distinguishes flagged public proxy nodes from pure datacenter and residentia
   expect(wrapper.get('[data-row-id="agw-main"] .type-chip').text()).toBe('机房')
   expect(wrapper.get('[data-row-id="slot-one"] .type-chip').text()).toBe('住宅')
 })
+
+it('shows proactive promote button only for ready standbys and emits promote and favorite events', async () => {
+  const wrapper = mount(PoolTable, { props: { rows, protocol: 'vless', busy: '', standbys } })
+  // agw-main has a ready standby -> button shown
+  const promoteBtn = wrapper.get('[data-standby-promote="agw-main"]')
+  await promoteBtn.trigger('click')
+  expect(wrapper.emitted('standby-promote')?.[0]).toEqual([rows[0], standbys[0]])
+  // slot-one standby is waiting_manual -> button not shown
+  expect(wrapper.find('[data-standby-promote="slot-one"]').exists()).toBe(false)
+
+  await wrapper.get('[data-favorite-toggle="slot-one"]').trigger('click')
+  expect(wrapper.emitted('toggle-favorite')?.[0]?.[0]).toMatchObject({
+    exitIp: '203.0.113.10',
+    countryCode: 'JP',
+    isFavorite: false,
+  })
+})

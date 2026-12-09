@@ -9,7 +9,7 @@ import { APIError } from '../api/client'
 import RecoverySettings from './RecoverySettings.vue'
 
 it('shows editable recovery policy, paired counts and explicitly unavailable quality', async () => {
- const settings = {failureThreshold:3,healthIntervalSeconds:30,standbyIntervalSeconds:30,standbyFailureThreshold:2,dialTimeoutSeconds:25,candidatesPerRound:8,maxConcurrentDials:1,retryInitialSeconds:10,retryMaxSeconds:120,candidateCooldownSeconds:600,recoveryBudgetSeconds:1800,freshnessSeconds:120,allowCrossCountry:true,allowDatacenter:true}
+ const settings = {failureThreshold:3,healthIntervalSeconds:30,standbyIntervalSeconds:30,standbyFailureThreshold:2,dialTimeoutSeconds:25,candidatesPerRound:8,maxConcurrentDials:1,retryInitialSeconds:10,retryMaxSeconds:120,candidateCooldownSeconds:600,recoveryBudgetSeconds:1800,freshnessSeconds:120,allowCrossCountry:true,allowDatacenter:true,autoPromoteFavoriteStandby:true}
  const response={settings,bounds:{retryInitialSeconds:[5,300]},activeTargetCount:4,standbyTargetCount:4,regularExitSlotsMax:3,ipQualityStatus:'not_implemented'}
  mocks.apiFetch.mockResolvedValue(response)
  const wrapper=mount(RecoverySettings)
@@ -35,7 +35,7 @@ it('shows a concrete upgrade path when the runtime lacks the endpoint', async ()
 it('treats transient 503 during service restart as retryable instead of incompatible', async () => {
  vi.useFakeTimers()
  try {
-  const settings = {failureThreshold:3,healthIntervalSeconds:30,standbyIntervalSeconds:30,standbyFailureThreshold:2,dialTimeoutSeconds:25,candidatesPerRound:8,maxConcurrentDials:1,retryInitialSeconds:10,retryMaxSeconds:120,candidateCooldownSeconds:600,recoveryBudgetSeconds:1800,freshnessSeconds:120,allowCrossCountry:true,allowDatacenter:true}
+  const settings = {failureThreshold:3,healthIntervalSeconds:30,standbyIntervalSeconds:30,standbyFailureThreshold:2,dialTimeoutSeconds:25,candidatesPerRound:8,maxConcurrentDials:1,retryInitialSeconds:10,retryMaxSeconds:120,candidateCooldownSeconds:600,recoveryBudgetSeconds:1800,freshnessSeconds:120,allowCrossCountry:true,allowDatacenter:true,autoPromoteFavoriteStandby:true}
   mocks.apiFetch
    .mockRejectedValueOnce(new APIError(503, 'connection_failed'))
    .mockResolvedValueOnce({settings,bounds:{},activeTargetCount:2,standbyTargetCount:2,regularExitSlotsMax:3,ipQualityStatus:'not_implemented'})

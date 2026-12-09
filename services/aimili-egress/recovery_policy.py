@@ -10,7 +10,9 @@ DEFAULTS = {
     'retryMaxSeconds': 120, 'candidateCooldownSeconds': 600,
     'recoveryBudgetSeconds': 1800, 'freshnessSeconds': 120,
     'allowCrossCountry': True, 'allowDatacenter': True,
+    'autoPromoteFavoriteStandby': True,
 }
+OPTIONAL_DEFAULT_KEYS = frozenset({'autoPromoteFavoriteStandby'})
 BOUNDS = {
     'failureThreshold': (1, 10), 'healthIntervalSeconds': (10, 300),
     'standbyIntervalSeconds': (10, 300), 'standbyFailureThreshold': (1, 10),
@@ -22,19 +24,25 @@ BOUNDS = {
 
 
 def validate(values: dict) -> dict:
-    if not isinstance(values, dict) or set(values) != set(DEFAULTS):
+    if not isinstance(values, dict):
         raise ValueError('invalid_recovery_settings')
+    unknown = set(values) - set(DEFAULTS)
+    required = set(DEFAULTS) - OPTIONAL_DEFAULT_KEYS
+    if unknown or not required.issubset(values):
+        raise ValueError('invalid_recovery_settings')
+    normalized = {}
     for key, default in DEFAULTS.items():
-        value = values[key]
+        value = values.get(key, default) if key in OPTIONAL_DEFAULT_KEYS else values[key]
         if type(value) is not type(default):
             raise ValueError('invalid_recovery_settings')
         if key in BOUNDS and not BOUNDS[key][0] <= value <= BOUNDS[key][1]:
             raise ValueError('invalid_recovery_settings')
-    if values['retryMaxSeconds'] < values['retryInitialSeconds']:
+        normalized[key] = value
+    if normalized['retryMaxSeconds'] < normalized['retryInitialSeconds']:
         raise ValueError('invalid_recovery_settings')
-    if values['recoveryBudgetSeconds'] < values['dialTimeoutSeconds']:
+    if normalized['recoveryBudgetSeconds'] < normalized['dialTimeoutSeconds']:
         raise ValueError('invalid_recovery_settings')
-    return dict(values)
+    return normalized
 
 
 def targets(slots: list[int]) -> list[dict]:
@@ -161,7 +169,13 @@ def country_statistics(nodes: list[dict], now: float, freshness: int) -> list[di
         -r['freshEgressCount'], -r['dialableCount'], -r['residentialCount'], r['code']))
 
 
-def rank_candidates(nodes: list[dict], country: str, settings: dict, now: float) -> list[dict]:
+def rank_candidates(
+    nodes: list[dict],
+    country: str,
+    settings: dict,
+    now: float,
+    favorite_matcher=None,
+) -> list[dict]:
     eligible = [n for n in nodes if n.get('probe_status') == 'available' and n.get('config_text')
                 and (settings['allowDatacenter'] or residential(n))
                 and (settings['allowCrossCountry'] or n.get('country_short') == country)]
@@ -174,9 +188,11 @@ def rank_candidates(nodes: list[dict], country: str, settings: dict, now: float)
         quality = node_quality_score(n, now, freshness)
         # 以 5 分为分桶，确保稳定性与有效延迟显著压过 0ms 未知或高失败率节点，同时保留同档延迟/ID 稳定性
         quality_bucket = int(quality['score'] // 5)
+        is_fav = bool(favorite_matcher(n)) if callable(favorite_matcher) else False
         return (
             country_rank.get(n.get('country_short'), len(stats) + 1),
             0 if residential(n) else 1,
+            0 if is_fav else 1,
             -quality_bucket,
             node_latency_ms(n, 999999.0),
             str(n.get('id') or ''),

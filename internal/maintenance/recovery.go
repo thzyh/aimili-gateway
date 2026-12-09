@@ -12,6 +12,17 @@ type recoverySource interface {
 	RetryDedicatedStandby(context.Context, int) error
 }
 
+type standbyPromoteSource interface {
+	PromoteDedicatedStandby(context.Context, int, bool) (aimili.PromoteStandbyResult, error)
+}
+
+type favoriteSource interface {
+	Favorites(context.Context) (aimili.FavoriteList, error)
+	SaveFavorite(context.Context, aimili.SaveFavoriteRequest) (aimili.FavoriteNode, error)
+	UpdateFavoriteNote(context.Context, string, string) (aimili.FavoriteNode, error)
+	DeleteFavorite(context.Context, string) error
+}
+
 func recoveryError(err error) error {
 	if err == nil {
 		return nil
@@ -19,7 +30,9 @@ func recoveryError(err error) error {
 	var adapterError *aimili.AdapterError
 	if errors.As(err, &adapterError) {
 		switch adapterError.Code {
-		case "invalid_request", "invalid_recovery_settings", "recovery_settings_storage_failed", "operation_busy":
+		case "invalid_request", "invalid_recovery_settings", "recovery_settings_storage_failed", "operation_busy",
+			"standby_not_ready", "standby_unhealthy", "standby_promote_failed", "standby_disabled",
+			"favorites_limit_exceeded", "not_found":
 			return &Error{Code: adapterError.Code}
 		}
 	}
@@ -50,4 +63,48 @@ func (s *Service) RetryDedicatedStandby(ctx context.Context, index int) error {
 		return &Error{Code: "not_configured"}
 	}
 	return recoveryError(source.RetryDedicatedStandby(ctx, index))
+}
+
+func (s *Service) PromoteDedicatedStandby(ctx context.Context, index int, swap bool) (aimili.PromoteStandbyResult, error) {
+	source, ok := s.aimili.(standbyPromoteSource)
+	if !ok {
+		return aimili.PromoteStandbyResult{}, &Error{Code: "not_configured"}
+	}
+	result, err := source.PromoteDedicatedStandby(ctx, index, swap)
+	return result, recoveryError(err)
+}
+
+func (s *Service) Favorites(ctx context.Context) (aimili.FavoriteList, error) {
+	source, ok := s.aimili.(favoriteSource)
+	if !ok {
+		return aimili.FavoriteList{}, &Error{Code: "not_configured"}
+	}
+	result, err := source.Favorites(ctx)
+	return result, recoveryError(err)
+}
+
+func (s *Service) SaveFavorite(ctx context.Context, req aimili.SaveFavoriteRequest) (aimili.FavoriteNode, error) {
+	source, ok := s.aimili.(favoriteSource)
+	if !ok {
+		return aimili.FavoriteNode{}, &Error{Code: "not_configured"}
+	}
+	result, err := source.SaveFavorite(ctx, req)
+	return result, recoveryError(err)
+}
+
+func (s *Service) UpdateFavoriteNote(ctx context.Context, id string, note string) (aimili.FavoriteNode, error) {
+	source, ok := s.aimili.(favoriteSource)
+	if !ok {
+		return aimili.FavoriteNode{}, &Error{Code: "not_configured"}
+	}
+	result, err := source.UpdateFavoriteNote(ctx, id, note)
+	return result, recoveryError(err)
+}
+
+func (s *Service) DeleteFavorite(ctx context.Context, id string) error {
+	source, ok := s.aimili.(favoriteSource)
+	if !ok {
+		return &Error{Code: "not_configured"}
+	}
+	return recoveryError(source.DeleteFavorite(ctx, id))
 }

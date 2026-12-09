@@ -271,8 +271,10 @@ func writeMaintenanceError(response http.ResponseWriter, err error) {
 		code = maintenanceError.Code
 	}
 	status := http.StatusServiceUnavailable
-	if code == "repair_failed" || code == "check_failed" || code == "maintenance_busy" || code == "operation_busy" || code == "candidate_unavailable" || code == "candidate_in_use" || code == "capacity_limit_exceeded" || code == "capacity_below_active" || code == "capacity_upgrade_required" || code == "capacity_update_failed" {
+	if code == "repair_failed" || code == "check_failed" || code == "maintenance_busy" || code == "operation_busy" || code == "candidate_unavailable" || code == "candidate_in_use" || code == "capacity_limit_exceeded" || code == "capacity_below_active" || code == "capacity_upgrade_required" || code == "capacity_update_failed" || code == "standby_not_ready" || code == "standby_unhealthy" || code == "standby_promote_failed" || code == "favorites_limit_exceeded" {
 		status = http.StatusConflict
+	} else if code == "not_found" {
+		status = http.StatusNotFound
 	} else if code == "invalid_request" || code == "country_required" || code == "slot_not_found" || code == "standby_disabled" || code == "invalid_capacity" || code == "invalid_recovery_settings" {
 		status = http.StatusBadRequest
 	}

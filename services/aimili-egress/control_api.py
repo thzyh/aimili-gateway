@@ -32,6 +32,9 @@ CAPABILITIES = [
     "standbys.configure",
     "standbys.assign",
     "standbys.retry",
+    "standbys.promote",
+    "favorites.read",
+    "favorites.write",
     "recovery.read",
     "recovery.update",
     "events.read",
@@ -141,7 +144,7 @@ class ControlHandler(BaseHTTPRequestHandler):
     def _manager_result(self, result: Any, success: HTTPStatus = HTTPStatus.OK) -> None:
         if isinstance(result, dict) and result.get("ok") is False:
             code = str(result.get("error_code") or "operation_failed")
-            if code in ("slot_not_found", "candidate_not_found", "operation_not_found", "lease_not_found"):
+            if code in ("slot_not_found", "candidate_not_found", "operation_not_found", "lease_not_found", "not_found"):
                 status = HTTPStatus.NOT_FOUND
             elif code in ("invalid_request", "candidate_mismatch", "invalid_recovery_settings"):
                 status = HTTPStatus.BAD_REQUEST
@@ -204,6 +207,43 @@ class ControlHandler(BaseHTTPRequestHandler):
             events = events_fn() if callable(events_fn) else []
             self._send_json(HTTPStatus.OK, {"data": {"events": events}})
             return
+        standby_promote = re.fullmatch(r"/control/v1/standbys/(\d+)/promote", path)
+        if self.command == "POST" and standby_promote:
+            payload = self._read_object({"swap"})
+            swap_val = payload.get("swap", False)
+            if not isinstance(swap_val, bool):
+                raise ValueError("invalid request")
+            self._manager_result(
+                self.server.manager.manual_promote_dedicated_standby(
+                    int(standby_promote.group(1)), swap=swap_val
+                )
+            )
+            return
+        if self.command == "GET" and path == f"{API_PREFIX}/favorites":
+            self._manager_result(self.server.manager.list_favorites())
+            return
+        if self.command == "POST" and path == f"{API_PREFIX}/favorites":
+            payload = self._read_object(
+                {"node_id", "ip", "exit_ip", "country_short", "country", "proxy_type", "ip_quality", "owner", "note"}
+            )
+            self._manager_result(self.server.manager.save_favorite(payload), HTTPStatus.CREATED)
+            return
+        fav_route = re.fullmatch(r"/control/v1/favorites/([A-Za-z0-9_-]{4,64})", path)
+        if fav_route:
+            fav_id = fav_route.group(1)
+            if self.command == "PATCH":
+                payload = self._read_object({"note"})
+                if "note" not in payload or not isinstance(payload.get("note"), str):
+                    raise ValueError("invalid request")
+                self._manager_result(self.server.manager.update_favorite_note(fav_id, payload["note"]))
+                return
+            if self.command == "DELETE":
+                result = self.server.manager.delete_favorite(fav_id)
+                if isinstance(result, dict) and result.get("ok") is False:
+                    self._manager_result(result)
+                else:
+                    self._send_json(HTTPStatus.NO_CONTENT)
+                return
         if self.command == "PUT" and path == f"{API_PREFIX}/recovery":
             payload = self._read_object({"settings"})
             self._manager_result(self.server.manager.update_recovery_settings(payload.get("settings")))
@@ -457,6 +497,7 @@ class ControlHandler(BaseHTTPRequestHandler):
     do_GET = _handle
     do_POST = _handle
     do_PUT = _handle
+    do_PATCH = _handle
     do_DELETE = _handle
 
 

@@ -19,8 +19,9 @@ type RecoverySettings struct {
 	CandidateCooldownSeconds int  `json:"candidateCooldownSeconds"`
 	RecoveryBudgetSeconds    int  `json:"recoveryBudgetSeconds"`
 	FreshnessSeconds         int  `json:"freshnessSeconds"`
-	AllowCrossCountry        bool `json:"allowCrossCountry"`
-	AllowDatacenter          bool `json:"allowDatacenter"`
+	AllowCrossCountry          bool  `json:"allowCrossCountry"`
+	AllowDatacenter            bool  `json:"allowDatacenter"`
+	AutoPromoteFavoriteStandby *bool `json:"autoPromoteFavoriteStandby,omitempty"`
 }
 
 type Recovery struct {
@@ -52,4 +53,91 @@ func (c *Client) UpdateRecovery(ctx context.Context, settings RecoverySettings) 
 func (c *Client) RetryDedicatedStandby(ctx context.Context, index int) error {
 	var result struct{}
 	return c.do(ctx, c.readTimeout, http.MethodPost, fmt.Sprintf("control/v1/standbys/%d/retry", index), struct{}{}, &result)
+}
+
+type PromoteStandbyResult struct {
+	Target    string `json:"target"`
+	Swapped   bool   `json:"swapped"`
+	NodeID    string `json:"node_id"`
+	ExitIP    string `json:"exit_ip"`
+	Country   string `json:"country"`
+	ProxyType string `json:"proxy_type"`
+}
+
+func (c *Client) PromoteDedicatedStandby(ctx context.Context, index int, swap bool) (PromoteStandbyResult, error) {
+	input := struct {
+		Swap bool `json:"swap"`
+	}{Swap: swap}
+	var result PromoteStandbyResult
+	err := c.do(ctx, c.operationTimeout, http.MethodPost, fmt.Sprintf("control/v1/standbys/%d/promote", index), input, &result)
+	return result, err
+}
+
+type FavoriteNode struct {
+	ID            string  `json:"id"`
+	NodeID        string  `json:"node_id"`
+	IP            string  `json:"ip"`
+	ExitIP        string  `json:"exit_ip"`
+	CountryShort  string  `json:"country_short"`
+	Country       string  `json:"country"`
+	ProxyType     string  `json:"proxy_type"`
+	IPQuality     string  `json:"ip_quality,omitempty"`
+	Owner         string  `json:"owner,omitempty"`
+	Note          string  `json:"note,omitempty"`
+	CreatedAt     float64 `json:"created_at"`
+	UpdatedAt     float64 `json:"updated_at"`
+	LastSeenAt    float64 `json:"last_seen_at"`
+	Online        bool    `json:"online,omitempty"`
+	MatchedNodeID string  `json:"matched_node_id,omitempty"`
+	LatencyMS     int     `json:"latency_ms,omitempty"`
+	InUseBy       string  `json:"in_use_by,omitempty"`
+}
+
+type FavoriteList struct {
+	Items    []FavoriteNode `json:"items"`
+	MaxItems int            `json:"max_items"`
+}
+
+type SaveFavoriteRequest struct {
+	NodeID       string  `json:"node_id,omitempty"`
+	IP           string  `json:"ip,omitempty"`
+	ExitIP       string  `json:"exit_ip,omitempty"`
+	CountryShort string  `json:"country_short,omitempty"`
+	Country      string  `json:"country,omitempty"`
+	ProxyType    string  `json:"proxy_type,omitempty"`
+	IPQuality    string  `json:"ip_quality,omitempty"`
+	Owner        string  `json:"owner,omitempty"`
+	Note         *string `json:"note,omitempty"`
+}
+
+func (c *Client) Favorites(ctx context.Context) (FavoriteList, error) {
+	var result FavoriteList
+	err := c.do(ctx, c.readTimeout, http.MethodGet, "control/v1/favorites", nil, &result)
+	if result.Items == nil {
+		result.Items = []FavoriteNode{}
+	}
+	return result, err
+}
+
+func (c *Client) SaveFavorite(ctx context.Context, req SaveFavoriteRequest) (FavoriteNode, error) {
+	var result struct {
+		Item FavoriteNode `json:"item"`
+	}
+	err := c.do(ctx, c.readTimeout, http.MethodPost, "control/v1/favorites", req, &result)
+	return result.Item, err
+}
+
+func (c *Client) UpdateFavoriteNote(ctx context.Context, id string, note string) (FavoriteNode, error) {
+	input := struct {
+		Note string `json:"note"`
+	}{Note: note}
+	var result struct {
+		Item FavoriteNode `json:"item"`
+	}
+	err := c.do(ctx, c.readTimeout, http.MethodPatch, fmt.Sprintf("control/v1/favorites/%s", id), input, &result)
+	return result.Item, err
+}
+
+func (c *Client) DeleteFavorite(ctx context.Context, id string) error {
+	return c.do(ctx, c.readTimeout, http.MethodDelete, fmt.Sprintf("control/v1/favorites/%s", id), nil, nil)
 }
