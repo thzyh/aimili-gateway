@@ -763,6 +763,7 @@ it('refreshes dedicated standby health in place without reloading the whole page
 	await flushPromises()
 
 	expect(standbyReads).toBe(2)
+	expect(mocks.apiFetch.mock.calls.filter(([path]) => path === '/api/v1/proxy-groups').length).toBe(2)
 	expect(wrapper.get('[data-standby-summary="0"]').text()).toContain('已就绪')
 	expect(wrapper.get('[data-standby-summary="0"]').text()).toContain('真实出口有效')
 	expect(wrapper.get('[data-standby-summary="0"]').text()).toContain('198.51.100.20')

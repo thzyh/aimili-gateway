@@ -675,3 +675,17 @@ func TestReconcileDegradesOnlyTheNewerHistoricalDuplicate(t *testing.T) {
 		t.Fatalf("historical duplicate resources were deleted: %#v", fixture.calls)
 	}
 }
+
+func TestApplyLiveSlotHealthTreatsUncheckedFreshSlotAsProvisioningNotFault(t *testing.T) {
+	fresh := domain.ProxyGroup{ID: "agw-slot-1", AimiliSlot: 1, Status: domain.ProxyGroupReady}
+	applyLiveSlotHealth(&fresh, aimili.Slot{Number: 1, Status: "up", EgressOK: false, CheckedAt: 0})
+	if fresh.Status != domain.ProxyGroupProvisioning || fresh.LastErrorCode != "" {
+		t.Fatalf("expected provisioning for fresh unchecked up slot, got status=%s err=%s", fresh.Status, fresh.LastErrorCode)
+	}
+
+	failed := domain.ProxyGroup{ID: "agw-slot-2", AimiliSlot: 2, Status: domain.ProxyGroupReady}
+	applyLiveSlotHealth(&failed, aimili.Slot{Number: 2, Status: "up", EgressOK: false, CheckedAt: 1_700_000_010})
+	if failed.Status != domain.ProxyGroupDegraded || failed.LastErrorCode != "egress_unavailable" {
+		t.Fatalf("expected degraded for checked failed slot, got status=%s err=%s", failed.Status, failed.LastErrorCode)
+	}
+}

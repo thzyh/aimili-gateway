@@ -7906,7 +7906,9 @@ def _bring_up_reserved_slot(i: int, node: dict[str, Any], candidate_id: str) -> 
             "owner": node.get("owner"), "latency_ms": node.get("latency_ms"),
             "process": process, "status": "up", "since": time.time(), "message": "",
             "config_path": str(cfg_path),
+            "egress_ok": False, "exit_ip": "", "egress_checked_at": 0.0,
         }
+    _slot_egress_wake.set()
     print(f"[多出口] 槽位 {i} 已就绪: {node.get('country')} {node.get('ip')} -> 代理 127.0.0.1:{slot_port(i)} (设备 {dev})", flush=True)
     log_to_json("INFO", "MultiExit", f"槽位 {i} 就绪: {node.get('country')} {node.get('ip')} 端口 {slot_port(i)}")
     return True
@@ -8839,11 +8841,15 @@ def repair_slot_once(i: int, failed_snapshot: dict[str, Any], *, _lock_held: boo
         if acquired_here:
             operation_lock.release()
 
+_slot_egress_wake = threading.Event()
+
+
 def slot_egress_checker_loop() -> None:
     """周期对每个运行中的槽位做真实出口检测；节点'假活不转发'时标记并自动漂移到其他节点。"""
     global last_slot_egress_heartbeat
-    time.sleep(20)
+    _slot_egress_wake.wait(timeout=20)
     while True:
+        _slot_egress_wake.clear()
         last_slot_egress_heartbeat = time.time()
         try:
             active = set(get_active_slots())
@@ -8871,6 +8877,13 @@ def slot_egress_checker_loop() -> None:
                                 f"槽位 {i} 进程退出后自动修复暂未完成: {result.get('error_code') or 'unknown'}",
                             )
                     continue
+                with exit_slots_lock:
+                    cur_slot = exit_slots.get(i) or {}
+                    last_checked = float(cur_slot.get("egress_checked_at") or 0.0)
+                    was_ok = bool(cur_slot.get("egress_ok"))
+                interval = _recovery_settings()["healthIntervalSeconds"]
+                if was_ok and last_checked > 0 and (time.time() - last_checked) < interval:
+                    continue
                 route_ok = ensure_policy_routing(runtime_slot_device(i), runtime_slot_table(i))
                 ok, ip = check_slot_egress(slot_port(i)) if route_ok else (False, "")
                 confirmed_failure = record_slot_egress_probe(i, ok, ip)
@@ -8895,7 +8908,7 @@ def slot_egress_checker_loop() -> None:
                     )
         except Exception as e:
             print(f"[多出口] 出口健康检测异常: {e}", flush=True)
-        time.sleep(_recovery_settings()["healthIntervalSeconds"])
+        _slot_egress_wake.wait(timeout=_recovery_settings()["healthIntervalSeconds"])
 
 def exit_slots_loop() -> None:
     global last_exit_slots_heartbeat

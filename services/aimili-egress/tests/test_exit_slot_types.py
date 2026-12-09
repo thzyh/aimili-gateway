@@ -600,6 +600,8 @@ class ExitSlotTypeTests(unittest.TestCase):
                     "last_probe_at": 1_700_000_000,
                     "exit_ip": "203.0.113.10",
                     "exit_ip_checked_at": 1_700_000_005,
+                    "quality_score": 72.0,
+                    "quality_reasons": ["latency:fast", "ip:mobile"],
                 }
             ],
         )

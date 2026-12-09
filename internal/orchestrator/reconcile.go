@@ -542,6 +542,14 @@ func applyLiveSlotHealth(group *domain.ProxyGroup, slot aimili.Slot) {
 		group.LastErrorCode = ""
 		return
 	}
+	// 服务刚启动或槽位刚拉起、尚未执行首次真实出口检测（CheckedAt==0 且无故障码）时，
+	// 属于正常初始化过渡态，绝不能误报为“故障”。
+	if !slot.EgressOK && slot.CheckedAt == 0 && strings.TrimSpace(slot.LastErrorCode) == "" &&
+		(slot.Status == "up" || slot.Status == "starting" || slot.Status == "checking" || slot.Status == "pending") {
+		group.Status = domain.ProxyGroupProvisioning
+		group.LastErrorCode = ""
+		return
+	}
 	if !slot.EgressOK {
 		group.Status = domain.ProxyGroupDegraded
 		group.LastErrorCode = strings.TrimSpace(slot.LastErrorCode)

@@ -248,7 +248,11 @@ function nextPollDelayMs(): number {
   if (pollFailureStreak > 0) {
     return Math.min(30_000, 5_000 * 2 ** (pollFailureStreak - 1))
   }
-  return refreshState.value?.state === 'running' ? 4_000 : 15_000
+  const hasStartingExit = runtimeExitRows.value.some(row => row.status === 'provisioning')
+  if (refreshState.value?.state === 'running' || hasStartingExit) {
+    return 4_000
+  }
+  return 15_000
 }
 
 function onVisibilityChange(): void {
@@ -437,7 +441,8 @@ async function pollDedicatedStandbys(): Promise<void> {
   standbyTimer = undefined
   if (destroyed || isDocumentHidden()) return
   if (!standbyBusy.value && busy.value === '' && busyRowIds.value.length === 0) {
-    await loadDedicatedStandbys(true)
+    // 后台轮询同时刷新专属热备与运行出口列表，避免启动/恢复完成后页面停留在旧的故障快照上
+    await Promise.all([loadDedicatedStandbys(true), loadGroups(false)])
   }
   scheduleStandbyPoll()
 }

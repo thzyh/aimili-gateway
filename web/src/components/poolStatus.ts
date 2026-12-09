@@ -22,7 +22,7 @@ export function poolStatusDetail(row: ProxyGroupPayload): string {
   if (row.status === 'repair_required') return '需要修复'
   if (row.lastErrorCode === 'manual_replacement_required') return '自动修复已失败，等待人工更换'
   if (row.status === 'degraded') return '链路检测失败'
-  if (row.status === 'provisioning') return '正在创建'
+  if (row.status === 'provisioning') return row.fixed ? '启动检测中' : '正在创建'
   if (row.status === 'rotating') return '正在更换出口 IP'
   if (row.status === 'disabling') return '正在回收资源'
   return ''
