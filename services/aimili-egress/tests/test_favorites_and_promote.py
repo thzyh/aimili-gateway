@@ -341,6 +341,92 @@ class FavoritesAndStandbyPromoteTests(unittest.TestCase):
 
                 self.assertEqual(upgraded, [(1, "jp-fav-res")])
 
+    def test_list_and_save_favorites_work_with_live_slots_without_name_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            fstore = favorites.FavoriteStore(Path(root) / "favorites.json")
+            slot_proc = FakeProcess(alive=True)
+            slot_proc.pid = 41002
+            manager.exit_slots[2] = {
+                "slot": 2,
+                "device": "tun139",
+                "node_id": "JP_121.2.126.49_1517_tcp",
+                "ip": "121.2.126.49",
+                "exit_ip": "121.2.126.49",
+                "country": "日本",
+                "country_short": "JP",
+                "ip_type": "residential",
+                "owner": "NTT Communications",
+                "process": slot_proc,
+            }
+            nodes = [
+                {
+                    "id": "JP_121.2.126.49_1517_tcp",
+                    "ip": "121.2.126.49",
+                    "exit_ip": "121.2.126.49",
+                    "country_short": "JP",
+                    "country": "日本",
+                    "ip_type": "residential",
+                    "owner": "NTT Communications",
+                    "probe_status": "available",
+                    "latency_ms": 120,
+                }
+            ]
+            with mock.patch.object(manager, "favorite_store", fstore), \
+                 mock.patch.object(manager, "read_nodes", return_value=nodes), \
+                 mock.patch.object(manager, "safe_main_status", return_value={"active": True, "candidate_id": "JP_main", "exit_ip": "133.32.152.219"}):
+                # 模拟从固定出口卡片收藏（前端不传 agw-* 的 node_id）
+                saved = manager.save_favorite({
+                    "ip": "121.2.126.49",
+                    "exit_ip": "121.2.126.49",
+                    "country_short": "JP",
+                    "proxy_type": "residential",
+                })
+                self.assertTrue(saved["ok"])
+                self.assertEqual(saved["item"]["node_id"], "JP_121.2.126.49_1517_tcp")
+                self.assertEqual(saved["item"]["owner"], "NTT Communications")
+
+                listed = manager.list_favorites()
+                self.assertEqual(len(listed["items"]), 1)
+                self.assertTrue(listed["items"][0]["online"])
+                self.assertEqual(listed["items"][0]["in_use_by"], "slot:2")
+
+    def test_kill_unregistered_slot_processes_protects_swapped_standby_tunnel(self):
+        """互换后原槽位 OpenVPN 进程带有 AIMILI_SLOT=2 但登记在 dedicated_standbys[3]，绝不可被误杀。"""
+        with tempfile.TemporaryDirectory() as root:
+            proc_root = Path(root) / "proc"
+            net_root = Path(root) / "net"
+            (net_root / "tun122").mkdir(parents=True)
+            (net_root / "tun139").mkdir(parents=True)
+
+            # 模拟两个进程：42001 是刚互换到热备位的原槽位进程（带槽位标记），42099 是真孤儿进程
+            marker_bytes = manager.SLOT_PROCESS_MARKER.encode("utf-8")
+            (proc_root / "42001").mkdir(parents=True)
+            (proc_root / "42001" / "cmdline").write_bytes(
+                b"\x00".join([b"openvpn", b"--dev", b"tun122", b"--setenv", marker_bytes, b"2"]) + b"\x00"
+            )
+            (proc_root / "42099").mkdir(parents=True)
+            (proc_root / "42099" / "cmdline").write_bytes(
+                b"\x00".join([b"openvpn", b"--dev", b"tun199", b"--setenv", marker_bytes, b"2"]) + b"\x00"
+            )
+
+            swapped_standby_proc = FakeProcess(alive=True)
+            swapped_standby_proc.pid = 42001
+            active_slot_proc = FakeProcess(alive=True)
+            active_slot_proc.pid = 42002
+
+            manager.exit_slots[2] = {"slot": 2, "device": "tun139", "process": active_slot_proc}
+            manager.dedicated_standbys[3] = {"index": 3, "device": "tun122", "process": swapped_standby_proc}
+
+            killed: list[int] = []
+            with mock.patch.object(manager.sys, "platform", "linux"), \
+                 mock.patch.object(manager.os, "kill", side_effect=lambda pid, sig: killed.append(pid)), \
+                 mock.patch.object(manager.time, "sleep"):
+                manager.kill_unregistered_slot_openvpn_processes(2, proc_root=proc_root, net_root=net_root)
+
+            # 只允许清理真孤儿 42099，绝不允许误杀互换后在热备位运行的 42001
+            self.assertNotIn(42001, killed)
+            self.assertIn(42099, killed)
+
 
 if __name__ == "__main__":
     unittest.main()

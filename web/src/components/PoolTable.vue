@@ -11,6 +11,8 @@ const props = defineProps<{
   busy: string
   busyRowIds?: string[]
   standbys?: DedicatedStandbyPayload[]
+  favoritesOnly?: boolean
+  favoritesCount?: number
 }>()
 
 export interface ToggleFavoriteTarget {
@@ -33,6 +35,7 @@ const emit = defineEmits<{
   'standby-manual': [row: ProxyGroupPayload]
   'standby-promote': [row: ProxyGroupPayload, standby: DedicatedStandbyPayload]
   'toggle-favorite': [target: ToggleFavoriteTarget]
+  'open-favorites': []
 }>()
 
 const isRuntimeRow = (row: ProxyGroupPayload) =>
@@ -40,6 +43,12 @@ const isRuntimeRow = (row: ProxyGroupPayload) =>
 
 const runtimeRows = computed(() => props.rows.filter(isRuntimeRow))
 const candidateRows = computed(() => props.rows.filter(row => !isRuntimeRow(row)))
+const favoriteRuntimeCount = computed(() => {
+  const runtimeFavs = runtimeRows.value.filter(row => row.isFavorite).length
+  const standbyFavs = (props.standbys ?? []).filter(sb => sb.is_favorite).length
+  return runtimeFavs + standbyFavs
+})
+const totalKnownFavorites = computed(() => Math.max(props.favoritesCount ?? 0, favoriteRuntimeCount.value))
 
 const isRowBusy = (row: ProxyGroupPayload) =>
   props.busy !== '' || (props.busyRowIds?.includes(row.id) ?? false)
@@ -331,7 +340,13 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
       <header class="zone-header">
         <div>
           <p class="zone-eyebrow">CANDIDATE NODE POOL</p>
-          <h2>候选节点池 <span>{{ candidateRows.length }} 条符合筛选</span></h2>
+          <h2>
+            候选节点池
+            <span>{{ candidateRows.length }} 条符合筛选</span>
+            <span v-if="favoritesOnly && favoriteRuntimeCount > 0" class="fav-runtime-hint">
+              · 另有 {{ favoriteRuntimeCount }} 个收藏正在上方运行出口或热备中使用
+            </span>
+          </h2>
         </div>
         <p class="zone-desc">仅保留候选节点相关字段；需要替换某条固定出口或专属备用时，请在上方对应出口卡片点击“更换节点”。</p>
       </header>
@@ -395,8 +410,29 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
           </tbody>
         </table>
         <div v-else class="empty">
-          <strong>{{ rows.length === 0 ? '没有符合条件的代理' : '当前筛选下没有额外候选节点' }}</strong>
-          <span>调整筛选条件、清空关键词，或刷新国家节点池获取最新候选。</span>
+          <template v-if="favoritesOnly && totalKnownFavorites > 0">
+            <strong>
+              {{
+                favoriteRuntimeCount > 0
+                  ? `已收藏 ${totalKnownFavorites} 个节点（其中 ${favoriteRuntimeCount} 个正在上方运行出口或热备中使用）`
+                  : `已收藏 ${totalKnownFavorites} 个节点，当前暂未在候选池上线`
+              }}
+            </strong>
+            <span>
+              {{
+                favoriteRuntimeCount > 0
+                  ? '正在使用的运行出口与专属热备固定展示在上方卡片中，不会重复列在下方未使用的候选池里。'
+                  : '刷新国家节点池时系统会优先探测已收藏节点，节点上线后将自动出现在候选池顶部。'
+              }}
+            </span>
+            <button type="button" class="secondary empty-action" @click="emit('open-favorites')">
+              打开收藏管理 ({{ totalKnownFavorites }})
+            </button>
+          </template>
+          <template v-else>
+            <strong>{{ rows.length === 0 ? '没有符合条件的代理' : '当前筛选下没有额外候选节点' }}</strong>
+            <span>调整筛选条件、清空关键词，或刷新国家节点池获取最新候选。</span>
+          </template>
         </div>
       </div>
     </section>
@@ -943,6 +979,30 @@ tbody tr:hover {
 .empty strong {
   color: var(--text);
   font-size: 14px;
+}
+
+.empty-action {
+  margin-top: 8px;
+  min-height: 34px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--subtle);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.empty-action:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.fav-runtime-hint {
+  color: #d97706;
+  font-size: 12.5px;
+  font-weight: 600;
 }
 
 @media (max-width: 1180px) {

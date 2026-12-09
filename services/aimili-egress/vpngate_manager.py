@@ -2337,11 +2337,24 @@ def kill_existing_openvpn_processes() -> None:
         proc_root = Path("/proc")
         if not proc_root.exists():
             return
+        protected_pids: set[int] = set()
+        with dedicated_standby_lock:
+            for runtime in dedicated_standbys.values():
+                proc = runtime.get("process")
+                rpid = getattr(proc, "pid", None)
+                if isinstance(rpid, int) and rpid > 0 and proc is not None and proc.poll() is None:
+                    protected_pids.add(rpid)
+        with exit_slots_lock:
+            for slot_rt in exit_slots.values():
+                proc = slot_rt.get("process")
+                rpid = getattr(proc, "pid", None)
+                if isinstance(rpid, int) and rpid > 0 and proc is not None and proc.poll() is None:
+                    protected_pids.add(rpid)
         for proc_dir in proc_root.iterdir():
             if not proc_dir.name.isdigit():
                 continue
             pid = int(proc_dir.name)
-            if pid == os.getpid():
+            if pid == os.getpid() or pid in protected_pids:
                 continue
             try:
                 raw = (proc_dir / "cmdline").read_bytes()
@@ -5083,11 +5096,24 @@ def kill_slot_openvpn_processes() -> None:
         if not proc_root.exists():
             return
         killed: list[int] = []
+        protected_pids: set[int] = set()
+        with dedicated_standby_lock:
+            for runtime in dedicated_standbys.values():
+                proc = runtime.get("process")
+                rpid = getattr(proc, "pid", None)
+                if isinstance(rpid, int) and rpid > 0 and proc is not None and proc.poll() is None:
+                    protected_pids.add(rpid)
+        with exit_slots_lock:
+            for slot_rt in exit_slots.values():
+                proc = slot_rt.get("process")
+                rpid = getattr(proc, "pid", None)
+                if isinstance(rpid, int) and rpid > 0 and proc is not None and proc.poll() is None:
+                    protected_pids.add(rpid)
         for proc_dir in proc_root.iterdir():
             if not proc_dir.name.isdigit():
                 continue
             pid = int(proc_dir.name)
-            if pid == os.getpid():
+            if pid == os.getpid() or pid in protected_pids:
                 continue
             try:
                 raw = (proc_dir / "cmdline").read_bytes()
@@ -5137,9 +5163,26 @@ def kill_unregistered_slot_openvpn_processes(
     """
     if not sys.platform.startswith("linux") or not proc_root.exists():
         return
+    registered_pids: set[int] = set()
     with exit_slots_lock:
-        registered = exit_slots.get(slot, {}).get("process")
-        registered_pid = getattr(registered, "pid", None)
+        for slot_rt in exit_slots.values():
+            proc = slot_rt.get("process")
+            rpid = getattr(proc, "pid", None)
+            if isinstance(rpid, int) and rpid > 0:
+                registered_pids.add(rpid)
+    # 互换（Swap）后的原槽位进程会保留 AIMILI_SLOT 标记并转入 dedicated_standbys，
+    # 必须纳入受保护 PID 集合，避免槽位巡检将其误判为孤儿进程而杀掉。
+    with dedicated_standby_lock:
+        for runtime in dedicated_standbys.values():
+            proc = runtime.get("process")
+            rpid = getattr(proc, "pid", None)
+            if isinstance(rpid, int) and rpid > 0:
+                registered_pids.add(rpid)
+    with lock:
+        active_proc = active_openvpn_process
+        active_pid = getattr(active_proc, "pid", None)
+        if isinstance(active_pid, int) and active_pid > 0 and active_proc is not None and active_proc.poll() is None:
+            registered_pids.add(active_pid)
     marker = ["--setenv", SLOT_PROCESS_MARKER, str(slot)]
     killed: list[int] = []
     for proc_dir in proc_root.iterdir():
@@ -5162,12 +5205,12 @@ def kill_unregistered_slot_openvpn_processes(
         except (ValueError, IndexError):
             device = ""
         registered_detached = (
-            pid == registered_pid
+            pid in registered_pids
             and bool(device)
             and net_root.exists()
             and not (net_root / device).exists()
         )
-        if pid == registered_pid and not registered_detached:
+        if pid in registered_pids and not registered_detached:
             continue
         try:
             os.kill(pid, signal.SIGTERM)
@@ -5361,8 +5404,7 @@ def kill_unregistered_standby_openvpn_processes(
         active_process = active_openvpn_process
         active_pid = getattr(active_process, "pid", None)
         if (
-            index == 0
-            and bool(str(active_openvpn_node_id or "").strip())
+            bool(str(active_openvpn_node_id or "").strip())
             and isinstance(active_pid, int)
             and active_pid > 0
             and active_process is not None
@@ -5370,11 +5412,11 @@ def kill_unregistered_standby_openvpn_processes(
         ):
             registered_pids.add(active_pid)
     with dedicated_standby_lock:
-        runtime = dedicated_standbys.get(index, {})
-        process = runtime.get("process")
-        pid = getattr(process, "pid", None)
-        if isinstance(pid, int) and pid > 0:
-            registered_pids.add(pid)
+        for runtime in dedicated_standbys.values():
+            process = runtime.get("process")
+            pid = getattr(process, "pid", None)
+            if isinstance(pid, int) and pid > 0:
+                registered_pids.add(pid)
     with exit_slots_lock:
         for slot in exit_slots.values():
             process = slot.get("process")
@@ -5733,9 +5775,11 @@ def _favorite_fields_for_node(node: dict[str, Any] | None) -> dict[str, Any]:
 
 def _favorite_in_use_target(fav: dict[str, Any]) -> str:
     """检查收藏条目当前是否正在被主连接、普通出口或专属热备使用。"""
-    main = main_status()
-    if main.get("active") and favorite_store.match_node(main) and favorite_store.match_node(main).get("id") == fav.get("id"):
-        return "main"
+    main = safe_main_status()
+    if main.get("active"):
+        matched_main = favorite_store.match_node(main)
+        if matched_main and matched_main.get("id") == fav.get("id"):
+            return "main"
     with exit_slots_lock:
         for slot_idx, slot in exit_slots.items():
             proc = slot.get("process")
@@ -5788,17 +5832,60 @@ def save_favorite(payload: dict[str, Any]) -> dict[str, Any]:
     owner = str(payload.get("owner") or "").strip()
     note = payload.get("note") if "note" in payload else None
 
-    # 若传了 node_id，从本地节点缓存补齐缺失的元数据
+    # 若未传 node_id（如从固定出口卡片收藏），尝试从运行中出口/热备或候选缓存反查补齐
+    if not node_id and (ip or exit_ip):
+        lookup_ips = {v for v in (ip, exit_ip) if v}
+        main = safe_main_status()
+        if main.get("active") and (
+            str(main.get("exit_ip") or "").strip() in lookup_ips
+            or str(main.get("candidate_ip") or "").strip() in lookup_ips
+        ):
+            node_id = str(main.get("candidate_id") or "").strip()
+        if not node_id:
+            with exit_slots_lock:
+                for slot_rt in exit_slots.values():
+                    if (
+                        str(slot_rt.get("exit_ip") or "").strip() in lookup_ips
+                        or str(slot_rt.get("ip") or "").strip() in lookup_ips
+                    ):
+                        node_id = str(slot_rt.get("node_id") or "").strip()
+                        owner = owner or str(slot_rt.get("owner") or "")
+                        break
+        if not node_id:
+            with dedicated_standby_lock:
+                for rt in dedicated_standbys.values():
+                    if (
+                        str(rt.get("exit_ip") or "").strip() in lookup_ips
+                        or str(rt.get("candidate_ip") or "").strip() in lookup_ips
+                    ):
+                        node_id = str(rt.get("node_id") or "").strip()
+                        owner = owner or str(rt.get("owner") or "")
+                        break
+
+    # 从本地节点缓存补齐缺失的元数据
+    cached = None
+    nodes_cache = read_nodes()
     if node_id:
-        cached = next((n for n in read_nodes() if str(n.get("id") or "").strip() == node_id), None)
-        if cached:
-            ip = ip or str(cached.get("ip") or cached.get("remote_host") or "")
-            exit_ip = exit_ip or str(cached.get("exit_ip") or "")
-            country_short = country_short or str(cached.get("country_short") or "").upper()
-            country = country or str(cached.get("country") or "")
-            proxy_type = proxy_type or normalize_proxy_type(cached.get("ip_type"))
-            ip_quality = ip_quality or str(cached.get("quality") or "").strip().lower()
-            owner = owner or str(cached.get("owner") or "")
+        cached = next((n for n in nodes_cache if str(n.get("id") or "").strip() == node_id), None)
+    if cached is None and (ip or exit_ip):
+        lookup_ips = {v for v in (ip, exit_ip) if v}
+        cached = next(
+            (
+                n for n in nodes_cache
+                if str(n.get("exit_ip") or "").strip() in lookup_ips
+                or str(n.get("ip") or n.get("remote_host") or "").strip() in lookup_ips
+            ),
+            None,
+        )
+    if cached:
+        node_id = node_id or str(cached.get("id") or "").strip()
+        ip = ip or str(cached.get("ip") or cached.get("remote_host") or "")
+        exit_ip = exit_ip or str(cached.get("exit_ip") or "")
+        country_short = country_short or str(cached.get("country_short") or "").upper()
+        country = country or str(cached.get("country") or "")
+        proxy_type = proxy_type or normalize_proxy_type(cached.get("ip_type"))
+        ip_quality = ip_quality or str(cached.get("quality") or "").strip().lower()
+        owner = owner or str(cached.get("owner") or "")
     try:
         saved = favorite_store.upsert(
             node_id=node_id,
@@ -6375,6 +6462,8 @@ def _bring_up_reserved_dedicated_standby(
         "country_short": str(node.get("country_short") or "").upper(),
         "proxy_type": normalize_proxy_type(node.get("ip_type")),
         "candidate_ip": str(node.get("ip") or node.get("remote_host") or ""),
+        "location": str(node.get("location") or ""),
+        "owner": str(node.get("owner") or ""),
         "latency_ms": recovery_policy.node_latency_ms(node, 0.0) if recovery_policy.node_latency_ms(node, -1.0) > 0 else 0,
         "process": process,
         "config_path": str(config_path),
@@ -7427,6 +7516,8 @@ def manual_promote_dedicated_standby(index: int, *, swap: bool = False) -> dict[
                     with dedicated_standby_lock:
                         dedicated_standbys[index] = swapped_rt
                         dedicated_standby_resources[index] = {"device": prev_dev, "table": prev_table}
+                    dedicated_standby_fail_counts[index] = 0
+                    standby_last_health_check[index] = time.time()
                     ensure_dedicated_standby_proxy(index)
                     egress_repair_store.mark_healthy(f"standby:{index}", prev_node_id)
                     standby_favorite_replace_cooldown[index] = time.time()
@@ -7533,6 +7624,17 @@ def manual_promote_dedicated_standby(index: int, *, swap: bool = False) -> dict[
             now = time.time()
             new_node_id = str(promoted_rt.get("node_id") or "")
 
+            promoted_location = str(promoted_rt.get("location") or "")
+            promoted_owner = str(promoted_rt.get("owner") or "")
+            if (not promoted_location or not promoted_owner) and new_node_id:
+                cached_promoted = next(
+                    (n for n in read_nodes() if str(n.get("id") or "").strip() == new_node_id),
+                    None,
+                )
+                if cached_promoted:
+                    promoted_location = promoted_location or str(cached_promoted.get("location") or "")
+                    promoted_owner = promoted_owner or str(cached_promoted.get("owner") or "")
+
             with exit_slots_lock:
                 exit_slots[slot] = {
                     "slot": slot,
@@ -7549,8 +7651,8 @@ def manual_promote_dedicated_standby(index: int, *, swap: bool = False) -> dict[
                     "fallback_active": fallback_active,
                     "fallback_reason": ",".join(fallback_reasons),
                     "fallback_since": now if fallback_active else 0.0,
-                    "location": "",
-                    "owner": "",
+                    "location": promoted_location,
+                    "owner": promoted_owner,
                     "latency_ms": parse_int(promoted_rt.get("latency_ms")) or 0,
                     "process": sb_proc,
                     "status": "checking",
@@ -7619,6 +7721,8 @@ def manual_promote_dedicated_standby(index: int, *, swap: bool = False) -> dict[
                     "country_short": str(old_slot.get("country_short") or "").upper(),
                     "proxy_type": normalize_proxy_type(old_slot.get("ip_type")),
                     "candidate_ip": str(old_slot.get("ip") or ""),
+                    "location": str(old_slot.get("location") or ""),
+                    "owner": str(old_slot.get("owner") or ""),
                     "latency_ms": parse_int(old_slot.get("latency_ms")) or 0,
                     "process": old_proc,
                     "config_path": str(old_slot.get("config_path") or ""),
@@ -7630,6 +7734,8 @@ def manual_promote_dedicated_standby(index: int, *, swap: bool = False) -> dict[
                 with dedicated_standby_lock:
                     dedicated_standbys[index] = swapped_rt
                     dedicated_standby_resources[index] = {"device": released_device, "table": released_table}
+                dedicated_standby_fail_counts[index] = 0
+                standby_last_health_check[index] = time.time()
                 ensure_dedicated_standby_proxy(index)
                 egress_repair_store.mark_healthy(f"standby:{index}", str(old_slot.get("node_id") or ""))
                 standby_favorite_replace_cooldown[index] = time.time()

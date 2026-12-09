@@ -1052,6 +1052,8 @@ function formatRefreshTime(value?: number): string {
       :busy="standbyBusy ? 'standby' : busy"
       :busy-row-ids="busyRowIds"
       :standbys="dedicatedStandbys"
+      :favorites-only="favoritesOnly"
+      :favorites-count="favoritesList.length"
       @copy="copyAddress"
       @qr="openQrDialog"
       @check="checkRow"
@@ -1059,6 +1061,7 @@ function formatRefreshTime(value?: number): string {
       @standby-manual="openStandbyManual"
       @standby-promote="openStandbyPromote"
       @toggle-favorite="toggleFavorite"
+      @open-favorites="favoritesOpen = true; void loadFavorites()"
     />
 
     <FavoritesDialog
@@ -1074,7 +1077,7 @@ function formatRefreshTime(value?: number): string {
     <div v-if="promoteModal" class="dialog-backdrop" tabindex="-1" @keydown.esc="closeStandbyPromote" @click.self="closeStandbyPromote">
       <section
         data-standby-promote-dialog
-        class="replace-dialog"
+        class="replace-dialog promote-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="promote-title"
@@ -1090,13 +1093,18 @@ function formatRefreshTime(value?: number): string {
           <div class="compare-card">
             <span class="compare-label">当前运行出口</span>
             <strong>{{ countryDisplayName(promoteModal.row.countryCode, [{ code: promoteModal.row.countryCode, name: promoteModal.row.countryName || promoteModal.row.countryCode }]) }} · {{ proxyTypeLabel(promoteModal.row) }}</strong>
-            <code class="mono">{{ promoteModal.row.exitIp || promoteModal.row.candidateIp || '—' }}</code>
+            <code class="mono compare-ip">{{ promoteModal.row.exitIp || promoteModal.row.candidateIp || '—' }}</code>
           </div>
-          <span class="compare-arrow" aria-hidden="true">→</span>
+          <span class="compare-arrow" :class="{ swap: promoteModal.swap && promoteModal.row.status === 'ready' }" aria-hidden="true">
+            {{ promoteModal.swap && promoteModal.row.status === 'ready' ? '⇄' : '→' }}
+          </span>
           <div class="compare-card target">
-            <span class="compare-label">专属热备用 {{ promoteModal.standby.is_favorite ? '★ 收藏' : '' }}</span>
+            <span class="compare-label">
+              专属热备用
+              <em v-if="promoteModal.standby.is_favorite" class="compare-fav">★ 收藏</em>
+            </span>
             <strong>{{ countryDisplayName(promoteModal.standby.country || '', [{ code: promoteModal.standby.country || '', name: promoteModal.standby.country || '' }]) }} · {{ promoteModal.standby.proxy_type === 'residential' ? '住宅' : '公开代理 / 机房' }}</strong>
-            <code class="mono">{{ promoteModal.standby.exit_ip || promoteModal.standby.candidate_ip || '—' }}</code>
+            <code class="mono compare-ip">{{ promoteModal.standby.exit_ip || promoteModal.standby.candidate_ip || '—' }}</code>
           </div>
         </div>
 
@@ -1110,14 +1118,26 @@ function formatRefreshTime(value?: number): string {
           提示：该专属热备的国家或 IP 类型与当前出口不同（属于兜底热备），切换不会永久覆盖您的长期期望策略。
         </p>
 
-        <label class="swap-option">
+        <label
+          class="swap-option"
+          :class="{
+            checked: promoteModal.swap && promoteModal.row.status === 'ready',
+            disabled: standbyBusy || promoteModal.row.status !== 'ready',
+          }"
+        >
           <input
             v-model="promoteModal.swap"
             data-standby-promote-swap
             type="checkbox"
             :disabled="standbyBusy || promoteModal.row.status !== 'ready'"
           />
-          <span>与当前健康节点互换（推荐：零额外拨号、无 512 MiB 内存峰值，原节点直接转入热备位，随时可切回）</span>
+          <span class="swap-option-body">
+            <span class="swap-option-title">
+              与当前健康节点互换
+              <em class="swap-badge">推荐 · 零拨号</em>
+            </span>
+            <small class="swap-option-desc">无 512 MiB 内存峰值，原运行节点直接转入专属热备位，随时可切回。</small>
+          </span>
         </label>
 
         <UiNotice
@@ -1310,39 +1330,67 @@ function formatRefreshTime(value?: number): string {
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   gap: 10px;
-  margin: 14px 0;
+  margin: 4px 0 2px;
 }
 
 .compare-card {
   display: grid;
-  gap: 4px;
-  padding: 11px 12px;
+  gap: 5px;
+  padding: 12px 14px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--subtle);
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
 .compare-card.target {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-  background: color-mix(in srgb, var(--accent) 7%, var(--panel));
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel));
 }
 
 .compare-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   color: var(--muted-text);
   font-size: 11px;
   font-weight: 650;
 }
 
+.compare-fav {
+  font-style: normal;
+  color: #f59e0b;
+  font-weight: 700;
+}
+
+.compare-ip {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
 .compare-arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
   color: var(--accent);
-  font-size: 18px;
+  font-size: 15px;
   font-weight: 800;
+  line-height: 1;
+}
+
+.compare-arrow.swap {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
 }
 
 .promote-warn {
-  margin: 8px 0;
-  padding: 9px 11px;
+  margin: 0;
+  padding: 9px 12px;
   border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border));
   border-radius: 8px;
   background: color-mix(in srgb, var(--warning) 10%, var(--panel));
@@ -1351,14 +1399,85 @@ function formatRefreshTime(value?: number): string {
   line-height: 1.5;
 }
 
-.swap-option {
+.replace-dialog label.swap-option {
   display: flex;
+  flex-direction: row;
   align-items: flex-start;
-  gap: 8px;
-  margin: 12px 0 14px;
-  font-size: 12.5px;
-  line-height: 1.5;
+  gap: 11px;
+  margin: 2px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--subtle);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
   cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.replace-dialog label.swap-option:hover:not(.disabled) {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+}
+
+.replace-dialog label.swap-option.checked {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+}
+
+.replace-dialog label.swap-option.disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.replace-dialog label.swap-option input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  min-height: 16px;
+  margin: 2px 0 0;
+  padding: 0;
+  border-radius: 4px;
+  accent-color: var(--accent);
+  flex: none;
+  cursor: inherit;
+}
+
+.swap-option-body {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.swap-option-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.swap-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--border));
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  color: var(--accent);
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.swap-option-desc {
+  color: var(--muted-text);
+  font-size: 12px;
+  line-height: 1.45;
+  font-weight: 400;
 }
 
 @media (max-width: 560px) {
@@ -1633,7 +1752,7 @@ function formatRefreshTime(value?: number): string {
 }
 
 .replace-dialog select,
-.replace-dialog input {
+.replace-dialog input:not([type='checkbox']) {
   height: 38px;
   padding: 0 10px;
   border: 1px solid var(--border);
