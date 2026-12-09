@@ -258,5 +258,38 @@ class ProjectUpdateTests(unittest.TestCase):
                 self.assertNotIn("percent",result)
             finally: u.PUBLIC=old
 
+    def test_cleanup_completed_artifacts_prunes_finished_dirs_but_respects_active_journal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            private = root / "private"
+            staging = root / "staging"
+            old_run = "a" * 64
+            new_run = "b" * 64
+            for base in (private / "transactions", staging):
+                (base / old_run).mkdir(parents=True)
+                (base / old_run / "payload.bin").write_bytes(b"1234")
+                (base / new_run).mkdir(parents=True)
+                (base / new_run / "payload.bin").write_bytes(b"5678")
+            (private / ".install.lock").write_text("")
+            (staging / ".fetch.lock").write_text("")
+            with patch.object(u, "PRIVATE", private), patch.object(u, "STAGING", staging):
+                # 有活跃事务 active.json 时绝不清理
+                (private / "active.json").write_text("{}")
+                u.cleanup_completed_artifacts()
+                self.assertTrue((private / "transactions" / old_run).exists())
+                self.assertTrue((staging / new_run).exists())
+
+                # 活跃事务结束后清理全部已完成历史目录，保留锁文件与父目录
+                (private / "active.json").unlink()
+                u.cleanup_completed_artifacts()
+                self.assertFalse((private / "transactions" / old_run).exists())
+                self.assertFalse((private / "transactions" / new_run).exists())
+                self.assertFalse((staging / old_run).exists())
+                self.assertFalse((staging / new_run).exists())
+                self.assertTrue((private / "transactions").is_dir())
+                self.assertTrue((staging).is_dir())
+                self.assertTrue((private / ".install.lock").is_file())
+                self.assertTrue((staging / ".fetch.lock").is_file())
+
 
 if __name__ == "__main__": unittest.main()

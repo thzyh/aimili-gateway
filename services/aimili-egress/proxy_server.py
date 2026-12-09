@@ -358,8 +358,10 @@ def check_credentials(username: str | None, password: str | None) -> bool:
 
 DNS_QUERY_TIMEOUT = parse_positive_float(os.environ.get("LOCAL_PROXY_DNS_TIMEOUT"), 1.8)
 DNS_TOTAL_TIMEOUT = parse_positive_float(os.environ.get("LOCAL_PROXY_DNS_TOTAL_TIMEOUT"), 4.5)
-DNS_SERVER_DEMOTE_SECONDS = parse_positive_float(os.environ.get("LOCAL_PROXY_DNS_DEMOTE_SECONDS"), 600.0)
+DNS_SERVER_DEMOTE_SECONDS = parse_positive_float(os.environ.get("LOCAL_PROXY_DNS_DEMOTE_SECONDS"), 1800.0)
+DNS_SERVER_DEMOTE_MAX_SECONDS = max(DNS_SERVER_DEMOTE_SECONDS, 3600.0)
 DNS_BG_REFRESH_LIMIT = 16
+_dns_thread_local = threading.local()
 
 def dns_query_over_tun0(host: str, qtype: int, dns_server: str, timeout: float, device: str = "tun0") -> str | None:
     import random
@@ -393,9 +395,16 @@ def dns_query_over_tun0(host: str, qtype: int, dns_server: str, timeout: float, 
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode("utf-8"))
         except OSError as e:
             if "operation not permitted" in str(e).lower() or e.errno == 1:
-                print(f"[DNS 绑定失败] [错误代码 3006] DNS 解析绑定 {device} 权限不足，请确保程序以 root 权限运行！", flush=True)
+                diagnostic(
+                    f"dns-bind-eperm:{device}",
+                    f"[DNS 绑定失败] [错误代码 3006] DNS 解析绑定 {device} 权限不足，请确保程序以 root 权限运行！",
+                )
             elif "no such device" in str(e).lower() or e.errno == 19:
-                print(f"[DNS 绑定失败] [错误代码 3004] DNS 解析绑定 {device} 失败，网卡设备不存在，请检查 VPN 连接！", flush=True)
+                _dns_thread_local.missing_device = device
+                diagnostic(
+                    f"dns-bind-nodev:{device}",
+                    f"[DNS 绑定失败] [错误代码 3004] DNS 解析绑定 {device} 失败，网卡设备不存在，请检查 VPN 连接！",
+                )
             return None
         try:
             set_remaining_timeout(sock, udp_deadline)
@@ -410,7 +419,17 @@ def dns_query_over_tun0(host: str, qtype: int, dns_server: str, timeout: float, 
             used_tcp = True
             sock.close()
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode("utf-8"))
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode("utf-8"))
+            except OSError as e:
+                if "no such device" in str(e).lower() or e.errno == 19:
+                    _dns_thread_local.missing_device = device
+                    diagnostic(
+                        f"dns-bind-nodev:{device}",
+                        f"[DNS 绑定失败] [错误代码 3004] DNS 解析绑定 {device} 失败，网卡设备不存在，请检查 VPN 连接！",
+                    )
+                    return None
+                raise
             set_remaining_timeout(sock, deadline)
             sock.connect((dns_server, 53))
             set_remaining_timeout(sock, deadline)
@@ -516,7 +535,12 @@ def _record_dns_server_outcome(device: str, server: str, *, ok: bool, immediate_
             return
         fail_count, _demote_until = _dns_server_penalties.get(key, (0, 0.0))
         fail_count += 1
-        demote_until = now + DNS_SERVER_DEMOTE_SECONDS if (immediate_demote or fail_count >= 2) else 0.0
+        if immediate_demote or fail_count >= 2:
+            backoff_factor = 2 ** min(max(0, fail_count - 2), 2)
+            cooldown = min(DNS_SERVER_DEMOTE_MAX_SECONDS, DNS_SERVER_DEMOTE_SECONDS * backoff_factor)
+            demote_until = now + cooldown
+        else:
+            demote_until = 0.0
         _dns_server_penalties[key] = (fail_count, demote_until)
         if len(_dns_server_penalties) > 512:
             for k in [k for k, (_, until) in list(_dns_server_penalties.items()) if until and until <= now]:
@@ -600,19 +624,26 @@ def _query_dns_servers(
     failed_servers: list[str] = []
     resolved = None
     succeeded_server = ""
+    device_missing = False
     for qtype in qtypes:
         for server in servers:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            _dns_thread_local.missing_device = ""
             resolved = dns_query_over_tun0(host, qtype, server, min(DNS_QUERY_TIMEOUT, remaining), device)
+            if getattr(_dns_thread_local, "missing_device", "") == device:
+                device_missing = True
+                break
             if resolved:
                 succeeded_server = server
                 break
             if qtype == 1 and server not in failed_servers:
                 failed_servers.append(server)
-        if resolved:
+        if resolved or device_missing:
             break
+    if device_missing:
+        return None
     if succeeded_server:
         _record_dns_server_outcome(device, succeeded_server, ok=True)
         # 若排在前面的 DNS（如 10.211.254.254）无响应而后续公共 DNS 成功，立即降权避免后续每次白等

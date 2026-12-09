@@ -154,24 +154,112 @@ class NetworkStabilityOptimizationTests(unittest.TestCase):
         self.assertEqual(exported[0]["proto"], "udp")
 
     def test_background_scan_yields_on_1vcpu_when_user_traffic_or_load_is_high(self):
-        busy_load = capacity.HostFacts(458 * 1048576, 160 * 1048576, 1, 1.05)
-        idle_facts = capacity.HostFacts(458 * 1048576, 160 * 1048576, 1, 0.25)
+        busy_load = capacity.HostFacts(458 * 1048576, 160 * 1048576, 1, 1.25)
+        idle_facts = capacity.HostFacts(458 * 1048576, 160 * 1048576, 1, 0.85)
         self.assertFalse(capacity.background_scan_allowed(busy_load, active_proxy_conns=5))
-        self.assertFalse(capacity.background_scan_allowed(idle_facts, active_proxy_conns=25))
-        self.assertTrue(capacity.background_scan_allowed(idle_facts, active_proxy_conns=5))
+        self.assertFalse(capacity.background_scan_allowed(idle_facts, active_proxy_conns=65))
+        self.assertTrue(capacity.background_scan_allowed(idle_facts, active_proxy_conns=25))
 
-        existing = [{"id": f"n-{i}", "probe_status": "available", "probed_at": time.time()} for i in range(45)]
-        probe = mock.Mock()
+        existing = [{"id": f"n-{i}", "probe_status": "available", "probed_at": time.time()} for i in range(85)]
+        probe = mock.Mock(side_effect=lambda batch: [{**n, "probe_status": "unavailable"} for n in batch])
         with mock.patch.object(manager, "TARGET_VALID_POOL_SIZE", 200), \
              mock.patch.object(manager, "MAX_VALID_POOL_SIZE", 200), \
              mock.patch.object(manager, "active_openvpn_running", return_value=True), \
              mock.patch.object(manager.capacity, "read_host_facts", return_value=idle_facts), \
-             mock.patch.object(manager.proxy_server.proxy_capacity, "snapshot", return_value={"active": 35}):
+             mock.patch.object(manager.proxy_server.proxy_capacity, "snapshot", return_value={"active": 70}):
             _, _, stats = manager.replenish_valid_pool(
-                existing, [{"id": "new-1"}], {}, probe, bounded=True, fresh_ids={n["id"] for n in existing}
+                existing,
+                [{"id": f"new-{i}"} for i in range(5)],
+                {},
+                probe,
+                bounded=True,
+                fresh_ids={n["id"] for n in existing},
             )
-        probe.assert_not_called()
+        # 保底允许低速串行探测 2 个高优候选后让路，避免单核长期 0 探测饿死候选池
+        self.assertEqual(stats["tested"], 2)
         self.assertEqual(stats["stop_reason"], "resource_pressure")
+
+    def test_dns_enodev_short_circuits_remaining_servers_without_penalizing(self):
+        """网卡 ENODEV (3004) 必须立即中止后续 DNS 服务器循环，且不得误降权正常公共 DNS。"""
+        proxy._dns_server_penalties.clear()
+        calls: list[str] = []
+
+        class EnodevSocket:
+            def setsockopt(self, *_args):
+                raise OSError(19, "No such device")
+
+            def close(self):
+                pass
+
+        with mock.patch.object(proxy.socket, "socket", side_effect=lambda *a, **k: (calls.append("sock"), EnodevSocket())[1]), \
+             mock.patch.object(proxy.socket, "SO_BINDTODEVICE", 25, create=True), \
+             mock.patch.object(proxy, "diagnostic") as diag:
+            res = proxy._query_dns_servers(
+                "example.com",
+                ["10.211.254.254", "8.8.8.8", "1.1.1.1"],
+                [1, 28],
+                time.monotonic() + 4.0,
+                "tun139",
+            )
+        self.assertIsNone(res)
+        # 第一个服务器遇到 ENODEV 后立即熔断，绝不继续尝试 8.8.8.8 / 1.1.1.1 或 AAAA
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(diag.call_count, 1)
+        self.assertEqual(proxy._dns_server_penalties, {})
+
+    def test_tee_rotates_log_when_exceeding_max_bytes(self):
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            log_path = Path(root) / "vpngate.log"
+            fake_out = io.StringIO()
+            with mock.patch.object(manager.sys, "stdout", fake_out):
+                tee = manager.Tee(str(log_path), max_bytes=64 * 1024)
+                chunk = "x" * (40 * 1024)
+                tee.write(chunk)
+                self.assertFalse((Path(root) / "vpngate.log.1").exists())
+                tee.write(chunk)
+                self.assertTrue((Path(root) / "vpngate.log.1").exists())
+                self.assertEqual(log_path.stat().st_size, 0)
+                tee.write("after-rotate\n")
+                tee.file.close()
+            self.assertIn("after-rotate", log_path.read_text(encoding="utf-8"))
+
+    def test_main_jitter_triggers_single_event_within_window(self):
+        with manager._main_jitter_lock:
+            manager._main_jitter_timestamps.clear()
+            manager._last_main_jitter_alert_at = 0.0
+        with mock.patch.object(manager, "recovery_event") as rec, \
+             mock.patch.object(manager, "log_to_json"):
+            self.assertFalse(manager._record_main_jitter(1000.0))
+            self.assertFalse(manager._record_main_jitter(1100.0))
+            self.assertTrue(manager._record_main_jitter(1200.0))
+            # 同一窗口内不重复刷屏告警
+            self.assertFalse(manager._record_main_jitter(1250.0))
+        rec.assert_called_once_with("main", "egress_jitter", recent_failures=3, window_seconds=900)
+
+    def test_read_nodes_uses_mtime_cache_and_invalidates_on_write(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            nodes_file = Path(root) / "nodes.json"
+            bl_file = Path(root) / "blacklist.json"
+            with mock.patch.object(manager, "NODES_FILE", nodes_file), \
+                 mock.patch.object(manager, "BLACKLIST_FILE", bl_file):
+                manager._invalidate_nodes_read_cache()
+                manager.write_json(nodes_file, [{"id": "n1", "country_short": "JP"}])
+                manager.write_json(bl_file, {})
+                with mock.patch.object(manager, "read_json", wraps=manager.read_json) as spy:
+                    first = manager.read_nodes()
+                    second = manager.read_nodes()
+                    self.assertEqual(len(first), 1)
+                    self.assertEqual(len(second), 1)
+                    # 第二次应命中缓存，不再重复 read_json
+                    first_calls = spy.call_count
+                    third = manager.read_nodes()
+                    self.assertEqual(len(third), 1)
+                    self.assertEqual(spy.call_count, first_calls)
+                manager.write_json(nodes_file, [{"id": "n1"}, {"id": "n2"}])
+                self.assertEqual(len(manager.read_nodes()), 2)
 
 
 if __name__ == "__main__":

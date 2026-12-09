@@ -36,7 +36,7 @@ VERSION = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-vps\Z"
 PROJECT_TAG = re.compile(r"project-(v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-vps)\Z")
 HEX = re.compile(r"[a-f0-9]{64}\Z")
 MAX_PACKAGE = 256 * 1024 * 1024
-UPDATER_VERSION = 4
+UPDATER_VERSION = 5
 UPGRADE_GUIDE = "https://github.com/thzyh/aimili-gateway/blob/main/docs/upgrade.md#"
 SUPPORTED_COMPONENT_ACTIONS = {
     "gateway": {"replace", "preserve"},
@@ -536,6 +536,23 @@ def rollback(journal):
     if identities()!=journal["identities"]: raise UpdateError("identity_changed")
 
 
+def cleanup_completed_artifacts(keep_run_ids=None):
+    """升级或检查成功收敛后清理已完成的历史事务备份与暂存目录，避免低配 VPS 磁盘被累积副本占满。"""
+    if (PRIVATE/"active.json").exists():
+        return
+    keep=set(keep_run_ids or ())
+    for root in (PRIVATE/"transactions", STAGING):
+        if not root.is_dir():
+            continue
+        for entry in root.iterdir():
+            if not entry.is_dir() or not HEX.fullmatch(entry.name) or entry.name in keep:
+                continue
+            try:
+                shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                pass
+
+
 def apply(r,private,manifest):
     check_layout()
     if shutil.disk_usage(PRIVATE).free<1024*1024*1024: raise UpdateError("disk_full")
@@ -578,6 +595,7 @@ def apply(r,private,manifest):
         atomic_json(PUBLIC/"current.json",dict(version=r["version"]))
         finish(r,"success")
         journal_path.unlink()
+        cleanup_completed_artifacts()
     except Exception as error:
         code=str(error) if isinstance(error,UpdateError) and str(error) in GUIDE_SECTIONS else "operation_failed"
         try:
@@ -616,6 +634,7 @@ def install(r):
     if r["action"] == "apply" and current == tag:
         atomic_json(PUBLIC/"current.json",dict(version=tag))
         finish(r,"success")
+        cleanup_completed_artifacts()
         return
     report=assess_compatibility(manifest,current_facts())
     report["version"]=tag
@@ -625,7 +644,7 @@ def install(r):
             report=blocked("version_invalid");report["version"]=tag
         available=[report] if invalid_current or is_newer(tag,current) else []
         atomic_json(PUBLIC/"catalog.json",dict(capability=True,status="ready",latestVersion=tag,expiresAt=(dt.datetime.now(dt.timezone.utc)+dt.timedelta(hours=1)).isoformat(),available=available))
-        progress(r,"verifying",95,"catalog"); finish(r,"success"); return
+        progress(r,"verifying",95,"catalog"); finish(r,"success"); cleanup_completed_artifacts(); return
     if not isinstance(current,str) or not is_newer(tag,current): raise UpdateError("version_invalid")
     if not report["compatible"]: raise UpdateError(report["reasonCode"])
     progress(r,"validating",50,"signature")

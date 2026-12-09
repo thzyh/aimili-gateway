@@ -440,11 +440,25 @@ def upstream_proxy_auth_file() -> str | None:
         print(f"[上游代理认证] 写入认证文件失败: {exc}", flush=True)
         return None
 
+_nodes_read_cache_lock = threading.Lock()
+_nodes_read_cache_key: tuple[str, int, int, str, int, int] | None = None
+_nodes_read_cache_items: list[dict[str, Any]] = []
+
+
+def _invalidate_nodes_read_cache() -> None:
+    global _nodes_read_cache_key, _nodes_read_cache_items
+    with _nodes_read_cache_lock:
+        _nodes_read_cache_key = None
+        _nodes_read_cache_items = []
+
+
 def write_json(path: Path, data: Any) -> None:
     with lock:
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(path)
+    if path in (NODES_FILE, BLACKLIST_FILE):
+        _invalidate_nodes_read_cache()
 
 def read_json(path: Path, default: Any) -> Any:
     with lock:
@@ -875,6 +889,39 @@ def cleanup_old_logs(logs_dir: Path) -> None:
                     if now - path.stat().st_mtime > three_days_sec:
                         with lock:
                             path.unlink()
+        # 体积兜底：若按日 JSON 日志总计超过 20 MiB，清理最旧的非当日日志
+        max_total_bytes = bounded_int(
+            os.environ.get("VPNGATE_JSON_LOGS_MAX_BYTES"),
+            20 * 1024 * 1024,
+            1 * 1024 * 1024,
+            512 * 1024 * 1024,
+        )
+        today_name = f"{time.strftime('%Y-%m-%d', time.localtime())}.json"
+        dated_files = sorted(
+            (p for p in logs_dir.glob("*.json") if re.match(r"^\d{4}-\d{2}-\d{2}\.json$", p.name)),
+            key=lambda p: p.name,
+        )
+        total_size = 0
+        sizes: list[tuple[Path, int]] = []
+        for p in dated_files:
+            try:
+                sz = p.stat().st_size
+                total_size += sz
+                sizes.append((p, sz))
+            except OSError:
+                continue
+        for p, sz in sizes:
+            if total_size <= max_total_bytes:
+                break
+            if p.name == today_name:
+                continue
+            try:
+                with lock:
+                    p.unlink(missing_ok=True)
+                total_size -= sz
+                print(f"[清理] 日志目录超出上限，已删除旧日志: {p.name}", flush=True)
+            except OSError:
+                pass
     except Exception as e:
         print(f"[清理错误] 清理旧日志失败: {e}", flush=True)
 
@@ -902,17 +949,41 @@ def set_state(**updates: Any) -> None:
     state.update(updates)
     write_json(STATE_FILE, state)
 
+def _file_stat_sig(path: Path) -> tuple[str, int, int]:
+    try:
+        st = path.stat()
+        return (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (str(path), 0, -1)
+
+
 def read_nodes() -> list[dict[str, Any]]:
+    global _nodes_read_cache_key, _nodes_read_cache_items
+    nodes_sig = _file_stat_sig(NODES_FILE)
+    bl_sig = _file_stat_sig(BLACKLIST_FILE)
+    cache_key = (*nodes_sig, *bl_sig)
+    # 仅在真实磁盘文件存在且未发生变化时命中缓存（避免影响 mock read_json 的测试）
+    if nodes_sig[2] >= 0:
+        with _nodes_read_cache_lock:
+            if _nodes_read_cache_key == cache_key:
+                return [dict(item) for item in _nodes_read_cache_items]
     raw = read_json(NODES_FILE, [])
     if not isinstance(raw, list):
         return []
     blacklisted_ids = set(load_blacklist())
-    return [
+    filtered = [
         item
         for item in raw
         if isinstance(item, dict)
         and str(item.get("id") or "").strip() not in blacklisted_ids
     ]
+    if nodes_sig[2] >= 0:
+        after_sig = (*_file_stat_sig(NODES_FILE), *_file_stat_sig(BLACKLIST_FILE))
+        if after_sig == cache_key:
+            with _nodes_read_cache_lock:
+                _nodes_read_cache_key = cache_key
+                _nodes_read_cache_items = [dict(item) for item in filtered]
+    return filtered
 
 
 def cleanup_unreferenced_node_configs(
@@ -3512,9 +3583,12 @@ def replenish_valid_pool(
         if bounded:
             host_facts = capacity.read_host_facts()
             bg_pressure = not capacity.pool_probe_allowed(host_facts)
+            # 保底配额：只要硬资源护栏通过（内存>=96MiB 且 load1<=1.75），每轮允许缓慢串行保底测 2 个高优候选，
+            # 避免单核 VPS 在正常上网期间被温和让路规则永久饿死（长期 0 探测）。
             if not bg_pressure and len(pool) >= 40 and active_openvpn_running():
                 active_conns = int(proxy_server.proxy_capacity.snapshot().get("active", 0))
-                bg_pressure = not capacity.background_scan_allowed(host_facts, active_proxy_conns=active_conns)
+                if not capacity.background_scan_allowed(host_facts, active_proxy_conns=active_conns):
+                    bg_pressure = len(pool) >= 80 and tested_count >= 2
             reason = (
                 "assignment_priority" if stop_requested and stop_requested() else
                 "resource_pressure" if bg_pressure else
@@ -12655,6 +12729,42 @@ def main_health_check_deferred() -> bool:
             or (is_connecting and not maintenance_scan_active.is_set()))
 
 
+_main_jitter_lock = threading.Lock()
+_main_jitter_timestamps: list[float] = []
+_last_main_jitter_alert_at = 0.0
+MAIN_JITTER_WINDOW_SECONDS = 900.0
+MAIN_JITTER_THRESHOLD = 3
+
+
+def _record_main_jitter(now: float | None = None) -> bool:
+    """记录主连接瞬时探测失败并在 15 分钟窗口内累计达到阈值时触发可观测抖动事件。"""
+    global _last_main_jitter_alert_at
+    ts = time.time() if now is None else float(now)
+    with _main_jitter_lock:
+        cutoff = ts - MAIN_JITTER_WINDOW_SECONDS
+        _main_jitter_timestamps[:] = [t for t in _main_jitter_timestamps if t >= cutoff][-19:]
+        _main_jitter_timestamps.append(ts)
+        recent_count = len(_main_jitter_timestamps)
+        if recent_count >= MAIN_JITTER_THRESHOLD and ts - _last_main_jitter_alert_at >= MAIN_JITTER_WINDOW_SECONDS:
+            _last_main_jitter_alert_at = ts
+            should_alert = True
+        else:
+            should_alert = False
+    if should_alert:
+        recovery_event(
+            "main",
+            "egress_jitter",
+            recent_failures=recent_count,
+            window_seconds=int(MAIN_JITTER_WINDOW_SECONDS),
+        )
+        log_to_json(
+            "WARNING",
+            "Proxy",
+            f"主连接在最近 {int(MAIN_JITTER_WINDOW_SECONDS // 60)} 分钟内已发生 {recent_count} 次瞬时全探测超时，建议关注节点稳定性或提前切换至高分热备",
+        )
+    return should_alert
+
+
 def background_proxy_checker() -> None:
     global last_checker_heartbeat, is_connecting, main_egress_fail_count
     time.sleep(30)
@@ -12674,7 +12784,8 @@ def background_proxy_checker() -> None:
                     proxy_ok=True,
                     proxy_ip=res["ip"],
                     proxy_latency_ms=res["latency_ms"],
-                    proxy_error=""
+                    proxy_error="",
+                    last_check_at=time.time(),
                 )
                 main_egress_fail_count = 0
                 if active_openvpn_node_id:
@@ -12685,6 +12796,7 @@ def background_proxy_checker() -> None:
                 if active_openvpn_node_id:
                     print(f"[警告] {LOCAL_PROXY_PORT} 端口本地代理当前不可用！原因: {error_msg}", flush=True)
                     log_to_json("WARNING", "Proxy", f"代理不可用: {error_msg}")
+                    _record_main_jitter()
                 # If we intended to have an active VPN node but proxy failed, trigger auto-switch
                 if active_openvpn_node_id:
                     ui_cfg = load_ui_config()
@@ -12751,9 +12863,11 @@ def background_proxy_checker() -> None:
 
 def active_node_pinger() -> None:
     global last_pinger_heartbeat
+    last_written_latency = ""
     while True:
         last_pinger_heartbeat = time.time()
         try:
+            next_latency = ""
             if active_openvpn_running() and active_openvpn_node_id:
                 nodes = read_nodes()
                 node = next((n for n in nodes if n.get("id") == active_openvpn_node_id), None)
@@ -12763,21 +12877,21 @@ def active_node_pinger() -> None:
                     fallback = parse_int(node.get("ping"))
                     if ip:
                         latency = vpn_utils.ping_latency_ms(ip, port, fallback)
-                        if latency > 0:
-                            set_state(active_node_latency=f"{latency} ms")
-                        else:
-                            set_state(active_node_latency="检测超时")
+                        next_latency = f"{latency} ms" if latency > 0 else "检测超时"
                     else:
-                        set_state(active_node_latency="检测超时")
+                        next_latency = "检测超时"
                 else:
-                    set_state(active_node_latency="检测超时")
+                    next_latency = "检测超时"
             elif is_connecting:
-                set_state(active_node_latency="测试中...")
+                next_latency = "测试中..."
             else:
-                set_state(active_node_latency="无活动连接")
+                next_latency = "无活动连接"
+            if next_latency and next_latency != last_written_latency:
+                set_state(active_node_latency=next_latency)
+                last_written_latency = next_latency
         except Exception as e:
             print(f"[ERROR] active_node_pinger error: {e}", flush=True)
-        time.sleep(10)
+        time.sleep(30)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -13558,20 +13672,59 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
+MAX_VPNGATE_LOG_BYTES = bounded_int(
+    os.environ.get("VPNGATE_LOG_MAX_BYTES"),
+    5 * 1024 * 1024,
+    64 * 1024,
+    256 * 1024 * 1024,
+)
+
+
 class Tee:
-    def __init__(self, file_path: str):
-        Path(file_path).parent.mkdir(exist_ok=True, parents=True)
-        self.file = open(file_path, "a", encoding="utf-8")
+    def __init__(self, file_path: str, max_bytes: int = MAX_VPNGATE_LOG_BYTES):
+        self.file_path = Path(file_path)
+        self.file_path.parent.mkdir(exist_ok=True, parents=True)
+        self.max_bytes = max(64 * 1024, int(max_bytes or MAX_VPNGATE_LOG_BYTES))
+        self._lock = threading.Lock()
         self.stdout = sys.stdout
+        self.file = open(self.file_path, "a", encoding="utf-8")
+        try:
+            self._written = self.file_path.stat().st_size
+        except OSError:
+            self._written = 0
+        self._maybe_rotate_locked()
+
+    def _maybe_rotate_locked(self) -> None:
+        if self._written < self.max_bytes:
+            return
+        try:
+            self.file.flush()
+            self.file.close()
+        except OSError:
+            pass
+        rotated = self.file_path.with_name(self.file_path.name + ".1")
+        try:
+            if self.file_path.exists():
+                os.replace(self.file_path, rotated)
+        except OSError:
+            pass
+        self.file = open(self.file_path, "a", encoding="utf-8")
+        self._written = 0
 
     def write(self, data: str) -> None:
-        self.stdout.write(data)
-        self.file.write(data)
-        self.file.flush()
+        encoded_len = len(data.encode("utf-8", errors="replace"))
+        with self._lock:
+            self.stdout.write(data)
+            self.file.write(data)
+            self.file.flush()
+            self._written += encoded_len
+            if self._written >= self.max_bytes:
+                self._maybe_rotate_locked()
 
     def flush(self) -> None:
-        self.stdout.flush()
-        self.file.flush()
+        with self._lock:
+            self.stdout.flush()
+            self.file.flush()
 
     def isatty(self) -> bool:
         return self.stdout.isatty()

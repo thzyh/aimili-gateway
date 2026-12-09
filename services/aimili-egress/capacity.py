@@ -154,12 +154,12 @@ def pool_probe_allowed(facts: HostFacts) -> bool:
 
 
 def background_scan_allowed(facts: HostFacts, *, active_proxy_conns: int = 0) -> bool:
-    """后台常规补池扫描更保守：在低核 VPS 存在活跃代理流量或 CPU 拥挤时主动让路，避免与上网流量争抢单核。"""
+    """后台常规补池扫描更保守：在低核 VPS 存在高并发代理流量或 CPU 拥挤时主动让路，避免与上网流量争抢单核。"""
     if not pool_probe_allowed(facts):
         return False
     if facts.cpu_count <= 2:
-        if facts.load1 > facts.cpu_count * 0.9:
+        if facts.load1 > facts.cpu_count * 1.15:
             return False
-        if active_proxy_conns >= 20:
+        if active_proxy_conns >= 60:
             return False
     return True
