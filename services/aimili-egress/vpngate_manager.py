@@ -7641,6 +7641,7 @@ def manual_promote_dedicated_standby(index: int, *, swap: bool = False) -> dict[
                     return {"ok": False, "error_code": "standby_unhealthy", "preserved_previous": True}
 
                 # Step 2: 备份当前主连接运行态（暂不销毁，以便失败时原子回滚）
+                cur_state = get_state()
                 with lock:
                     prev_proc = active_openvpn_process
                     prev_node_id = str(active_openvpn_node_id or "")
@@ -7648,8 +7649,8 @@ def manual_promote_dedicated_standby(index: int, *, swap: bool = False) -> dict[
                     prev_dev = str(active_openvpn_device or "tun0")
                     prev_table = int(active_openvpn_table or 100)
                     prev_cfg = str(active_openvpn_config_path or "")
-                    prev_exit_ip = str(state.get("proxy_ip") or "")
-                    prev_ok_flag = bool(state.get("proxy_ok"))
+                    prev_exit_ip = str(cur_state.get("proxy_ip") or "")
+                    prev_ok_flag = bool(cur_state.get("proxy_ok"))
                 prev_healthy = bool(prev_proc is not None and prev_proc.poll() is None and prev_node_id and prev_ok_flag)
                 can_swap = bool(swap and prev_healthy)
 
@@ -7699,10 +7700,15 @@ def manual_promote_dedicated_standby(index: int, *, swap: bool = False) -> dict[
 
                 # Step 4: 正式主代理已切通，处置旧主连接（互换 Swap 或清理并补齐新热备）
                 final_exit_ip = str(validation.get("ip") or pre_ip or promoted_rt.get("exit_ip") or "")
+                now_ts = time.time()
+                cached_prev = None
                 with lock:
                     nodes = read_nodes()
                     for n in nodes:
-                        n["active"] = str(n.get("id") or "") == new_node_id
+                        nid = str(n.get("id") or "")
+                        n["active"] = nid == new_node_id
+                        if prev_node_id and nid == prev_node_id:
+                            cached_prev = dict(n)
                     write_json(NODES_FILE, sort_all_nodes(nodes))
                 set_state(
                     active_openvpn_node_id=new_node_id,
@@ -7710,6 +7716,7 @@ def manual_promote_dedicated_standby(index: int, *, swap: bool = False) -> dict[
                     proxy_ip=final_exit_ip,
                     proxy_latency_ms=int(validation.get("latency_ms") or 0),
                     proxy_error="",
+                    last_check_at=now_ts,
                     last_check_message="已手动切换至专属热备" + ("（并互换原节点为热备）" if can_swap else ""),
                 )
                 with standby_manual_pins_lock:
@@ -7717,23 +7724,32 @@ def manual_promote_dedicated_standby(index: int, *, swap: bool = False) -> dict[
                 egress_repair_store.mark_healthy("main", new_node_id)
 
                 if can_swap:
+                    prev_candidate_ip = str((cached_prev or {}).get("ip") or prev_identity.get("ip") or prev_exit_ip)
+                    prev_country = str(prev_identity.get("country") or (cached_prev or {}).get("country") or "")
+                    prev_country_short = str(
+                        prev_identity.get("country_short") or (cached_prev or {}).get("country_short") or ""
+                    ).upper()
+                    prev_proxy_type = normalize_proxy_type(
+                        prev_identity.get("ip_type") or (cached_prev or {}).get("ip_type")
+                    )
+                    prev_latency = parse_int(cur_state.get("proxy_latency_ms")) or parse_int((cached_prev or {}).get("latency_ms"))
                     swapped_rt = {
                         "index": index,
                         "device": prev_dev,
                         "table": prev_table,
                         "port": standby_port(index),
                         "node_id": prev_node_id,
-                        "country": str(prev_identity.get("country") or ""),
-                        "country_short": str(prev_identity.get("country_short") or "").upper(),
-                        "proxy_type": normalize_proxy_type(prev_identity.get("ip_type")),
-                        "candidate_ip": prev_exit_ip,
-                        "latency_ms": 0,
+                        "country": prev_country,
+                        "country_short": prev_country_short,
+                        "proxy_type": prev_proxy_type,
+                        "candidate_ip": prev_candidate_ip,
+                        "latency_ms": prev_latency,
                         "process": prev_proc,
                         "config_path": prev_cfg,
                         "status": "ready",
                         "egress_ok": True,
                         "exit_ip": prev_exit_ip,
-                        "checked_at": time.time(),
+                        "checked_at": now_ts,
                     }
                     with dedicated_standby_lock:
                         dedicated_standbys[index] = swapped_rt

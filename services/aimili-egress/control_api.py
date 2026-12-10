@@ -488,7 +488,11 @@ class ControlHandler(BaseHTTPRequestHandler):
                 self._error(HTTPStatus.BAD_REQUEST, "invalid_request")
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 return
-        except Exception:
+        except Exception as exc:
+            print(
+                f"[ControlAPI] internal_error method={self.command} path={urlsplit(self.path).path} err={type(exc).__name__}: {exc}",
+                flush=True,
+            )
             try:
                 self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error")
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):

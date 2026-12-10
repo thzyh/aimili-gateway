@@ -533,6 +533,127 @@ class FavoritesAndStandbyPromoteTests(unittest.TestCase):
             self.assertEqual(fav_by_id[standby_node["id"]]["quality_score"], standby_snap["quality_score"])
             self.assertEqual(fav_by_id[standby_node["id"]]["quality_reasons"], standby_snap["quality_reasons"])
 
+    def test_manual_promote_main_swap_and_rollback(self):
+        """主连接提前切换（swap=True 互换 & 验证失败回滚）必须正常执行且不触发 NameError。"""
+        old_main_proc = FakeProcess(alive=True)
+        standby_proc = FakeProcess(alive=True)
+        main_nodes = [
+            {
+                "id": "JP_183.180.185.73_1024_udp",
+                "ip": "183.180.185.73",
+                "exit_ip": "1.21.53.180",
+                "country_short": "JP",
+                "country": "日本",
+                "ip_type": "residential",
+                "probe_status": "available",
+                "latency_ms": 500,
+            },
+            {
+                "id": "JP_221.245.60.21_1194_tcp",
+                "ip": "221.245.60.21",
+                "exit_ip": "221.245.60.21",
+                "country_short": "JP",
+                "country": "日本",
+                "ip_type": "residential",
+                "probe_status": "available",
+                "latency_ms": 620,
+            },
+        ]
+        standby_rt = {
+            "index": 0,
+            "device": "tun135",
+            "table": 61135,
+            "node_id": "JP_221.245.60.21_1194_tcp",
+            "country": "日本",
+            "country_short": "JP",
+            "proxy_type": "residential",
+            "candidate_ip": "221.245.60.21",
+            "exit_ip": "221.245.60.21",
+            "process": standby_proc,
+            "config_path": "",
+            "egress_ok": True,
+            "status": "ready",
+        }
+        manager.dedicated_standbys[0] = dict(standby_rt)
+
+        state_store = {"proxy_ok": True, "proxy_ip": "1.21.53.180", "proxy_latency_ms": 480}
+        saved_state = {}
+
+        def fake_set_state(**kwargs):
+            saved_state.update(kwargs)
+
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            stack.enter_context(mock.patch.object(manager, "egress_repair_store", RepairStore(Path(root) / "r.json")))
+            stack.enter_context(mock.patch.object(manager, "standby_target_indices", return_value=[0]))
+            stack.enter_context(mock.patch.object(manager, "dedicated_standby_config_snapshot", return_value=[{"index": 0, "target": "main", "countries": []}]))
+            stack.enter_context(mock.patch.object(manager, "main_mutation_allowed", return_value=True))
+            stack.enter_context(mock.patch.object(manager, "active_openvpn_process", old_main_proc))
+            stack.enter_context(mock.patch.object(manager, "active_openvpn_node_id", "JP_183.180.185.73_1024_udp"))
+            stack.enter_context(mock.patch.object(manager, "active_openvpn_identity", {"id": "JP_183.180.185.73_1024_udp", "country_short": "JP", "country": "日本", "ip_type": "residential"}))
+            stack.enter_context(mock.patch.object(manager, "active_openvpn_device", "tun0"))
+            stack.enter_context(mock.patch.object(manager, "active_openvpn_table", 100))
+            stack.enter_context(mock.patch.object(manager, "active_openvpn_config_path", ""))
+            stack.enter_context(mock.patch.object(manager, "get_state", return_value=state_store))
+            stack.enter_context(mock.patch.object(manager, "set_state", side_effect=fake_set_state))
+            stack.enter_context(mock.patch.object(manager, "read_nodes", return_value=[dict(n) for n in main_nodes]))
+            stack.enter_context(mock.patch.object(manager, "write_json"))
+            stack.enter_context(mock.patch.object(manager, "ensure_policy_routing", return_value=True))
+            stack.enter_context(mock.patch.object(manager, "check_interface_exit_ip", return_value=(True, "221.245.60.21")))
+            stack.enter_context(mock.patch.object(manager, "detach_promoted_standby_config", return_value=""))
+            stack.enter_context(mock.patch.object(manager, "reset_main_proxy_connections"))
+            stack.enter_context(mock.patch.object(manager, "check_proxy_health", return_value={"ok": True, "ip": "221.245.60.21", "latency_ms": 610}))
+            ensure_sb = stack.enter_context(mock.patch.object(manager, "ensure_dedicated_standby_proxy"))
+            stack.enter_context(mock.patch.object(manager, "write_dedicated_standby_state"))
+            stack.enter_context(mock.patch.object(manager, "log_to_json"))
+
+            res = manager.manual_promote_dedicated_standby(0, swap=True)
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["swapped"])
+            self.assertEqual(res["target"], "main")
+            self.assertEqual(res["node_id"], "JP_221.245.60.21_1194_tcp")
+            self.assertEqual(manager.active_openvpn_node_id, "JP_221.245.60.21_1194_tcp")
+            self.assertEqual(manager.active_openvpn_device, "tun135")
+            # 原主连接已零拨号转入热备位 0，且保留正确入口 IP 与出口 IP
+            swapped = manager.dedicated_standbys[0]
+            self.assertEqual(swapped["node_id"], "JP_183.180.185.73_1024_udp")
+            self.assertEqual(swapped["device"], "tun0")
+            self.assertEqual(swapped["candidate_ip"], "183.180.185.73")
+            self.assertEqual(swapped["exit_ip"], "1.21.53.180")
+            self.assertTrue(swapped["egress_ok"])
+            self.assertGreater(saved_state.get("last_check_at", 0), 0)
+            ensure_sb.assert_called_once_with(0)
+
+        # 验证失败场景：正式主代理复测失败时原子回滚到原健康主连接
+        manager.dedicated_standbys[0] = dict(standby_rt)
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            stack.enter_context(mock.patch.object(manager, "egress_repair_store", RepairStore(Path(root) / "r.json")))
+            stack.enter_context(mock.patch.object(manager, "standby_target_indices", return_value=[0]))
+            stack.enter_context(mock.patch.object(manager, "dedicated_standby_config_snapshot", return_value=[{"index": 0, "target": "main", "countries": []}]))
+            stack.enter_context(mock.patch.object(manager, "main_mutation_allowed", return_value=True))
+            stack.enter_context(mock.patch.object(manager, "active_openvpn_process", old_main_proc))
+            stack.enter_context(mock.patch.object(manager, "active_openvpn_node_id", "JP_183.180.185.73_1024_udp"))
+            stack.enter_context(mock.patch.object(manager, "active_openvpn_identity", {"id": "JP_183.180.185.73_1024_udp", "country_short": "JP", "country": "日本", "ip_type": "residential"}))
+            stack.enter_context(mock.patch.object(manager, "active_openvpn_device", "tun0"))
+            stack.enter_context(mock.patch.object(manager, "active_openvpn_table", 100))
+            stack.enter_context(mock.patch.object(manager, "active_openvpn_config_path", ""))
+            stack.enter_context(mock.patch.object(manager, "get_state", return_value=state_store))
+            stack.enter_context(mock.patch.object(manager, "ensure_policy_routing", return_value=True))
+            stack.enter_context(mock.patch.object(manager, "check_interface_exit_ip", return_value=(True, "221.245.60.21")))
+            stack.enter_context(mock.patch.object(manager, "detach_promoted_standby_config", return_value=""))
+            stack.enter_context(mock.patch.object(manager, "reset_main_proxy_connections"))
+            stack.enter_context(mock.patch.object(manager, "check_proxy_health", return_value={"ok": False, "error": "timeout"}))
+            cleanup = stack.enter_context(mock.patch.object(manager, "_cleanup_staged_tunnel"))
+            stack.enter_context(mock.patch.object(manager, "write_dedicated_standby_state"))
+            stack.enter_context(mock.patch.object(manager.threading, "Thread"))
+
+            res_fail = manager.manual_promote_dedicated_standby(0, swap=True)
+            self.assertFalse(res_fail["ok"])
+            self.assertEqual(res_fail["error_code"], "standby_promote_failed")
+            self.assertTrue(res_fail["preserved_previous"])
+            self.assertEqual(manager.active_openvpn_node_id, "JP_183.180.185.73_1024_udp")
+            self.assertEqual(manager.active_openvpn_device, "tun0")
+            cleanup.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
