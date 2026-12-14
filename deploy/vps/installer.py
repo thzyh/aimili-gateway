@@ -631,6 +631,18 @@ def install_gateway(args: argparse.Namespace, origin: str, domain: str, slots: i
     checkpoint("gateway")
 
 
+def configure_journald_limits() -> None:
+    """限制 systemd-journald 磁盘占用，防止低配 10 GB VPS 长期运行被日志占满。"""
+    conf_dir = Path("/etc/systemd/journald.conf.d")
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    conf_path = conf_dir / "aimili-limit.conf"
+    content = "[Journal]\nSystemMaxUse=100M\nSystemKeepFree=500M\nMaxRetentionSec=7day\n"
+    if not conf_path.exists() or conf_path.read_text(encoding="utf-8") != content:
+        conf_path.write_text(content, encoding="utf-8")
+        os.chmod(conf_path, 0o644)
+        subprocess.run(["systemctl", "restart", "systemd-journald"], check=False)
+
+
 def firewall(slots: int, previous_source: str) -> None:
     say("正在设置受管防火墙规则……")
     mixed_ports = (31000, *range(30000, 30000+slots))
@@ -670,6 +682,7 @@ def main() -> int:
         backup_once(origin, slots)
         say(f"目标：{'域名 '+domain if domain else '公网 IP'}；普通出口位 {slots}；SOCKS5H 来源限制{'开启' if source else '关闭'}；已有数据将保留。")
         system_packages()
+        configure_journald_limits()
         creds = Path("/root/aimili-gateway/credentials.json")
         if not creds.exists():
             credentials = {"username":"agw_"+secrets.token_hex(4), "password":secrets.token_urlsafe(24)}

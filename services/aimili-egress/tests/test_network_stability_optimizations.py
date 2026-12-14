@@ -261,6 +261,40 @@ class NetworkStabilityOptimizationTests(unittest.TestCase):
                 manager.write_json(nodes_file, [{"id": "n1"}, {"id": "n2"}])
                 self.assertEqual(len(manager.read_nodes()), 2)
 
+    def test_openvpn_noise_filter_and_adaptive_collector_delay(self):
+        self.assertTrue(manager._is_noisy_openvpn_line(
+            "2026-12-14 01:33:02 VERIFY WARNING: depth=0, unable to get certificate CRL: CN=opengw.net",
+            route_nopull=True,
+        ))
+        self.assertTrue(manager._is_noisy_openvpn_line(
+            "2026-12-14 01:33:04 Options error: option 'dhcp-option' cannot be used in this context ([PUSH-OPTIONS])",
+            route_nopull=True,
+        ))
+        self.assertFalse(manager._is_noisy_openvpn_line(
+            "2026-12-14 01:33:07 Initialization Sequence Completed",
+            route_nopull=True,
+        ))
+        self.assertFalse(manager._is_noisy_openvpn_line(
+            "2026-12-14 01:33:07 AUTH: Received control message: AUTH_FAILED",
+            route_nopull=True,
+        ))
+
+        with mock.patch.object(manager, "active_openvpn_running", return_value=True), \
+             mock.patch.object(manager, "get_active_slots", return_value=[0, 1]), \
+             mock.patch.object(manager, "get_paused_slots", return_value=set()), \
+             mock.patch.object(manager, "slot_process_alive", return_value=True), \
+             mock.patch.object(manager, "TARGET_VALID_POOL_SIZE", 200):
+            # 有效候选池 >= 80 时自动放宽至 30 分钟
+            self.assertEqual(
+                manager.collector_retry_delay("Fetched 98 candidates. Tested 12 nodes. Valid pool: 95. Stop: batch_budget."),
+                manager.COLLECTOR_HEALTHY_POOL_RETRY_SECONDS,
+            )
+            # 有效候选池不足 80 时仍维持 10 分钟补池
+            self.assertEqual(
+                manager.collector_retry_delay("Fetched 98 candidates. Tested 12 nodes. Valid pool: 45. Stop: batch_budget."),
+                manager.COLLECTOR_BUSY_RETRY_SECONDS,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

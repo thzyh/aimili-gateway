@@ -159,6 +159,8 @@ EGRESS_IP_CHECK_URLS = tuple(
 COLLECTOR_INITIAL_DELAY_SECONDS = env_int("COLLECTOR_INITIAL_DELAY_SECONDS", 0, 0)
 COLLECTOR_FAILURE_BACKOFF_SECONDS = env_int("COLLECTOR_FAILURE_BACKOFF_SECONDS", 30, 30)
 COLLECTOR_BUSY_RETRY_SECONDS = env_int("COLLECTOR_BUSY_RETRY_SECONDS", 600, 30)
+COLLECTOR_HEALTHY_POOL_WATERMARK = env_int("COLLECTOR_HEALTHY_POOL_WATERMARK", 80, 10)
+COLLECTOR_HEALTHY_POOL_RETRY_SECONDS = env_int("COLLECTOR_HEALTHY_POOL_RETRY_SECONDS", 1800, 60)
 
 # ---- 多出口（住宅 IP 槽位）配置 ----
 # 每个槽位 = 一条独立 OpenVPN 隧道(tun{DEV_BASE+i}) + 独立策略路由表({TABLE_BASE+i}) + 独立本地代理端口({PORT_BASE+i})
@@ -2546,6 +2548,23 @@ def register_pushed_dns(device: str, line: str, *, owner: object | None = None) 
             proxy_server.clear_tun_dns_servers(device)
 
 
+def _is_noisy_openvpn_line(line: str, *, route_nopull: bool) -> bool:
+    """过滤 OpenVPN --verb 3 下的高频无害证书/选项噪声，避免刷爆 systemd-journal 与 JSON 日志。"""
+    lower = line.lower()
+    if (
+        "verify warning: depth=" in lower
+        or "verify ok: depth=" in lower
+        or "warning: experimental option --capath" in lower
+        or "warning: no server certificate verification method has been enabled" in lower
+    ):
+        return True
+    if route_nopull and "[push-options]" in lower and (
+        "option 'dhcp-option'" in lower or "option 'redirect-gateway'" in lower
+    ):
+        return True
+    return False
+
+
 def _openvpn_log_level(line: str, *, route_nopull: bool) -> str:
     """Classify OpenVPN output without treating rejected pushed routes as failures.
 
@@ -2632,9 +2651,10 @@ def run_openvpn_until_ready(config_file: str, keep_alive: bool, route_nopull: bo
                 lines.put(line_str)
             else:
                 if keep_alive and report_status:
-                    print(f"[OpenVPN] {line_str}", flush=True)
-                    level = _openvpn_log_level(line_str, route_nopull=route_nopull)
-                    log_to_json(level, "VPN", f"[OpenVPN] {line_str}")
+                    if not _is_noisy_openvpn_line(line_str, route_nopull=route_nopull):
+                        print(f"[OpenVPN] {line_str}", flush=True)
+                        level = _openvpn_log_level(line_str, route_nopull=route_nopull)
+                        log_to_json(level, "VPN", f"[OpenVPN] {line_str}")
         if not startup_done[0]:
             lines.put(None)
 
@@ -2660,7 +2680,7 @@ def run_openvpn_until_ready(config_file: str, keep_alive: bool, route_nopull: bo
         if line:
             tail.append(line)
             tail = tail[-50:]
-            if keep_alive and report_status:
+            if keep_alive and report_status and not _is_noisy_openvpn_line(line, route_nopull=route_nopull):
                 print(f"[OpenVPN] {line}", flush=True)
         lower = line.lower()
         if keep_alive and report_status:
@@ -2678,10 +2698,20 @@ def run_openvpn_until_ready(config_file: str, keep_alive: bool, route_nopull: bo
     else:
         message = f"OpenVPN timeout after {limit}s."
 
-    # Bulk write accumulated startup logs
-    for line_str in openvpn_logs:
-        level = _openvpn_log_level(line_str, route_nopull=route_nopull)
-        log_to_json(level, "VPN", f"[OpenVPN] {line_str}")
+    # 仅落盘关键日志：主连接跳过无害噪声行；静默探测/后台槽位仅记录错误或失败摘要，避免每天写入数万行冗余握手 JSON
+    if report_status:
+        for line_str in openvpn_logs:
+            if _is_noisy_openvpn_line(line_str, route_nopull=route_nopull):
+                continue
+            level = _openvpn_log_level(line_str, route_nopull=route_nopull)
+            log_to_json(level, "VPN", f"[OpenVPN] {line_str}")
+    elif not ok:
+        for line_str in tail[-5:]:
+            if _is_noisy_openvpn_line(line_str, route_nopull=route_nopull):
+                continue
+            level = _openvpn_log_level(line_str, route_nopull=route_nopull)
+            if level in ("ERROR", "WARNING"):
+                log_to_json(level, "VPN", f"[OpenVPN:{dev}] {line_str}")
 
     if not ok:
         err_code, diag_msg = vpn_utils.diagnose_openvpn_failure(tail)
@@ -3007,6 +3037,7 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
             route_nopull=True,
             timeout=12,
             dev=f"tun{index}",
+            report_status=False,
         )
     finally:
         if index is not None:
@@ -3365,6 +3396,7 @@ def _probe_one_node(node: dict[str, Any]) -> dict[str, Any]:
             route_nopull=True,
             timeout=12,
             dev=interface,
+            report_status=False,
         )
         if ok:
             test_route_table = TEST_ROUTE_TABLE_BASE + tun_index
@@ -9145,14 +9177,18 @@ def exit_slots_loop() -> None:
 
 def collector_retry_delay(result: str) -> int:
     # 启动尚未交付时，分批预算耗尽不能沿用平稳期的十分钟退避。
-    # 资源压力与操作冲突仍保留原退避，探测批次预算也保持不变。
-    if "Stop: batch_budget" in result:
-        missing = not active_openvpn_running() or any(
-            not slot_process_alive(slot)
-            for slot in get_active_slots() if slot not in get_paused_slots()
-        )
-        if missing:
-            return min(COLLECTOR_BUSY_RETRY_SECONDS, COLLECTOR_FAILURE_BACKOFF_SECONDS)
+    # 资源压力与操作冲突仍保留原退避；平稳期有效候选池已充裕时自适应拉长间隔，降低低配 VPS 无谓拨号与日志写入。
+    missing = not active_openvpn_running() or any(
+        not slot_process_alive(slot)
+        for slot in get_active_slots() if slot not in get_paused_slots()
+    )
+    if "Stop: batch_budget" in result and missing:
+        return min(COLLECTOR_BUSY_RETRY_SECONDS, COLLECTOR_FAILURE_BACKOFF_SECONDS)
+    if not missing and ("Stop: batch_budget" in result or "Stop: resource_pressure" in result):
+        match = re.search(r"Valid pool:\s*(\d+)", result)
+        watermark = min(COLLECTOR_HEALTHY_POOL_WATERMARK, TARGET_VALID_POOL_SIZE)
+        if match and int(match.group(1)) >= watermark:
+            return max(COLLECTOR_BUSY_RETRY_SECONDS, COLLECTOR_HEALTHY_POOL_RETRY_SECONDS)
     return COLLECTOR_BUSY_RETRY_SECONDS
 
 
@@ -9179,6 +9215,10 @@ def collector_loop() -> None:
         if res == "operation_busy" or "Stop: batch_budget" in res or "Stop: resource_pressure" in res:
             pool_resume_requested.clear()
             sleep_time = collector_retry_delay(res)
+            if sleep_time > COLLECTOR_BUSY_RETRY_SECONDS:
+                if pool_resume_requested.wait(sleep_time):
+                    pool_resume_requested.clear()
+                continue
         elif not active_openvpn_running() and not success:
             sleep_time = COLLECTOR_FAILURE_BACKOFF_SECONDS
         else:
