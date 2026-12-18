@@ -12,6 +12,7 @@ const summary = ref<SettingsSummaryPayload | null>(null)
 const capacity = ref<CapacityPayload | null>(null)
 const capacityPool = ref(0)
 const capacitySlots = ref(0)
+const capacityMainEnabled = ref(true)
 const capacitySaving = ref(false)
 const policy = ref<MixedSourcePolicyPayload | null>(null)
 const enabled = ref(false)
@@ -51,6 +52,7 @@ onMounted(async () => {
     if (loadedCapacity) {
       capacityPool.value = loadedCapacity.candidatePoolCapacity || loadedCapacity.maxValidNodeCount
       capacitySlots.value = loadedCapacity.regularExitSlots
+      capacityMainEnabled.value = loadedCapacity.mainEnabled !== false
     }
     policy.value = loadedPolicy
     enabled.value = loadedPolicy.enabled
@@ -70,9 +72,11 @@ async function refreshCapacity(): Promise<void> {
     const updated = await apiFetch<CapacityPayload>('/api/v1/settings/capacity')
     const preservePool = capacityPool.value !== (capacity.value.candidatePoolCapacity || capacity.value.maxValidNodeCount)
     const preserveSlots = capacitySlots.value !== capacity.value.regularExitSlots
+    const preserveMain = capacityMainEnabled.value !== (capacity.value.mainEnabled !== false)
     capacity.value = updated
     if (!preservePool) capacityPool.value = updated.candidatePoolCapacity || updated.maxValidNodeCount
     if (!preserveSlots) capacitySlots.value = updated.regularExitSlots
+    if (!preserveMain) capacityMainEnabled.value = updated.mainEnabled !== false
   } catch { /* 下次轮询重试；保留当前编辑内容 */ }
 }
 
@@ -85,12 +89,15 @@ async function saveCapacity(): Promise<void> {
       body: JSON.stringify({
         candidatePoolCapacity: Number(capacityPool.value),
         regularExitSlots: Number(capacitySlots.value),
+        mainEnabled: capacityMainEnabled.value,
       }),
     })
     capacity.value = updated
     capacityPool.value = updated.candidatePoolCapacity || updated.maxValidNodeCount
     capacitySlots.value = updated.regularExitSlots
-    notice.value = makeNotice('success', '运行容量已保存', `已配置 ${updated.regularExitSlots} 个普通出口位，其中 ${updated.readyRegularExitSlots} 个已就绪；其余出口需要通过真实出网检测后才能使用。`)
+    capacityMainEnabled.value = updated.mainEnabled !== false
+    const mainHint = updated.mainEnabled === false ? '主连接已关闭（已释放主隧道及主热备）' : '主连接已启用'
+    notice.value = makeNotice('success', '运行容量已保存', `已配置 ${updated.regularExitSlots} 个普通出口位（${updated.readyRegularExitSlots} 个已就绪），${mainHint}。`)
   } catch (error) {
     notice.value = makeNotice('error', '运行容量更新失败', messageFor(error, '请求未应用，当前运行状态保持不变'))
   } finally {
@@ -434,13 +441,20 @@ function messageFor(error: unknown, fallback: string): string {
         <div class="capacity-content"><div class="capacity-overview">
         <div class="capacity-legacy"><strong>{{ summary?.onlineCount ?? 0 }} / {{ summary?.maxOnline ?? 0 }}</strong><span>在线逻辑出口</span></div>
         <div v-if="capacity" class="capacity-value"><strong>{{ capacity.currentValidNodeCount }} / {{ capacity.candidatePoolCapacity || capacity.maxValidNodeCount }}</strong><span>当前候选节点 / 候选池容量</span></div>
-        <dl v-if="capacity"><div><dt>出口数量</dt><dd>{{ capacity.regularExitSlots }} + 主 1</dd></div><div><dt>普通出口已就绪</dt><dd>{{ capacity.readyRegularExitSlots }} / {{ capacity.regularExitSlots }}</dd></div><div><dt>自动最大出口</dt><dd>{{ capacity.regularExitSlotsMax }} + 主 1</dd></div><div><dt>VPS 内存可用</dt><dd>{{ Math.round(capacity.limits.memoryAvailableBytes / 1048576) }} MiB</dd></div></dl>
+        <dl v-if="capacity"><div><dt>出口数量</dt><dd>{{ capacity.regularExitSlots }}{{ capacity.mainEnabled === false ? '（主连接已关闭）' : ' + 主 1' }}</dd></div><div><dt>普通出口已就绪</dt><dd>{{ capacity.readyRegularExitSlots }} / {{ capacity.regularExitSlots }}</dd></div><div><dt>自动最大出口</dt><dd>{{ capacity.regularExitSlotsMax }}{{ capacity.mainEnabled === false ? '' : ' + 主 1' }}</dd></div><div><dt>VPS 内存可用</dt><dd>{{ Math.round(capacity.limits.memoryAvailableBytes / 1048576) }} MiB</dd></div></dl>
         <button v-if="capacity" class="secondary" type="button" :disabled="capacitySaving" @click="refreshCapacity">刷新资源上限</button>
         <p v-else class="capacity-help">当前版本尚未提供动态容量接口。升级整套服务后可在这里调整。</p>
         </div><div class="capacity-controls">
         <form v-if="capacity" data-capacity-form class="capacity-form" @submit.prevent="saveCapacity">
+          <div class="capacity-toggle-row">
+            <div class="capacity-toggle-meta">
+              <strong>启用主连接（8443）</strong>
+              <small>关闭后将停止主连接与对应热备共 2 条隧道，并从节点池和订阅中移除；低配 512 MiB VPS 可借此节省内存，随时可重新开启。</small>
+            </div>
+            <label class="switch"><input v-model="capacityMainEnabled" data-capacity-main-toggle type="checkbox"><span aria-hidden="true" /><b>{{ capacityMainEnabled ? '已启用' : '已关闭' }}</b></label>
+          </div>
           <label class="field">候选池容量<input v-model.number="capacityPool" data-capacity-pool type="number" min="16" :max="Math.max(capacity.candidatePoolCapacity || capacity.maxValidNodeCount, capacity.limits.emergencyValidNodesMax)" step="1"><small>容量不等于实际节点数；逐批检测补充，资源紧张时暂停新增拨号，保留现有代理。降低容量会在维护时清理超额普通候选。</small></label>
-          <label class="field">普通出口位<input v-model.number="capacitySlots" data-capacity-slots type="number" min="1" :max="capacity.regularExitSlotsMax" step="1"><small>当前 {{ capacitySlots }} 个普通出口位，另加主连接；降低数量不会删除已存在的 Gateway 组。</small></label>
+          <label class="field">普通出口位<input v-model.number="capacitySlots" data-capacity-slots type="number" min="1" :max="capacity.regularExitSlotsMax" step="1"><small>当前 {{ capacitySlots }} 个普通出口位{{ capacityMainEnabled ? '，另加主连接' : '（主连接已关闭）' }}；降低数量不会删除已存在的 Gateway 组。</small></label>
           <button :disabled="capacitySaving" type="submit">{{ capacitySaving ? '正在应用' : '保存运行容量' }}</button>
         </form>
         <p v-if="capacity" class="capacity-help">候选池容量只限制缓存节点数量；扩容上限根据可用内存动态计算。每轮串行探测最多 32 个、启动预算 120 秒；预算结束或资源紧张时稍后续检，不增加出口数量。</p>
@@ -477,6 +491,10 @@ function messageFor(error: unknown, fallback: string): string {
 .capacity-legacy{display:grid;gap:3px;padding:12px 0}.capacity-legacy strong{font-size:24px;line-height:1.2}.capacity-legacy span{font-size:12px;color:var(--muted-text)}
 .capacity-value{margin:10px 0 18px}
 .capacity-form{margin-top:0}
+.capacity-toggle-row{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;padding:12px;border:1px solid var(--border);border-radius:10px;background:var(--subtle)}
+.capacity-toggle-meta{display:grid;gap:4px;min-width:0}
+.capacity-toggle-meta strong{font-size:13px}
+.capacity-toggle-meta small{color:var(--muted-text);font-size:12px;line-height:1.5}
 .capacity-controls{min-width:0}
 @media(max-width:820px){.capacity-content{grid-template-columns:1fr;gap:20px}.capacity-overview{padding:0 0 20px;border-right:0;border-bottom:1px solid var(--border-soft)}}
 @media(max-width:1250px){.capacity-content{grid-template-columns:1fr;gap:20px}.capacity-overview{padding:0 0 20px;border-right:0;border-bottom:1px solid var(--border-soft)}}

@@ -181,18 +181,23 @@ class ControlHandler(BaseHTTPRequestHandler):
             self._manager_result(self.server.manager.capacity_snapshot())
             return
         if self.command == "PUT" and path == f"{API_PREFIX}/capacity":
-            payload = self._read_object({"candidatePoolCapacity", "targetValidNodeCount", "maxValidNodeCount", "regularExitSlots"})
+            payload = self._read_object({"candidatePoolCapacity", "targetValidNodeCount", "maxValidNodeCount", "regularExitSlots", "mainEnabled"})
             if "candidatePoolCapacity" in payload and any(
                 key in payload and payload[key] != payload["candidatePoolCapacity"]
                 for key in ("targetValidNodeCount", "maxValidNodeCount")
             ):
                 self._manager_result({"ok": False, "error_code": "invalid_capacity"})
                 return
+            if "mainEnabled" in payload and not isinstance(payload["mainEnabled"], bool):
+                self._manager_result({"ok": False, "error_code": "invalid_capacity"})
+                return
+            kwargs = {"main_enabled": payload["mainEnabled"]} if "mainEnabled" in payload else {}
             self._manager_result(
                 self.server.manager.update_capacity(
                     payload.get("targetValidNodeCount"),
                     payload.get("candidatePoolCapacity", payload.get("maxValidNodeCount")),
                     payload.get("regularExitSlots"),
+                    **kwargs,
                 )
             )
             return

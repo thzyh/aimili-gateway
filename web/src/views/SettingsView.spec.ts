@@ -327,9 +327,35 @@ it('shows live capacity limits and saves only the selected values', async () => 
   await wrapper.get('[data-capacity-form]').trigger('submit')
   await flushPromises()
   expect(mocks.apiFetch).toHaveBeenCalledWith('/api/v1/settings/capacity', {
-    method: 'PUT', body: JSON.stringify({ candidatePoolCapacity: 100, regularExitSlots: 5 }),
+    method: 'PUT', body: JSON.stringify({ candidatePoolCapacity: 100, regularExitSlots: 5, mainEnabled: true }),
   })
-  expect(wrapper.text()).toContain('其中 4 个已就绪')
+  expect(wrapper.text()).toContain('4 个已就绪')
+  wrapper.unmount()
+})
+
+it('allows disabling main connection in capacity settings', async () => {
+  const capacity = {
+    candidatePoolCapacity: 200, targetValidNodeCount: 200, maxValidNodeCount: 200, currentValidNodeCount: 42,
+    regularExitSlots: 3, readyRegularExitSlots: 3, regularExitSlotsMax: 4, mainEnabled: true, logicalExits: 4,
+    limits: { regularExitSlotsMax: 4, targetValidNodesMax: 200, emergencyValidNodesMax: 200, memoryTotalBytes: 512_000_000, memoryAvailableBytes: 220_000_000, cpuCount: 1, load1: 0.2, sampledAt: 1 }, autoManaged: true,
+  }
+  mocks.apiFetch.mockImplementation((path: string, options?: { method?: string }) => {
+    if (path === '/api/v1/settings/summary') return Promise.resolve({ accountSyncStatus: 'synced', candidateCount: 42, onlineCount: 3, maxOnline: 3 })
+    if (path === '/api/v1/settings/mixed-source-policy') return Promise.resolve({ enabled: false, cidrs: [], applyStatus: 'applied' })
+    if (path === '/api/v1/settings/capacity' && options?.method === 'PUT') return Promise.resolve({ ...capacity, candidatePoolCapacity: 72, targetValidNodeCount: 72, maxValidNodeCount: 72, mainEnabled: false, logicalExits: 3 })
+    if (path === '/api/v1/settings/capacity') return Promise.resolve(capacity)
+    return Promise.resolve(undefined)
+  })
+  const wrapper = mount(SettingsView)
+  await flushPromises()
+  await wrapper.get('[data-capacity-main-toggle]').setValue(false)
+  await wrapper.get('[data-capacity-pool]').setValue('72')
+  await wrapper.get('[data-capacity-form]').trigger('submit')
+  await flushPromises()
+  expect(mocks.apiFetch).toHaveBeenCalledWith('/api/v1/settings/capacity', {
+    method: 'PUT', body: JSON.stringify({ candidatePoolCapacity: 72, regularExitSlots: 3, mainEnabled: false }),
+  })
+  expect(wrapper.text()).toContain('主连接已关闭')
   wrapper.unmount()
 })
 

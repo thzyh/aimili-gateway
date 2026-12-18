@@ -513,6 +513,10 @@ def refresh_capacity_limits() -> capacity.CapacityLimits:
     return limits
 
 
+def main_connection_enabled() -> bool:
+    return bool(load_ui_config().get("connection_enabled", True))
+
+
 def capacity_snapshot() -> dict[str, Any]:
     limits = refresh_capacity_limits()
     with _capacity_lock:
@@ -521,6 +525,7 @@ def capacity_snapshot() -> dict[str, Any]:
             "maxValidNodeCount": MAX_VALID_POOL_SIZE,
         }
     slots = get_exit_slot_config()
+    main_enabled = main_connection_enabled()
     with exit_slots_lock:
         ready_slots = sum(
             bool(exit_slots.get(slot, {}).get("egress_ok"))
@@ -537,7 +542,8 @@ def capacity_snapshot() -> dict[str, Any]:
         "regularExitSlots": len(slots.get("active", [])),
         "readyRegularExitSlots": ready_slots,
         "regularExitSlotsMax": limits.regular_exit_slots_max,
-        "logicalExits": len(slots.get("active", [])) + 1,
+        "mainEnabled": main_enabled,
+        "logicalExits": len(slots.get("active", [])) + (1 if main_enabled else 0),
         "limits": limits.as_dict(),
         "autoManaged": True,
     }
@@ -558,13 +564,15 @@ def _recovery_settings() -> dict[str, Any]:
 def recovery_settings_snapshot() -> dict[str, Any]:
     values = _recovery_settings()
     active = standby_slot_indices()
+    main_enabled = main_connection_enabled()
+    active_targets = recovery_policy.targets(active, include_main=main_enabled)
     limits = _capacity_limits()
     return {
         "settings": values,
         "bounds": {key: list(value) for key, value in recovery_policy.BOUNDS.items()},
-        "activeTargets": recovery_policy.targets(active),
-        "activeTargetCount": len(active) + 1,
-        "standbyTargetCount": len(active) + 1,
+        "activeTargets": active_targets,
+        "activeTargetCount": len(active_targets),
+        "standbyTargetCount": len(active_targets),
         "regularExitSlotsMax": limits.regular_exit_slots_max,
         "autoManaged": True,
         "ipQualityStatus": "not_implemented",
@@ -602,11 +610,94 @@ def _slot_expansion_ready(new_slots: int) -> bool:
     return True
 
 
-def update_capacity(target: Any = None, emergency: Any = None, regular_slots: Any = None) -> dict[str, Any]:
-    """原子更新容量目标；上限由当前 VPS 资源自动计算，不能人为突破。"""
+def _apply_main_connection_enabled(enabled: bool) -> dict[str, Any]:
+    global last_active_ping_time, last_active_latency, main_egress_fail_count, is_connecting
+    desired = bool(enabled)
+    current = main_connection_enabled()
+    if desired == current:
+        return {"ok": True, "changed": False}
+    if not desired:
+        if not _acquire_runtime_mutation(allow_main_repair=True):
+            return {"ok": False, "error_code": "operation_busy"}
+        try:
+            ui_cfg = load_ui_config()
+            ui_cfg["connection_enabled"] = False
+            try:
+                _write_ui_config_atomic(ui_cfg)
+            except OSError:
+                return {"ok": False, "error_code": "capacity_storage_failed"}
+            stop_active_openvpn()
+            with lock:
+                nodes = read_nodes()
+                for item in nodes:
+                    item["active"] = False
+                write_json(NODES_FILE, sort_all_nodes(nodes))
+            egress_repair_store.clear("main")
+            main_egress_fail_count = 0
+            last_active_ping_time = 0.0
+            last_active_latency = 0
+            is_connecting = False
+            set_state(
+                active_openvpn_node_id="",
+                proxy_ok=False,
+                proxy_ip="",
+                proxy_latency_ms=0,
+                proxy_error="",
+                is_connecting=False,
+                last_check_message="主连接已在高级设置中关闭",
+                active_node_latency="已关闭",
+            )
+            standby_lock = standby_operation_lock(0)
+            with standby_lock:
+                tear_down_dedicated_standby(0)
+                egress_repair_store.clear("standby:0")
+                dedicated_standby_fail_counts[0] = 0
+                write_dedicated_standby_state()
+            recovery_event("main", "main_disabled")
+            log_to_json("INFO", "Main", "主连接及主连接专属热备已在高级设置中关闭，释放 2 条 OpenVPN 隧道")
+            return {"ok": True, "changed": True}
+        finally:
+            _release_runtime_mutation()
+
+    ui_cfg = load_ui_config()
+    ui_cfg["connection_enabled"] = True
+    try:
+        _write_ui_config_atomic(ui_cfg)
+    except OSError:
+        return {"ok": False, "error_code": "capacity_storage_failed"}
+    egress_repair_store.clear("main")
+    egress_repair_store.clear("standby:0")
+    main_egress_fail_count = 0
+    dedicated_standby_fail_counts[0] = 0
+    set_state(last_check_message="主连接已重新启用，正在准备隧道...")
+    recovery_event("main", "main_enabled")
+    log_to_json("INFO", "Main", "主连接已在高级设置中重新启用，将在后台建立主隧道与专属热备")
+    def _rebootstrap_main() -> None:
+        try:
+            bootstrap_main_connection()
+        except Exception as exc:
+            log_to_json("WARNING", "Main", f"重新启用主连接初始化异常: {exc}")
+        try:
+            maintain_dedicated_standbys_once()
+        except Exception as exc:
+            log_to_json("WARNING", "Recovery", f"重新启用主连接后维护热备异常: {exc}")
+    threading.Thread(target=_rebootstrap_main, name="main-reenable", daemon=True).start()
+    return {"ok": True, "changed": True}
+
+
+def update_capacity(
+    target: Any = None,
+    emergency: Any = None,
+    regular_slots: Any = None,
+    main_enabled: Any = None,
+) -> dict[str, Any]:
+    """原子更新容量目标与主连接开关；上限由当前 VPS 资源自动计算，不能人为突破。"""
     global TARGET_VALID_POOL_SIZE, TARGET_VALID_NODES, MAX_VALID_POOL_SIZE
     limits = refresh_capacity_limits()
     current_slots = _active_regular_slot_count()
+    current_main_enabled = main_connection_enabled()
+    if main_enabled is not None and not isinstance(main_enabled, bool):
+        return {"ok": False, "error_code": "invalid_capacity"}
     try:
         requested_slots = current_slots if regular_slots is None else int(regular_slots)
         requested_target = requested_emergency = int(
@@ -648,8 +739,25 @@ def update_capacity(target: Any = None, emergency: Any = None, regular_slots: An
         TARGET_VALID_POOL_SIZE = requested_target
         TARGET_VALID_NODES = requested_target
         MAX_VALID_POOL_SIZE = requested_emergency
+    if main_enabled is not None and main_enabled != current_main_enabled:
+        main_result = _apply_main_connection_enabled(main_enabled)
+        if not main_result.get("ok"):
+            with _capacity_lock:
+                _capacity_settings.clear()
+                _capacity_settings.update(previous)
+                TARGET_VALID_POOL_SIZE = old_target
+                TARGET_VALID_NODES = old_target
+                MAX_VALID_POOL_SIZE = old_target
+                try:
+                    write_json(CAPACITY_FILE, previous or {"candidatePoolCapacity": old_target})
+                except OSError:
+                    pass
+            if requested_slots != current_slots:
+                set_exit_slot_config(count=current_slots)
+            return main_result
     if requested_slots != current_slots:
         threading.Thread(target=supervise_exit_slots_once, daemon=True).start()
+        threading.Thread(target=maintain_dedicated_standbys_once, daemon=True).start()
     if requested_target > old_target:
         schedule_valid_pool_replenishment("高级设置更新有效节点目标")
     return capacity_snapshot()
@@ -1091,6 +1199,22 @@ def get_state() -> dict[str, Any]:
 def safe_main_status() -> dict[str, Any]:
     """Return the non-secret main egress status for Gateway."""
     state = get_state()
+    enabled = main_connection_enabled()
+    if not enabled:
+        return {
+            "enabled": False,
+            "candidate_id": "",
+            "country": "",
+            "country_name": "",
+            "proxy_type": "",
+            "exit_ip": "",
+            "port": int(state.get("proxy_port") or LOCAL_PROXY_PORT),
+            "egress_ok": False,
+            "active": False,
+            "repair_status": "",
+            "auto_repair_attempted": False,
+            "last_error_code": "",
+        }
     # The state file is durable UI metadata, while the process object is the
     # source of truth for a live main tunnel.  A failed reconnect can leave the
     # previous ``proxy_ok`` value in state.json for a short time; exposing that
@@ -1116,6 +1240,7 @@ def safe_main_status() -> dict[str, Any]:
         ),
     }
     return {
+        "enabled": True,
         "candidate_id": active_id,
         "country": str(active.get("country_short") or active.get("country") or "").upper() if active else "",
         "country_name": str(active.get("country") or "") if active else "",
@@ -4772,7 +4897,7 @@ def maintain_valid_nodes(
     # Candidate-pool maintenance is background work. Keep a live main
     # connection out of the UI's "processing" state; only a real recovery
     # dial should set this flag.
-    is_connecting = not active_openvpn_running()
+    is_connecting = main_connection_enabled() and not active_openvpn_running()
     maintenance_scan_active.set()
     with country_refresh_lock:
         all_refresh_started_at = (
@@ -5182,8 +5307,9 @@ last_dedicated_standby_heartbeat = 0.0
 
 
 def standby_target_indices() -> list[int]:
-    """Stable standby IDs: 0 is main, slot N is N+1."""
-    return [0] + [slot + 1 for slot in get_active_slots() if slot < MAX_EXIT_SLOTS]
+    """Stable standby IDs: 0 is main (when enabled), slot N is N+1."""
+    prefix = [0] if main_connection_enabled() else []
+    return prefix + [slot + 1 for slot in get_active_slots() if slot < MAX_EXIT_SLOTS]
 
 
 def standby_operation_lock(index: int) -> threading.RLock:
@@ -5655,7 +5781,7 @@ def standby_slot_indices() -> list[int]:
 
 
 def dedicated_standby_config_snapshot() -> list[dict[str, Any]]:
-    return recovery_policy.targets(standby_slot_indices())
+    return recovery_policy.targets(standby_slot_indices(), include_main=main_connection_enabled())
 
 
 def set_dedicated_standby_config(rows: Any) -> dict[str, Any]:
@@ -6788,7 +6914,7 @@ def dedicated_standby_snapshot() -> list[dict[str, Any]]:
         process = runtime.get("process")
         alive = process is not None and process.poll() is None
         repair = egress_repair_store.get(f"standby:{index}")
-        if not config["target"]:
+        if not config["target"] or not _standby_enabled(config):
             status = "disabled"
         elif repair.get("status") == "manual_required":
             status = "waiting_manual"
@@ -9219,7 +9345,7 @@ def collector_loop() -> None:
                 if pool_resume_requested.wait(sleep_time):
                     pool_resume_requested.clear()
                 continue
-        elif not active_openvpn_running() and not success:
+        elif main_connection_enabled() and not active_openvpn_running() and not success:
             sleep_time = COLLECTOR_FAILURE_BACKOFF_SECONDS
         else:
             if pool_resume_requested.wait(CHECK_INTERVAL_SECONDS):
@@ -12780,7 +12906,8 @@ def check_proxy_health() -> dict[str, Any]:
         return {"ok": False, "error": f"出口连接测试异常: {e}"}
 
 def main_health_check_deferred() -> bool:
-    return (main_connection_in_progress.is_set()
+    return (not main_connection_enabled()
+            or main_connection_in_progress.is_set()
             or not main_assignment_coordinator.background_mutation_allowed()
             or (is_connecting and not maintenance_scan_active.is_set()))
 

@@ -114,12 +114,13 @@ func (s *server) handleUpdateCapacity(response http.ResponseWriter, request *htt
 		return
 	}
 	var input struct {
-		CandidatePoolCapacity *int `json:"candidatePoolCapacity"`
-		TargetValidNodeCount  *int `json:"targetValidNodeCount"`
-		MaxValidNodeCount     *int `json:"maxValidNodeCount"`
-		RegularExitSlots      *int `json:"regularExitSlots"`
+		CandidatePoolCapacity *int  `json:"candidatePoolCapacity"`
+		TargetValidNodeCount  *int  `json:"targetValidNodeCount"`
+		MaxValidNodeCount     *int  `json:"maxValidNodeCount"`
+		RegularExitSlots      *int  `json:"regularExitSlots"`
+		MainEnabled           *bool `json:"mainEnabled"`
 	}
-	if decodeJSON(request, &input) != nil || input.CandidatePoolCapacity == nil && input.TargetValidNodeCount == nil && input.MaxValidNodeCount == nil && input.RegularExitSlots == nil {
+	if decodeJSON(request, &input) != nil || (input.CandidatePoolCapacity == nil && input.TargetValidNodeCount == nil && input.MaxValidNodeCount == nil && input.RegularExitSlots == nil && input.MainEnabled == nil) {
 		writeAPIError(response, http.StatusBadRequest, "invalid_request")
 		return
 	}
@@ -138,6 +139,7 @@ func (s *server) handleUpdateCapacity(response http.ResponseWriter, request *htt
 		TargetValidNodeCount:  input.TargetValidNodeCount,
 		MaxValidNodeCount:     input.MaxValidNodeCount,
 		RegularExitSlots:      input.RegularExitSlots,
+		MainEnabled:           input.MainEnabled,
 	})
 	writeMaintenanceResult(response, result, err)
 }

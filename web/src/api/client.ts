@@ -61,7 +61,7 @@ export interface CapacityLimitsPayload {
 }
 export interface CapacityPayload {
   candidatePoolCapacity?: number; targetValidNodeCount: number; maxValidNodeCount: number; currentValidNodeCount: number
-  regularExitSlots: number; readyRegularExitSlots: number; regularExitSlotsMax: number; logicalExits: number
+  regularExitSlots: number; readyRegularExitSlots: number; regularExitSlotsMax: number; mainEnabled?: boolean; logicalExits: number
   limits: CapacityLimitsPayload; autoManaged: boolean
 }
 export interface MixedSourcePolicyPayload { enabled: boolean; cidrs: string[]; applyStatus: MixedPolicyApplyStatus }

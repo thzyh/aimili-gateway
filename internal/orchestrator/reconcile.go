@@ -400,7 +400,8 @@ func (o *Orchestrator) Pool(ctx context.Context) ([]domain.ProxyGroup, error) {
 	if source, ok := o.store.(mainEgressStore); ok {
 		storedMain, storedMainErr = source.GetMainEgress(ctx)
 	}
-	if (mainErr == nil && (main.Active || main.RepairStatus == "manual_required")) || (storedMainErr == nil && storedMain.Enabled) {
+	mainDisabled := mainErr == nil && main.Enabled != nil && !*main.Enabled
+	if !mainDisabled && ((mainErr == nil && (main.Active || main.RepairStatus == "manual_required")) || (storedMainErr == nil && storedMain.Enabled)) {
 		proxyType := storedMain.ProxyType
 		country, countryName := storedMain.CountryCode, storedMain.CountryName
 		candidateID, exitIP := storedMain.CandidateID, storedMain.ExitIP

@@ -227,6 +227,29 @@ func (service *Service) UpdateCapacity(ctx context.Context, update aimili.Capaci
 			go service.reconcileExpandedCapacity(result.RegularExitSlots)
 		}
 	}
+	if update.MainEnabled != nil {
+		if mainSetter, ok := service.groups.(interface {
+			SetMainEnabled(context.Context, bool) error
+		}); ok {
+			if err := mainSetter.SetMainEnabled(ctx, *update.MainEnabled); err != nil {
+				return CapacitySummary{}, &Error{Code: "capacity_update_failed"}
+			}
+		}
+		if *update.MainEnabled && service.reconcile != nil {
+			go func() {
+				timer := time.NewTimer(5 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-service.lifetime.Done():
+					return
+				case <-timer.C:
+				}
+				reconcileCtx, cancel := context.WithTimeout(service.lifetime, service.pollTimeout)
+				defer cancel()
+				service.reconcile(reconcileCtx)
+			}()
+		}
+	}
 	return result, nil
 }
 

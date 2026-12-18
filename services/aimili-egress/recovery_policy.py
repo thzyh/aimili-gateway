@@ -45,11 +45,11 @@ def validate(values: dict) -> dict:
     return normalized
 
 
-def targets(slots: list[int]) -> list[dict]:
+def targets(slots: list[int], include_main: bool = True) -> list[dict]:
     # 稳定编号：删除中间出口不会把后面的备用移绑到别的目标。
-    return [dict(index=0, target='main', countries=[])] + [
-        dict(index=i + 1, target=f'slot:{i}', countries=[]) for i in sorted(set(slots))
-    ]
+    items = [dict(index=0, target='main', countries=[])] if include_main else []
+    items.extend(dict(index=i + 1, target=f'slot:{i}', countries=[]) for i in sorted(set(slots)))
+    return items
 
 
 def residential(node: dict) -> bool:

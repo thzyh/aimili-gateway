@@ -51,16 +51,22 @@ type Capacity struct {
 	RegularExitSlots      int            `json:"regularExitSlots"`
 	ReadyRegularExitSlots int            `json:"readyRegularExitSlots"`
 	RegularExitSlotsMax   int            `json:"regularExitSlotsMax"`
+	MainEnabled           *bool          `json:"mainEnabled,omitempty"`
 	LogicalExits          int            `json:"logicalExits"`
 	Limits                CapacityLimits `json:"limits"`
 	AutoManaged           bool           `json:"autoManaged"`
 }
 
+func (c Capacity) IsMainEnabled() bool {
+	return c.MainEnabled == nil || *c.MainEnabled
+}
+
 type CapacityUpdate struct {
-	CandidatePoolCapacity *int `json:"candidatePoolCapacity,omitempty"`
-	TargetValidNodeCount  *int `json:"targetValidNodeCount,omitempty"`
-	MaxValidNodeCount     *int `json:"maxValidNodeCount,omitempty"`
-	RegularExitSlots      *int `json:"regularExitSlots,omitempty"`
+	CandidatePoolCapacity *int  `json:"candidatePoolCapacity,omitempty"`
+	TargetValidNodeCount  *int  `json:"targetValidNodeCount,omitempty"`
+	MaxValidNodeCount     *int  `json:"maxValidNodeCount,omitempty"`
+	RegularExitSlots      *int  `json:"regularExitSlots,omitempty"`
+	MainEnabled           *bool `json:"mainEnabled,omitempty"`
 }
 
 type Candidate struct {
@@ -211,9 +217,10 @@ type DedicatedStandbyConfig struct {
 }
 
 type MainStatus struct {
-	CandidateID         string `json:"candidate_id"`
-	Country             string `json:"country"`
-	CountryName         string `json:"country_name"`
+	Enabled             *bool    `json:"enabled,omitempty"`
+	CandidateID         string   `json:"candidate_id"`
+	Country             string   `json:"country"`
+	CountryName         string   `json:"country_name"`
 	ProxyType           string   `json:"proxy_type"`
 	IPQuality           string   `json:"ip_quality,omitempty"`
 	QualityScore        float64  `json:"quality_score,omitempty"`

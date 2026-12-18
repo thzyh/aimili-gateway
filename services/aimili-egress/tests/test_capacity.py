@@ -127,6 +127,48 @@ class CapacityTests(unittest.TestCase):
         limits = capacity.limits_for(facts, 2)
         self.assertEqual(capacity.clamp_settings(999, 1, limits), (limits.target_valid_nodes_max, limits.target_valid_nodes_max))
 
+    def test_disabling_main_connection_tears_down_main_and_standby_zero(self):
+        facts = capacity.HostFacts(458 * 1024 * 1024, 210 * 1024 * 1024, 1, 0.2)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ui_cfg = {"connection_enabled": True, "exit_slot_active": [0, 1, 2]}
+            def _load_cfg():
+                return dict(ui_cfg)
+            def _save_cfg(cfg):
+                ui_cfg.clear()
+                ui_cfg.update(cfg)
+            with mock.patch.object(manager, "DATA_DIR", root), \
+                mock.patch.object(manager, "CAPACITY_FILE", root / "capacity.json"), \
+                mock.patch.object(manager, "NODES_FILE", root / "nodes.json"), \
+                mock.patch.object(manager, "load_ui_config", side_effect=_load_cfg), \
+                mock.patch.object(manager, "_write_ui_config_atomic", side_effect=_save_cfg), \
+                mock.patch.object(manager, "refresh_capacity_limits", return_value=capacity.limits_for(facts, 3)), \
+                mock.patch.object(manager, "_active_regular_slot_count", return_value=3), \
+                mock.patch.object(manager, "get_exit_slot_config", return_value={"active": [0, 1, 2], "paused": []}), \
+                mock.patch.object(manager, "get_active_slots", return_value=[0, 1, 2]), \
+                mock.patch.object(manager, "get_paused_slots", return_value=set()), \
+                mock.patch.object(manager, "stop_active_openvpn") as stop_main, \
+                mock.patch.object(manager, "tear_down_dedicated_standby") as tear_standby, \
+                mock.patch.object(manager, "write_dedicated_standby_state"), \
+                mock.patch.object(manager, "set_state"), \
+                mock.patch.object(manager, "read_nodes", return_value=[]), \
+                mock.patch.object(manager, "_capacity_settings", {}), \
+                mock.patch.object(manager, "TARGET_VALID_POOL_SIZE", 200), \
+                mock.patch.object(manager, "TARGET_VALID_NODES", 200), \
+                mock.patch.object(manager, "MAX_VALID_POOL_SIZE", 200):
+                result = manager.update_capacity(emergency=72, regular_slots=3, main_enabled=False)
+                self.assertFalse(result["mainEnabled"])
+                self.assertEqual(result["logicalExits"], 3)
+                self.assertEqual(result["candidatePoolCapacity"], 72)
+                self.assertEqual(manager.standby_target_indices(), [1, 2, 3])
+                self.assertEqual([row["index"] for row in manager.dedicated_standby_config_snapshot()], [1, 2, 3])
+                self.assertTrue(manager.main_health_check_deferred())
+                main_status = manager.safe_main_status()
+                self.assertFalse(main_status["enabled"])
+                self.assertFalse(main_status["active"])
+                stop_main.assert_called_once()
+                tear_standby.assert_called_once_with(0)
+
 
 if __name__ == "__main__":
     unittest.main()

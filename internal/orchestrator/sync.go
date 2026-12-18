@@ -130,40 +130,58 @@ func (o *Orchestrator) SyncRuntimeOnce(ctx context.Context) (changed bool) {
 	defer mutationUnlock()
 	now := o.config.Now().UTC()
 
-	// 1. 核对主连接是否已由后台热备晋升导致身份漂移
+	// 1. 核对主连接启停状态及是否已由后台热备晋升导致身份漂移
 	if mainStore, ok := o.store.(mainEgressStore); ok {
-		if status, err := o.aimili.MainStatus(ctx); err == nil && status.Active && status.EgressOK && net.ParseIP(strings.TrimSpace(status.ExitIP)) != nil {
-			if stored, getErr := mainStore.GetMainEgress(ctx); getErr == nil && stored.Enabled {
-				country := strings.ToUpper(strings.TrimSpace(status.Country))
-				if len(country) != 2 {
-					country = stored.CountryCode
-				}
-				countryName := strings.TrimSpace(status.CountryName)
-				if countryName == "" {
-					countryName = stored.CountryName
-				}
-				proxyType := domain.ProxyType(strings.ToLower(strings.TrimSpace(status.ProxyType)))
-				if !proxyType.Valid() {
-					proxyType = stored.ProxyType
-				}
-				candidateID := strings.TrimSpace(status.CandidateID)
-				if candidateID == "" {
-					candidateID = stored.CandidateID
-				}
-				if stored.CandidateID != candidateID || stored.ExitIP != strings.TrimSpace(status.ExitIP) || stored.CountryCode != country || stored.CountryName != countryName {
-					stored.CandidateID = candidateID
-					stored.ExitIP = strings.TrimSpace(status.ExitIP)
-					stored.CountryCode = country
-					stored.CountryName = countryName
-					stored.ProxyType = proxyType
-					stored.LastCheckedAt = now
-					stored.UpdatedAt = now
+		if status, err := o.aimili.MainStatus(ctx); err == nil {
+			if status.Enabled != nil && !*status.Enabled {
+				if stored, getErr := mainStore.GetMainEgress(ctx); getErr == nil && stored.Enabled {
+					stored.Enabled = false
 					stored.LastErrorCode = ""
+					stored.UpdatedAt = now
 					if saveErr := mainStore.SaveMainEgress(ctx, stored); saveErr == nil {
 						changed = true
-						o.recordEvent("agw-main", "reconcile_synced", "主连接运行身份已自动对账更新", "")
+						o.recordEvent("agw-main", "main_disabled", "主连接关闭状态已自动对账更新", "")
 					} else {
-						log.Printf("background sync main save failed: code=%s", errorCode(saveErr))
+						log.Printf("background sync main disable save failed: code=%s", errorCode(saveErr))
+					}
+				}
+			} else if status.Active && status.EgressOK && net.ParseIP(strings.TrimSpace(status.ExitIP)) != nil {
+				if stored, getErr := mainStore.GetMainEgress(ctx); getErr == nil {
+					shouldEnable := !stored.Enabled && (status.Enabled == nil || *status.Enabled)
+					if stored.Enabled || shouldEnable {
+						country := strings.ToUpper(strings.TrimSpace(status.Country))
+						if len(country) != 2 {
+							country = stored.CountryCode
+						}
+						countryName := strings.TrimSpace(status.CountryName)
+						if countryName == "" {
+							countryName = stored.CountryName
+						}
+						proxyType := domain.ProxyType(strings.ToLower(strings.TrimSpace(status.ProxyType)))
+						if !proxyType.Valid() {
+							proxyType = stored.ProxyType
+						}
+						candidateID := strings.TrimSpace(status.CandidateID)
+						if candidateID == "" {
+							candidateID = stored.CandidateID
+						}
+						if shouldEnable || stored.CandidateID != candidateID || stored.ExitIP != strings.TrimSpace(status.ExitIP) || stored.CountryCode != country || stored.CountryName != countryName {
+							stored.Enabled = true
+							stored.CandidateID = candidateID
+							stored.ExitIP = strings.TrimSpace(status.ExitIP)
+							stored.CountryCode = country
+							stored.CountryName = countryName
+							stored.ProxyType = proxyType
+							stored.LastCheckedAt = now
+							stored.UpdatedAt = now
+							stored.LastErrorCode = ""
+							if saveErr := mainStore.SaveMainEgress(ctx, stored); saveErr == nil {
+								changed = true
+								o.recordEvent("agw-main", "reconcile_synced", "主连接运行身份已自动对账更新", "")
+							} else {
+								log.Printf("background sync main save failed: code=%s", errorCode(saveErr))
+							}
+						}
 					}
 				}
 			}

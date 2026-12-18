@@ -35,11 +35,17 @@ func (o *Orchestrator) repairSubscriptionAliases(ctx context.Context) (Subscript
 }
 
 func subscriptionAliases(main store.MainEgress, groups []domain.ProxyGroup) (map[int64]string, error) {
-	mainCountry := strings.TrimSpace(main.CountryName)
-	if main.ResourceName != "agw-main" || !main.Enabled || main.PublicInboundID < 1 || mainCountry == "" || mainCountry != main.CountryName || len(groups) == 0 {
+	if len(groups) == 0 {
 		return nil, &Error{Code: "invalid_request"}
 	}
-	aliases := map[int64]string{main.PublicInboundID: "主连接_" + mainCountry}
+	aliases := make(map[int64]string, len(groups)+1)
+	if main.Enabled {
+		mainCountry := strings.TrimSpace(main.CountryName)
+		if main.ResourceName != "agw-main" || main.PublicInboundID < 1 || mainCountry == "" || mainCountry != main.CountryName {
+			return nil, &Error{Code: "invalid_request"}
+		}
+		aliases[main.PublicInboundID] = "主连接_" + mainCountry
+	}
 	seenSlots := make(map[int]bool, len(groups))
 	for _, group := range groups {
 		country := strings.TrimSpace(group.CountryName)
@@ -59,6 +65,45 @@ func subscriptionAliases(main store.MainEgress, groups []domain.ProxyGroup) (map
 		}
 	}
 	return aliases, nil
+}
+
+// SetMainEnabled 同步主连接启用状态到 Gateway SQLite 并触发动态订阅刷新。
+func (o *Orchestrator) SetMainEnabled(ctx context.Context, enabled bool) error {
+	ctx, mutationUnlock := o.lockMutation(ctx)
+	defer mutationUnlock()
+	unlock := o.locks.lock("agw-main")
+	defer unlock()
+	mainStore, ok := o.store.(mainEgressStore)
+	if !ok {
+		return nil
+	}
+	stored, err := mainStore.GetMainEgress(ctx)
+	if err != nil {
+		if errors.Is(err, store.ErrProxyGroupNotFound) {
+			return nil
+		}
+		return &Error{Code: "storage_failed"}
+	}
+	if stored.Enabled == enabled {
+		return nil
+	}
+	stored.Enabled = enabled
+	stored.UpdatedAt = o.config.Now().UTC()
+	if !enabled {
+		stored.LastErrorCode = ""
+	}
+	if err := mainStore.SaveMainEgress(ctx, stored); err != nil {
+		return &Error{Code: "storage_failed"}
+	}
+	if enabled {
+		o.recordEvent("agw-main", "main_enabled", "主连接已在高级设置中重新启用", "")
+	} else {
+		o.recordEvent("agw-main", "main_disabled", "主连接已在高级设置中关闭", "")
+	}
+	if subErr := o.refreshDynamicSubscription(ctx); subErr != nil {
+		o.markSubscriptionSyncPending(subErr)
+	}
+	return nil
 }
 
 func (o *Orchestrator) refreshDynamicSubscription(ctx context.Context) error {
@@ -115,10 +160,23 @@ func (o *Orchestrator) Subscription(ctx context.Context) (SubscriptionResult, er
 	if err != nil {
 		return SubscriptionResult{}, operationError(err)
 	}
+	var mainRecord store.MainEgress
+	mainLoaded := false
+	if observed, observedOK := ctx.Value(subscriptionMainOverrideKey{}).(store.MainEgress); observedOK {
+		mainRecord, mainLoaded = observed, true
+	} else if mainStore, ok := o.store.(mainEgressStore); ok {
+		if stored, mainErr := mainStore.GetMainEgress(ctx); mainErr == nil {
+			mainRecord, mainLoaded = stored, true
+		}
+	}
+	mainDisabled := mainLoaded && !mainRecord.Enabled
+
 	ids := make([]int64, 0, len(groups)+1)
-	for _, inbound := range snapshot.Inbounds {
-		if inbound.ID > 0 && inbound.Tag == "aimili-reality" && (inbound.Protocol == "vless" || inbound.Protocol == "hysteria") && inbound.Port == 8443 && inbound.Remark == "Aimili Reality" {
-			ids = append(ids, inbound.ID)
+	if !mainDisabled {
+		for _, inbound := range snapshot.Inbounds {
+			if inbound.ID > 0 && inbound.Tag == "aimili-reality" && (inbound.Protocol == "vless" || inbound.Protocol == "hysteria") && inbound.Port == 8443 && inbound.Remark == "Aimili Reality" {
+				ids = append(ids, inbound.ID)
+			}
 		}
 	}
 	orderedGroups := append([]domain.ProxyGroup(nil), groups...)
@@ -139,23 +197,17 @@ func (o *Orchestrator) Subscription(ctx context.Context) (SubscriptionResult, er
 	validationOnly, _ := ctx.Value(subscriptionValidationOnlyKey{}).(bool)
 	var aliases map[int64]string
 	wantIDs := len(groups) + 1
-	if !validationOnly && len(groups) > 0 && len(ids) == wantIDs {
-		mainStore, ok := o.store.(mainEgressStore)
-		if ok {
-			main, mainErr := mainStore.GetMainEgress(ctx)
-			if observed, observedOK := ctx.Value(subscriptionMainOverrideKey{}).(store.MainEgress); observedOK {
-				main, mainErr = observed, nil
-			}
-			if mainErr == nil && main.Enabled {
-				aliases, err = subscriptionAliases(main, groups)
-				if err != nil || len(aliases) != len(ids) {
-					return SubscriptionResult{}, &Error{Code: "not_ready"}
-				}
-				for _, id := range ids {
-					if aliases[id] == "" {
-						return SubscriptionResult{}, &Error{Code: "not_ready"}
-					}
-				}
+	if mainDisabled {
+		wantIDs = len(groups)
+	}
+	if !validationOnly && len(groups) > 0 && len(ids) == wantIDs && mainLoaded {
+		aliases, err = subscriptionAliases(mainRecord, groups)
+		if err != nil || len(aliases) != len(ids) {
+			return SubscriptionResult{}, &Error{Code: "not_ready"}
+		}
+		for _, id := range ids {
+			if aliases[id] == "" {
+				return SubscriptionResult{}, &Error{Code: "not_ready"}
 			}
 		}
 	}

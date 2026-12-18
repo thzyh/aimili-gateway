@@ -35,6 +35,47 @@ func TestSubscriptionAliasesBuildsFourStableLogicalNames(t *testing.T) {
 	}
 }
 
+func TestSubscriptionOmitsMainWhenMainDisabled(t *testing.T) {
+	fixture := newFixture()
+	fixture.store.subscription = store.GatewaySubscription{ResourceName: "aimili-gateway-subscription", ClientID: 42, SubscriptionID: "stable-sub", UpdatedAt: fixture.now()}
+	fixture.store.mainEgress = store.MainEgress{ResourceName: "agw-main", Enabled: true, PublicInboundID: 1, CountryName: "日本", CountryCode: "JP", ProxyType: domain.ProxyTypeDatacenter, CandidateID: "main", ExitIP: "203.0.113.1", PublicPort: 8443, MixedInboundID: 98, MixedPort: 31000, UpdatedAt: fixture.now()}
+	inbounds := []xui.Inbound{{ID: 1, Tag: "aimili-reality", Remark: "Aimili Reality", Protocol: "vless", Port: 8443}}
+	for slot, id := range []int64{12, 5, 9} {
+		group, _ := domain.NewProxyGroupIdentity("JP", domain.ProxyTypeResidential, fmt.Sprintf("node-%d", slot))
+		group.Status, group.AimiliSlot, group.PublicInboundID, group.MixedInboundID = domain.ProxyGroupReady, slot, id, int64(slot+20)
+		group.CountryName, group.PublicPort, group.MixedPort, group.ExitIP = "日本", 20000+slot, 30000+slot, fmt.Sprintf("203.0.113.%d", slot+2)
+		fixture.store.groups[group.ID] = group
+		inbounds = append(inbounds, xui.Inbound{ID: id, Tag: group.ResourceName + "-vless", Remark: group.ResourceName + "-vless", Protocol: "vless", Port: group.PublicPort})
+	}
+	fixture.xui.snapshot = xui.Snapshot{Inbounds: inbounds}
+	mainEnabledFalse := false
+	fixture.aimili.mainStatus = aimili.MainStatus{Enabled: &mainEnabledFalse, Active: false, EgressOK: false}
+
+	orch := fixture.orchestrator(t)
+	if err := orch.SetMainEnabled(context.Background(), false); err != nil {
+		t.Fatalf("SetMainEnabled(false) failed: %v", err)
+	}
+	if fixture.store.mainEgress.Enabled {
+		t.Fatalf("expected stored mainEgress.Enabled=false")
+	}
+	sub, err := orch.Subscription(context.Background())
+	if err != nil {
+		t.Fatalf("Subscription failed with main disabled: %v", err)
+	}
+	if sub.InboundCount != 3 {
+		t.Fatalf("InboundCount = %d, want 3 (main excluded)", sub.InboundCount)
+	}
+	pool, err := orch.Pool(context.Background())
+	if err != nil {
+		t.Fatalf("Pool failed: %v", err)
+	}
+	for _, g := range pool {
+		if g.ID == "agw-main" {
+			t.Fatalf("agw-main should be excluded from Pool when disabled: %#v", g)
+		}
+	}
+}
+
 func TestSubscriptionAliasesBuildsAnyContiguousNumberOfExitSlots(t *testing.T) {
 	main := store.MainEgress{ResourceName: "agw-main", Enabled: true, PublicInboundID: 1, CountryName: "日本"}
 	groups := make([]domain.ProxyGroup, 5)
