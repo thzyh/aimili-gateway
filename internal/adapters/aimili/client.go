@@ -392,8 +392,12 @@ func validCapacity(value Capacity) bool {
 	if poolCapacity == 0 {
 		poolCapacity = value.MaxValidNodeCount
 	}
+	expectedLogicalExits := value.RegularExitSlots
+	if value.IsMainEnabled() {
+		expectedLogicalExits++
+	}
 	return value.RegularExitSlots >= 0 && value.ReadyRegularExitSlots >= 0 && value.ReadyRegularExitSlots <= value.RegularExitSlots &&
-		value.RegularExitSlotsMax >= value.RegularExitSlots && value.LogicalExits == value.RegularExitSlots+1 &&
+		value.RegularExitSlotsMax >= value.RegularExitSlots && value.LogicalExits == expectedLogicalExits &&
 		value.TargetValidNodeCount >= 1 && poolCapacity >= value.TargetValidNodeCount && value.MaxValidNodeCount >= value.TargetValidNodeCount && value.CurrentValidNodeCount >= 0 &&
 		value.Limits.RegularExitSlotsMax >= value.RegularExitSlots && value.MaxValidNodeCount <= 512 &&
 		value.Limits.EmergencyNodesMax >= 1
