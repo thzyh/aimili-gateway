@@ -194,7 +194,18 @@ func (service *Service) UpdateCapacity(ctx context.Context, update aimili.Capaci
 			return CapacitySummary{}, &Error{Code: "not_configured"}
 		}
 		if err := checker.CanSetCapacity(*update.RegularExitSlots); err != nil {
-			return CapacitySummary{}, &Error{Code: "capacity_below_active"}
+			if retirer, canRetire := service.groups.(interface {
+				RetireExcessSlots(context.Context, int) error
+			}); canRetire && *update.RegularExitSlots >= 1 {
+				if retireErr := retirer.RetireExcessSlots(ctx, *update.RegularExitSlots); retireErr != nil {
+					return CapacitySummary{}, &Error{Code: "capacity_below_active"}
+				}
+				if err = checker.CanSetCapacity(*update.RegularExitSlots); err != nil {
+					return CapacitySummary{}, &Error{Code: "capacity_below_active"}
+				}
+			} else {
+				return CapacitySummary{}, &Error{Code: "capacity_below_active"}
+			}
 		}
 		previous, err = source.Capacity(ctx)
 		if err != nil {

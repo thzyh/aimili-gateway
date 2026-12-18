@@ -42,6 +42,32 @@ func (o *Orchestrator) Reconcile(ctx context.Context) ReconcileResult {
 		result.Failed = 1
 		return result
 	}
+	if _, maxSlots := o.capacity(); maxSlots > 0 {
+		if slots, slotsErr := o.aimili.ListSlots(ctx); slotsErr == nil {
+			liveSlots := make(map[int]struct{}, len(slots))
+			for _, slot := range slots {
+				liveSlots[slot.Number] = struct{}{}
+			}
+			retiredAny := false
+			for _, group := range groups {
+				if group.AimiliSlot >= maxSlots {
+					if _, stillLive := liveSlots[group.AimiliSlot]; !stillLive {
+						if disableErr := o.Disable(ctx, group.ID); disableErr != nil {
+							log.Printf("reconcile retire excess slot failed: id=%s slot=%d code=%s", group.ID, group.AimiliSlot, errorCode(disableErr))
+							result.Failed++
+						} else {
+							retiredAny = true
+						}
+					}
+				}
+			}
+			if retiredAny {
+				if reloaded, reloadErr := o.store.ListProxyGroups(ctx); reloadErr == nil {
+					groups = reloaded
+				}
+			}
+		}
+	}
 	groups = o.adoptLegacyGroups(ctx, groups, candidates)
 	groups, historyFailures := o.degradeHistoricalDuplicateExits(ctx, groups)
 	result.Failed += historyFailures

@@ -217,6 +217,29 @@ func (o *Orchestrator) capacity() (groups, slots int) {
 	return o.config.MaxGroups, o.config.MaxAimiliSlots
 }
 
+func (o *Orchestrator) RetireExcessSlots(ctx context.Context, regularSlots int) error {
+	if regularSlots < 1 || regularSlots > 64 {
+		return &Error{Code: "capacity_limit_exceeded"}
+	}
+	groups, err := o.store.ListProxyGroups(ctx)
+	if err != nil {
+		return &Error{Code: "storage_failed"}
+	}
+	excess := make([]domain.ProxyGroup, 0)
+	for _, group := range groups {
+		if group.AimiliSlot >= regularSlots {
+			excess = append(excess, group)
+		}
+	}
+	sort.Slice(excess, func(i, j int) bool { return excess[i].AimiliSlot > excess[j].AimiliSlot })
+	for _, group := range excess {
+		if err := o.Disable(ctx, group.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (o *Orchestrator) CanSetCapacity(regularSlots int) error {
 	if regularSlots < 1 || regularSlots > 64 {
 		return &Error{Code: "capacity_limit_exceeded"}
@@ -748,6 +771,9 @@ func (o *Orchestrator) Disable(ctx context.Context, id string) error {
 	managed := managedFromGroup(group)
 	xuiErr := o.xui.DeleteManagedGroup(ctx, managed)
 	slotErr := o.aimili.DeleteSlot(ctx, group.AimiliSlot)
+	if slotErr != nil && errorCode(slotErr) == "slot_not_found" {
+		slotErr = nil
+	}
 	if xuiErr != nil || slotErr != nil {
 		group.Status = domain.ProxyGroupRepairRequired
 		group.LastErrorCode = "disable_failed"

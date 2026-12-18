@@ -454,7 +454,7 @@ function messageFor(error: unknown, fallback: string): string {
             <label class="switch"><input v-model="capacityMainEnabled" data-capacity-main-toggle type="checkbox"><span aria-hidden="true" /><b>{{ capacityMainEnabled ? '已启用' : '已关闭' }}</b></label>
           </div>
           <label class="field">候选池容量<input v-model.number="capacityPool" data-capacity-pool type="number" min="16" :max="Math.max(capacity.candidatePoolCapacity || capacity.maxValidNodeCount, capacity.limits.emergencyValidNodesMax)" step="1"><small>容量不等于实际节点数；逐批检测补充，资源紧张时暂停新增拨号，保留现有代理。降低容量会在维护时清理超额普通候选。</small></label>
-          <label class="field">普通出口位<input v-model.number="capacitySlots" data-capacity-slots type="number" min="1" :max="capacity.regularExitSlotsMax" step="1"><small>当前 {{ capacitySlots }} 个普通出口位{{ capacityMainEnabled ? '，另加主连接' : '（主连接已关闭）' }}；降低数量不会删除已存在的 Gateway 组。</small></label>
+          <label class="field">普通出口位<input v-model.number="capacitySlots" data-capacity-slots type="number" min="1" :max="capacity.regularExitSlotsMax" step="1"><small>当前 {{ capacitySlots }} 个普通出口位{{ capacityMainEnabled ? '，另加主连接' : '（主连接已关闭）' }}；降低数量时将自动停用超出范围的高编号出口位并更新订阅。</small></label>
           <button :disabled="capacitySaving" type="submit">{{ capacitySaving ? '正在应用' : '保存运行容量' }}</button>
         </form>
         <p v-if="capacity" class="capacity-help">候选池容量只限制缓存节点数量；扩容上限根据可用内存动态计算。每轮串行探测最多 32 个、启动预算 120 秒；预算结束或资源紧张时稍后续检，不增加出口数量。</p>
