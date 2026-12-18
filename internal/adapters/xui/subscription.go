@@ -97,9 +97,19 @@ func (c *Client) EnsureSubscriptionClient(ctx context.Context, desired Subscript
 		return Subscription{}, &AdapterError{Code: "ownership_conflict"}
 	}
 	if !sameInboundIDs(client.inboundIDs, allowed) {
-		attachPath := "panel/api/clients/" + url.PathEscape(desired.ClientEmail) + "/attach"
-		if _, err := c.call(ctx, http.MethodPost, attachPath, map[string]any{"inboundIds": allowed}, false); err != nil {
-			return Subscription{}, err
+		toDetach := subtractInboundIDs(client.inboundIDs, allowed)
+		if len(toDetach) > 0 {
+			detachPath := "panel/api/clients/" + url.PathEscape(desired.ClientEmail) + "/detach"
+			if _, err := c.call(ctx, http.MethodPost, detachPath, map[string]any{"inboundIds": toDetach}, false); err != nil {
+				return Subscription{}, err
+			}
+		}
+		toAttach := subtractInboundIDs(allowed, client.inboundIDs)
+		if len(toAttach) > 0 {
+			attachPath := "panel/api/clients/" + url.PathEscape(desired.ClientEmail) + "/attach"
+			if _, err := c.call(ctx, http.MethodPost, attachPath, map[string]any{"inboundIds": allowed}, false); err != nil {
+				return Subscription{}, err
+			}
 		}
 	}
 	client, _, err = c.getSubscriptionClient(ctx, desired.ClientEmail)
@@ -727,6 +737,23 @@ func sameInboundIDs(left, right []int64) bool {
 		}
 	}
 	return true
+}
+
+func subtractInboundIDs(source, exclude []int64) []int64 {
+	excluded := make(map[int64]bool, len(exclude))
+	for _, id := range exclude {
+		excluded[id] = true
+	}
+	diff := make([]int64, 0)
+	seen := make(map[int64]bool, len(source))
+	for _, id := range source {
+		if id > 0 && !excluded[id] && !seen[id] {
+			seen[id] = true
+			diff = append(diff, id)
+		}
+	}
+	sort.Slice(diff, func(i, j int) bool { return diff[i] < diff[j] })
+	return diff
 }
 
 func integerValues(value any) []int64 {

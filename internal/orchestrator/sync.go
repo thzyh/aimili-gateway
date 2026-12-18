@@ -197,6 +197,7 @@ func (o *Orchestrator) SyncRuntimeOnce(ctx context.Context) (changed bool) {
 			bySlot[slot.Number] = slot
 		}
 		groups = o.synchronizeManualSlotRepairs(ctx, groups, bySlot)
+		_, maxSlots := o.capacity()
 		for index := range groups {
 			group := groups[index]
 			if group.AimiliSlot < 0 || !strings.HasPrefix(group.ID, "agw-") {
@@ -204,6 +205,14 @@ func (o *Orchestrator) SyncRuntimeOnce(ctx context.Context) (changed bool) {
 			}
 			slot, ok := bySlot[group.AimiliSlot]
 			if !ok {
+				if maxSlots > 0 && group.AimiliSlot >= maxSlots {
+					if disableErr := o.Disable(ctx, group.ID); disableErr == nil {
+						changed = true
+						o.recordEvent(group.ID, "slot_retired", "已自动清理超出容量上限的高编号出口位", "")
+					} else {
+						log.Printf("background sync retire excess slot failed: id=%s slot=%d code=%s", group.ID, group.AimiliSlot, errorCode(disableErr))
+					}
+				}
 				continue
 			}
 			if !slot.EgressOK || (slot.Status != "up" && slot.Status != "ready") {
