@@ -22,6 +22,7 @@ type RecoverySettings struct {
 	AllowCrossCountry          bool  `json:"allowCrossCountry"`
 	AllowDatacenter            bool  `json:"allowDatacenter"`
 	AutoPromoteFavoriteStandby *bool `json:"autoPromoteFavoriteStandby,omitempty"`
+	PreferResidentialRefresh   *bool `json:"preferResidentialRefresh,omitempty"`
 }
 
 type Recovery struct {

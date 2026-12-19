@@ -38,7 +38,7 @@ const country = ref('')
 const supplementCountry = ref('')
 const proxyType = ref<'' | ProxyType>('')
 const status = ref<'' | PoolStatusGroup>('')
-const sort = ref('latency')
+const sort = ref('residential_first')
 const search = ref('')
 const busy = ref('')
 const busyRowIds = ref<string[]>([])
@@ -144,6 +144,12 @@ const rows = computed(() => {
       const rightRank = runtimeRank(b)
       if (leftRank !== null || rightRank !== null) return (leftRank ?? 100) - (rightRank ?? 100)
       if (!!a.isFavorite !== !!b.isFavorite) return a.isFavorite ? -1 : 1
+      if (sort.value === 'residential_first') {
+        const resDiff = (a.proxyType === 'residential' ? 0 : 1) - (b.proxyType === 'residential' ? 0 : 1)
+        if (resDiff !== 0) return resDiff
+        const scoreDiff = (b.qualityScore ?? -1) - (a.qualityScore ?? -1)
+        if (scoreDiff !== 0) return scoreDiff
+      }
       if (sort.value === 'quality') {
         const scoreDiff = (b.qualityScore ?? -1) - (a.qualityScore ?? -1)
         if (scoreDiff !== 0) return scoreDiff
@@ -156,6 +162,9 @@ const rows = computed(() => {
     })
 })
 
+const standbyCandidateRows = computed(() => groups.value.filter(row => row.status === 'standby'))
+const residentialCandidateCount = computed(() => standbyCandidateRows.value.filter(row => row.proxyType === 'residential').length)
+const datacenterCandidateCount = computed(() => standbyCandidateRows.value.filter(row => row.proxyType !== 'residential').length)
 const runtimeExitRows = computed(() => groups.value.filter(row => runtimeRank(row) !== null))
 const activeReadyCount = computed(() => runtimeExitRows.value.filter(row => row.status === 'ready').length)
 const activeFaultCount = computed(() => runtimeExitRows.value.filter(row => poolStatusGroup(row.status) === 'fault').length)
@@ -177,6 +186,8 @@ const replacementCandidates = computed(() => {
     .sort((a, b) => {
       const favDiff = (a.isFavorite ? 0 : 1) - (b.isFavorite ? 0 : 1)
       if (favDiff !== 0) return favDiff
+      const resDiff = (a.proxyType === 'residential' ? 0 : 1) - (b.proxyType === 'residential' ? 0 : 1)
+      if (resDiff !== 0) return resDiff
       const scoreDiff = (b.qualityScore ?? -1) - (a.qualityScore ?? -1)
       if (scoreDiff !== 0) return scoreDiff
       return (a.candidateLatencyMs || Number.MAX_SAFE_INTEGER) - (b.candidateLatencyMs || Number.MAX_SAFE_INTEGER)
@@ -1027,6 +1038,7 @@ function formatRefreshTime(value?: number): string {
       <div data-pool-stats class="pool-stats">
         <span data-pool-stats-official class="pool-stat official">官方 <strong class="mono">{{ officialCandidateTotal }}</strong></span>
         <span data-pool-stats-valid class="pool-stat valid" title="本机已检测通过并保留的候选；容量在高级设置中调整">候选节点 <strong class="mono">{{ poolStats?.validNodeCount ?? '—' }}</strong> 个</span>
+        <span data-pool-stats-type class="pool-stat type-breakdown" title="当前候选池中住宅节点与公开代理/机房节点的分布">住宅 <strong class="mono">{{ residentialCandidateCount }}</strong> · 机房 <strong class="mono">{{ datacenterCandidateCount }}</strong></span>
         <span data-pool-stats-countries class="pool-stat countries"><strong class="mono">{{ poolStats?.validCountryCount ?? countries.length }}</strong> 国</span>
       </div>
     </section>

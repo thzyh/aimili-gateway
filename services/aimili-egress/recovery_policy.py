@@ -11,8 +11,9 @@ DEFAULTS = {
     'recoveryBudgetSeconds': 1800, 'freshnessSeconds': 120,
     'allowCrossCountry': True, 'allowDatacenter': True,
     'autoPromoteFavoriteStandby': True,
+    'preferResidentialRefresh': True,
 }
-OPTIONAL_DEFAULT_KEYS = frozenset({'autoPromoteFavoriteStandby'})
+OPTIONAL_DEFAULT_KEYS = frozenset({'autoPromoteFavoriteStandby', 'preferResidentialRefresh'})
 BOUNDS = {
     'failureThreshold': (1, 10), 'healthIntervalSeconds': (10, 300),
     'standbyIntervalSeconds': (10, 300), 'standbyFailureThreshold': (1, 10),

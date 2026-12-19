@@ -74,6 +74,44 @@ class PoolMaintenanceTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.addCleanup(manager.pool_resume_requested.clear)
 
+    def test_replenish_displaces_old_datacenter_when_full_and_new_residential_arrives(self):
+        existing = [
+            {**country_node("jp-dc-1", "JP", "available"), "ip_type": "hosting", "proto": "tcp", "latency_ms": 180, "probed_at": time.time()},
+            {**country_node("jp-dc-2", "JP", "available"), "ip_type": "hosting", "proto": "udp", "latency_ms": 50, "probed_at": time.time()},
+        ]
+        candidates = [
+            {**country_node("jp-res-new", "JP", "not_checked"), "entry_ip_type": "residential", "ip_type": "residential", "proto": "udp", "ping": 35},
+            {**country_node("jp-dc-new", "JP", "not_checked"), "entry_ip_type": "hosting", "ip_type": "hosting", "proto": "udp", "ping": 10},
+        ]
+        probed_ids = []
+        def fake_probe(batch):
+            out = []
+            for item in batch:
+                probed_ids.append(item["id"])
+                out.append({**item, "probe_status": "available", "latency_ms": 40, "probed_at": time.time()})
+            return out
+        with (
+            mock.patch.object(manager, "TARGET_VALID_POOL_SIZE", 2),
+            mock.patch.object(manager, "active_openvpn_node_id", ""),
+            mock.patch.object(manager, "current_slot_node_ids", return_value=[]),
+            mock.patch.object(manager, "get_slot_pin_map", return_value={}),
+            mock.patch.object(manager, "reserved_slot_candidate_ids", return_value=set()),
+            mock.patch.object(manager.favorite_store, "is_favorite", return_value=False),
+        ):
+            pool, _, stats = manager.replenish_valid_pool(
+                existing,
+                candidates,
+                {},
+                fake_probe,
+                revalidate_existing=True,
+                bounded=True,
+                fresh_ids={"jp-dc-1", "jp-dc-2"},
+                prefer_residential=True,
+            )
+        self.assertEqual(probed_ids, ["jp-res-new"])
+        self.assertEqual({item["id"] for item in pool}, {"jp-res-new", "jp-dc-2"})
+        self.assertEqual(stats["stop_reason"], "target_reached")
+
     def test_country_catalog_reports_regular_target_and_temporary_limit(self):
         with (
             mock.patch.object(manager, "refresh_capacity_limits"),

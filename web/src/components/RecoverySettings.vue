@@ -56,7 +56,11 @@ async function load() {
     if (!alive) return
     if (result?.settings) {
       state.value = result
-      draft.value = { ...result.settings, autoPromoteFavoriteStandby: result.settings.autoPromoteFavoriteStandby ?? true }
+      draft.value = {
+        ...result.settings,
+        autoPromoteFavoriteStandby: result.settings.autoPromoteFavoriteStandby ?? true,
+        preferResidentialRefresh: result.settings.preferResidentialRefresh ?? true,
+      }
       message.value = ''
       failed.value = false
       retryCount = 0
@@ -154,6 +158,10 @@ onUnmounted(() => {
         <label class="toggle-item">
           <input v-model="draft.autoPromoteFavoriteStandby" data-recovery-field="autoPromoteFavoriteStandby" type="checkbox" />
           <span>收藏节点重新上线时，自动优先占位非收藏热备（同策略且受内存与 30 分钟防抖保护）</span>
+        </label>
+        <label class="toggle-item">
+          <input v-model="draft.preferResidentialRefresh" data-recovery-field="preferResidentialRefresh" type="checkbox" />
+          <span>刷新与保留优先住宅节点（拨号前预分类住宅优先；新住宅自动顶替旧机房，剩余空位允许高分机房补齐）</span>
         </label>
       </div>
 

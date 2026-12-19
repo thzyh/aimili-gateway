@@ -372,11 +372,13 @@ def save_ip_cache(cache: dict[str, dict[str, Any]]) -> None:
     with ip_cache_lock:
         try:
             DATA_DIR.mkdir(exist_ok=True, parents=True)
-            IP_CACHE_FILE.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_file = IP_CACHE_FILE.with_suffix(".json.tmp")
+            tmp_file.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_file, IP_CACHE_FILE)
         except Exception:
             pass
 
-def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
+def enrich_ip_info(nodes: list[dict[str, Any]], *, max_batches: int = 0) -> None:
     # 1. Read cache thread-safely
     with ip_cache_lock:
         cache = load_ip_cache()
@@ -396,6 +398,8 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
             node["location"] = cached.get("location", "")
             node["ip_type"] = cached.get("ip_type", "")
             node["quality"] = cached.get("quality", "")
+            if not node.get("exit_ip"):
+                node["entry_ip_type"] = cached.get("ip_type", "")
             node["ip_info_source"] = "exit_ip" if node.get("exit_ip") else "entry_ip"
             node["ip_info_confidence"] = "high" if node.get("exit_ip") else "entry_only"
             node["ip_info_updated_at"] = cached.get("cached_at", 0)
@@ -409,6 +413,8 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
     # 2. Perform HTTP query outside lock
     new_entries = {}
     chunk_size = 100
+    if max_batches > 0:
+        ips_to_query = ips_to_query[: max_batches * chunk_size]
     for i in range(0, len(ips_to_query), chunk_size):
         chunk = ips_to_query[i : i + chunk_size]
         payload = json.dumps(chunk).encode("utf-8")
@@ -480,6 +486,8 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
             node["location"] = cached.get("location", "")
             node["ip_type"] = cached.get("ip_type", "")
             node["quality"] = cached.get("quality", "")
+            if not node.get("exit_ip"):
+                node["entry_ip_type"] = cached.get("ip_type", "")
             node["ip_info_source"] = "exit_ip" if node.get("exit_ip") else "entry_ip"
             node["ip_info_confidence"] = "high" if node.get("exit_ip") else "entry_only"
             node["ip_info_updated_at"] = cached.get("cached_at", now)

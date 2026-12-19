@@ -92,7 +92,7 @@ export interface RecoverySettingsPayload {
  failureThreshold: number; healthIntervalSeconds: number; standbyIntervalSeconds: number; standbyFailureThreshold: number
  dialTimeoutSeconds: number; candidatesPerRound: number; maxConcurrentDials: number; retryInitialSeconds: number; retryMaxSeconds: number
  candidateCooldownSeconds: number; recoveryBudgetSeconds: number; freshnessSeconds: number; allowCrossCountry: boolean; allowDatacenter: boolean
- autoPromoteFavoriteStandby?: boolean
+ autoPromoteFavoriteStandby?: boolean; preferResidentialRefresh?: boolean
 }
 export interface RecoveryPayload {
  settings: RecoverySettingsPayload; bounds: Record<string, number[]>; activeTargetCount: number; standbyTargetCount: number

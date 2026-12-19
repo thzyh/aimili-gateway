@@ -2334,8 +2334,12 @@ def row_to_node(row: dict[str, str], config_text: str) -> dict[str, Any]:
         "probed_at": 0,
     }
 
+def _prefer_residential_refresh() -> bool:
+    return bool(_recovery_settings().get("preferResidentialRefresh", True))
+
+
 def fetch_candidates(
-    country: str = "", *, scan_limit: int | None = None, ignore_cooldown: bool = False,
+    country: str = "", *, scan_limit: int | None = None, ignore_cooldown: bool = False, pre_enrich: bool = True,
 ) -> list[dict[str, Any]]:
     blacklist = load_blacklist()
     candidates: list[dict[str, Any]] = []
@@ -2418,6 +2422,12 @@ def fetch_candidates(
             raise RuntimeError(diag_msg) from last_err
         else:
             raise RuntimeError(diag_msg)
+
+    if pre_enrich and candidates and _prefer_residential_refresh():
+        try:
+            vpn_utils.enrich_ip_info(candidates, max_batches=3)
+        except Exception as enrich_exc:
+            print(f"[fetch_candidates] 拨号前批量预分类 IP 失败（已降级忽略）: {enrich_exc}", flush=True)
 
     set_state(
         last_fetch_at=time.time(),
@@ -3041,6 +3051,11 @@ def node_quality_key(node: dict[str, Any]) -> tuple[int, int, int, int, int]:
 def sort_all_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     runtime_active_id = str(active_openvpn_node_id or "")
     reserved_ids = main_assignment_coordinator.reserved_candidate_ids()
+    prefer_res = _prefer_residential_refresh()
+    def _sort_key(node: dict[str, Any]) -> tuple:
+        if prefer_res:
+            return (0 if node_pool.is_residential_node(node) else 1, *node_quality_key(node))
+        return node_quality_key(node)
     available_nodes = sorted(
         [
             n
@@ -3049,7 +3064,7 @@ def sort_all_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
             or (runtime_active_id and str(n.get("id") or "") == runtime_active_id)
             or str(n.get("id") or "") in reserved_ids
         ],
-        key=node_quality_key,
+        key=_sort_key,
     )
     return available_nodes
 
@@ -3669,16 +3684,19 @@ def replenish_valid_pool(
     stop_requested=None,
     bounded: bool = False,
     fresh_ids: set[str] | None = None,
+    prefer_residential: bool | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any]]:
-    """复验既有节点并分批补池，直到达到目标或候选耗尽。"""
+    """复验既有节点并分批补池，直到达到目标或候选耗尽；开启住宅优先时新住宅可置换旧机房。"""
     checked_at = time.time() if now is None else now
-    protected_ids = node_pool.protected_node_ids(
+    prefer_res = _prefer_residential_refresh() if prefer_residential is None else bool(prefer_residential)
+    hard_protected_ids = node_pool.protected_node_ids(
         active_openvpn_node_id,
         [*current_slot_node_ids(), *get_slot_pin_map().values()],
     )
-    protected_ids.update(fresh_ids or set())
     if bounded:
-        protected_ids.update(reserved_slot_candidate_ids())
+        hard_protected_ids.update(reserved_slot_candidate_ids())
+    protected_ids = set(hard_protected_ids)
+    protected_ids.update(fresh_ids or set())
     protected_pool = [
         item
         for item in existing_nodes
@@ -3703,6 +3721,8 @@ def replenish_valid_pool(
                 continue
             retained.append(item)
             seen_ids.add(node_id)
+        if prefer_res:
+            retained.sort(key=node_pool.pool_quality_key)
         remaining_capacity = max(0, TARGET_VALID_POOL_SIZE - len(protected_pool))
         pool = protected_pool + retained[:remaining_capacity]
     failed_entries = dict(blacklist)
@@ -3736,7 +3756,23 @@ def replenish_valid_pool(
     batch_count = 0
     deadline = time.monotonic() + 120
 
-    while len(pool) < TARGET_VALID_POOL_SIZE:
+    def _replaceable_datacenter_indices(current_pool: list[dict[str, Any]]) -> list[int]:
+        replaceable = [
+            idx
+            for idx, item in enumerate(current_pool)
+            if str(item.get("id") or "").strip() not in hard_protected_ids
+            and not node_pool.is_residential_node(item)
+            and not favorite_store.is_favorite(item)
+        ]
+        # 按质量从差到好排序，优先淘汰最差的旧机房节点
+        replaceable.sort(key=lambda idx: node_pool.pool_quality_key(current_pool[idx]), reverse=True)
+        return replaceable
+
+    while True:
+        upgrade_mode = len(pool) >= TARGET_VALID_POOL_SIZE
+        if upgrade_mode:
+            if not prefer_res or not _replaceable_datacenter_indices(pool):
+                break
         if bounded:
             host_facts = capacity.read_host_facts()
             bg_pressure = not capacity.pool_probe_allowed(host_facts)
@@ -3761,7 +3797,16 @@ def replenish_valid_pool(
             checked_at,
             preferred_ids,
             favorite_matcher=favorite_store.is_favorite,
+            prefer_residential=prefer_res,
         )
+        if upgrade_mode:
+            queue = [
+                item
+                for item in queue
+                if favorite_store.is_favorite(item) or node_pool.is_residential_node(item)
+            ]
+            if not queue:
+                break
         if not queue:
             return pool, failed_entries, {
                 "tested": tested_count,
@@ -3770,12 +3815,14 @@ def replenish_valid_pool(
             }
 
         batch_size = 1 if bounded else NODE_TEST_BATCH_SIZE
-        if not revalidate_existing:
+        if upgrade_mode:
+            batch_size = min(batch_size, len(_replaceable_datacenter_indices(pool)))
+        elif not revalidate_existing:
             batch_size = min(
                 batch_size,
                 max(1, TARGET_VALID_POOL_SIZE - len(pool)),
             )
-        batch = queue[:batch_size]
+        batch = queue[: max(1, batch_size)]
         batch_ids = {str(item.get("id") or "") for item in batch}
         tested_ids.update(batch_ids)
         results = list(probe_batch(batch) or [])
@@ -3796,9 +3843,27 @@ def replenish_valid_pool(
         batch_count += 1
         if bounded:
             _set_country_refresh(testedCount=tested_count)
-        pool, failed = node_pool.merge_probe_results(
-            pool, results, TARGET_VALID_POOL_SIZE
-        )
+        if upgrade_mode:
+            failed = []
+            seen_pool_ids = {str(item.get("id") or "").strip() for item in pool}
+            for item in results:
+                node_id = str(item.get("id") or "").strip()
+                if item.get("probe_status") != "available":
+                    failed.append(item)
+                    continue
+                if not node_id or node_id in seen_pool_ids:
+                    continue
+                if node_pool.is_residential_node(item) or favorite_store.is_favorite(item):
+                    replaceable = _replaceable_datacenter_indices(pool)
+                    if replaceable:
+                        evict_idx = replaceable[0]
+                        seen_pool_ids.discard(str(pool[evict_idx].get("id") or "").strip())
+                        pool[evict_idx] = item
+                        seen_pool_ids.add(node_id)
+        else:
+            pool, failed = node_pool.merge_probe_results(
+                pool, results, TARGET_VALID_POOL_SIZE
+            )
         for item in results:
             if item.get("probe_status") == "available":
                 failed_entries.pop(str(item.get("id") or ""), None)
@@ -4110,9 +4175,12 @@ def refresh_country_nodes(
                 "cacheTotal": len(existing_nodes),
                 "finishedAt": time.time(),
             }
+        prefer_res = _prefer_residential_refresh()
         candidates.sort(
             key=lambda item: (
-                0 if str(item.get("ip_type") or "").lower() in ("residential", "mobile") else 1,
+                0 if favorite_store.is_favorite(item) else 1,
+                node_pool.ip_type_probe_rank(item) if prefer_res else 0,
+                0 if str(item.get("proto") or "").lower() == "udp" else 1,
                 parse_int(item.get("latency_ms") or item.get("ping")) or 999999,
                 str(item.get("id") or ""),
             )
@@ -4192,6 +4260,7 @@ def refresh_country_nodes(
                 time.time(),
                 preferred_ids,
                 favorite_matcher=favorite_store.is_favorite,
+                prefer_residential=prefer_res,
             )
             if not queue:
                 stop_reason = "candidates_exhausted"
@@ -4282,7 +4351,8 @@ def refresh_country_nodes(
         metadata = load_pool_metadata()
         merged = node_pool.rebalance_valid_pool(
             [item for item in existing_nodes if str(item.get("id") or "").strip() not in failed_ids],
-            selected, protected_ids, manual_ids, limit=MAX_VALID_POOL_SIZE
+            selected, protected_ids, manual_ids, limit=MAX_VALID_POOL_SIZE,
+            prefer_residential=prefer_res,
         )
         favorite_store.touch_seen_nodes(merged)
         for item in merged:
@@ -5065,6 +5135,7 @@ def maintain_valid_nodes(
         else:
             fresh_ids = set()
 
+        prefer_res = _prefer_residential_refresh()
         maintenance_probe_active.set()
         merged, blacklist, pool_stats = replenish_valid_pool(
             existing_nodes,
@@ -5075,6 +5146,7 @@ def maintain_valid_nodes(
             stop_requested=pool_maintenance_should_yield,
             bounded=True,
             fresh_ids=fresh_ids,
+            prefer_residential=prefer_res,
         )
         maintenance_probe_active.clear()
         if pool_stats["stop_reason"] == "assignment_priority":
@@ -5119,6 +5191,7 @@ def maintain_valid_nodes(
             protected_ids,
             manual_ids | favorite_available_ids,
             limit=TARGET_VALID_POOL_SIZE,
+            prefer_residential=prefer_res,
         )
         favorite_store.touch_seen_nodes(merged)
         merged = sort_all_nodes(merged)

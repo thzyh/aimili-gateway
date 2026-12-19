@@ -35,8 +35,11 @@ class NodePoolTests(unittest.TestCase):
         first = rebalance_valid_pool(existing, refreshed, set(), set(), limit=3)
         second = rebalance_valid_pool(list(reversed(existing)), list(reversed(refreshed)), set(), set(), limit=3)
 
-        self.assertEqual([item["id"] for item in first], ["jp-old", "us-old", "de-home"])
-        self.assertEqual([item["id"] for item in second], ["jp-old", "us-old", "de-home"])
+        self.assertEqual([item["id"] for item in first], ["jp-home", "us-old", "de-home"])
+        self.assertEqual([item["id"] for item in second], ["jp-home", "us-old", "de-home"])
+
+        legacy = rebalance_valid_pool(existing, refreshed, set(), set(), limit=3, prefer_residential=False)
+        self.assertEqual([item["id"] for item in legacy], ["jp-old", "us-old", "de-home"])
 
     def test_rebalance_hard_protects_runtime_and_prefers_manual_success(self):
         existing = [
@@ -167,6 +170,41 @@ class NodePoolTests(unittest.TestCase):
         )
         self.assertEqual([item["id"] for item in pool], ["old", "new-1"])
         self.assertEqual([item["id"] for item in failed], ["dead"])
+
+    def test_candidate_queue_orders_favorites_then_residential_then_unknown_then_datacenter(self):
+        candidates = [
+            {**node("dc-old"), "ip_type": "hosting", "proto": "udp", "ping": 20},
+            {**node("unknown-1"), "ip_type": "", "proto": "udp", "ping": 30},
+            {**node("res-tcp"), "entry_ip_type": "residential", "proto": "tcp", "ping": 25},
+            {**node("res-udp"), "entry_ip_type": "residential", "proto": "udp", "ping": 40},
+            {**node("fav-dc"), "ip_type": "hosting", "proto": "tcp", "ping": 90},
+        ]
+        queue = candidate_queue(
+            candidates,
+            [],
+            {},
+            set(),
+            now=100.0,
+            preferred_ids={"dc-old"},
+            favorite_matcher=lambda item: item["id"] == "fav-dc",
+            prefer_residential=True,
+        )
+        self.assertEqual(
+            [item["id"] for item in queue],
+            ["fav-dc", "res-udp", "res-tcp", "unknown-1", "dc-old"],
+        )
+
+    def test_rebalance_displaces_old_datacenter_with_new_residential_and_fills_remaining_with_best_dc(self):
+        existing = [
+            {**node("jp-dc-slow", "available"), "country_short": "JP", "ip_type": "hosting", "proto": "tcp", "latency_ms": 200, "quality_score": 45},
+            {**node("jp-dc-fast", "available"), "country_short": "JP", "ip_type": "hosting", "proto": "udp", "latency_ms": 40, "quality_score": 72},
+            {**node("jp-res-old", "available"), "country_short": "JP", "ip_type": "residential", "proto": "udp", "latency_ms": 60, "quality_score": 78},
+        ]
+        refreshed = [
+            {**node("jp-res-new", "available"), "country_short": "JP", "ip_type": "residential", "proto": "udp", "latency_ms": 80, "quality_score": 75},
+        ]
+        result = rebalance_valid_pool(existing, refreshed, set(), set(), limit=3, prefer_residential=True)
+        self.assertEqual([item["id"] for item in result], ["jp-res-old", "jp-res-new", "jp-dc-fast"])
 
 
 if __name__ == "__main__":
