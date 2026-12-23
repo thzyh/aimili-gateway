@@ -177,3 +177,12 @@ func (c *Client) SpeedtestStandby(ctx context.Context, index int) (SpeedtestResu
 	err := c.do(ctx, c.operationTimeout, http.MethodPost, fmt.Sprintf("control/v1/standbys/%d/speedtest", index), struct{}{}, &result)
 	return result, err
 }
+
+func (c *Client) SpeedtestCandidate(ctx context.Context, candidateID string) (SpeedtestResult, error) {
+	input := struct {
+		CandidateID string `json:"candidateId"`
+	}{CandidateID: candidateID}
+	var result SpeedtestResult
+	err := c.do(ctx, c.operationTimeout, http.MethodPost, "control/v1/candidates/speedtest", input, &result)
+	return result, err
+}

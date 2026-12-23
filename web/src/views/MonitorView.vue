@@ -343,15 +343,28 @@ onBeforeUnmount(() => {
 .monitor-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  gap: 12px;
 }
 
 .panel {
-  padding: 20px;
+  position: relative;
+  padding: 14px 16px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--panel);
   box-shadow: var(--shadow-soft);
+  overflow: hidden;
+}
+
+.panel::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  opacity: 0.65;
 }
 
 .full-span {
@@ -362,27 +375,27 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 14px;
+  gap: 10px;
+  margin-bottom: 10px;
 }
 
 .panel-head h2 {
   margin: 0;
-  font-size: 17px;
+  font-size: 14.5px;
 }
 
 .layers-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
+  gap: 10px;
 }
 
 .layer-card {
   display: grid;
-  gap: 7px;
-  padding: 14px;
+  gap: 5px;
+  padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
   background: var(--subtle);
 }
 
@@ -453,7 +466,7 @@ onBeforeUnmount(() => {
 }
 
 .bar-track {
-  height: 8px;
+  height: 5px;
   border-radius: 999px;
   background: var(--muted-bg);
   overflow: hidden;
@@ -512,13 +525,14 @@ onBeforeUnmount(() => {
 
 .event-row {
   display: grid;
-  grid-template-columns: 128px 110px 130px minmax(0, 1fr);
-  gap: 10px;
+  grid-template-columns: 122px 104px 124px minmax(0, 1fr);
+  gap: 8px;
   align-items: center;
-  padding: 9px 12px;
-  border-radius: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-soft);
   background: var(--subtle);
-  font-size: 12px;
+  font-size: 11.5px;
 }
 
 .event-row[data-severity="warning"] {

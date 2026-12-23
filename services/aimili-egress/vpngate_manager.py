@@ -6095,6 +6095,16 @@ def safe_candidate_snapshot() -> list[dict[str, Any]]:
         if proto:
             item["proto"] = proto
         item.update(_favorite_fields_for_node(node))
+        cand_id = str(node.get("id") or "").strip()
+        if cand_id:
+            item.update(
+                _speedtest_fields_for(
+                    f"candidate:{cand_id}",
+                    cand_id,
+                    "",
+                    max_age=SPEEDTEST_CANDIDATE_DISPLAY_TTL_SECONDS,
+                )
+            )
         result.append(item)
     return result
 
@@ -8936,7 +8946,11 @@ def record_slot_egress_probe(
         return True
 
 SPEEDTEST_CACHE_TTL_SECONDS = 15.0
+SPEEDTEST_CANDIDATE_CACHE_TTL_SECONDS = 60.0
+SPEEDTEST_CANDIDATE_DISPLAY_TTL_SECONDS = 1800.0
+SPEEDTEST_CACHE_MAX_ENTRIES = 128
 SPEEDTEST_MIN_MEM_AVAILABLE_BYTES = 96 * 1024 * 1024
+SPEEDTEST_CANDIDATE_MIN_MEM_AVAILABLE_BYTES = 112 * 1024 * 1024
 SPEEDTEST_CONNECT_TIMEOUT = 6
 SPEEDTEST_MAX_TIME = 10
 SPEEDTEST_URLS = (
@@ -8981,12 +8995,33 @@ def _speed_diagnosis(
     return ""
 
 
-def _speedtest_fields_for(target_key: str, node_id: str, device: str) -> dict[str, Any]:
+def _prune_speedtest_cache_locked() -> None:
+    if len(_speedtest_cache) <= SPEEDTEST_CACHE_MAX_ENTRIES:
+        return
+    ordered = sorted(
+        _speedtest_cache.items(),
+        key=lambda item: float(item[1].get("tested_at") or 0),
+    )
+    for key, _ in ordered[: len(_speedtest_cache) - SPEEDTEST_CACHE_MAX_ENTRIES]:
+        _speedtest_cache.pop(key, None)
+
+
+def _speedtest_fields_for(
+    target_key: str,
+    node_id: str,
+    device: str,
+    *,
+    max_age: float | None = None,
+) -> dict[str, Any]:
     dns_timeouts = proxy_server.dns_failure_count(device) if device else 0
     with _speedtest_cache_lock:
         cached = dict(_speedtest_cache.get(target_key) or {})
     if not node_id or cached.get("node_id") != node_id:
         cached = {}
+    if cached and max_age is not None:
+        tested = float(cached.get("tested_at") or 0)
+        if tested <= 0 or (time.time() - tested) > max_age:
+            cached = {}
     ttfb_ms = parse_int(cached.get("ttfb_ms")) if cached else 0
     download_bps = parse_int(cached.get("download_bps")) if cached else 0
     tested_at = float(cached.get("tested_at") or 0) if cached else 0.0
@@ -9209,6 +9244,200 @@ def speedtest_slot(i: int) -> dict[str, Any]:
 
 def speedtest_standby(index: int) -> dict[str, Any]:
     return run_egress_speedtest("standby", index)
+
+
+def _run_interface_curl_speedtest(interface: str) -> dict[str, Any]:
+    last_error = "speedtest_failed"
+    write_fmt = (
+        '{"http":%{http_code},"ttfb":%{time_starttransfer},'
+        '"total":%{time_total},"bytes":%{size_download},"speed":%{speed_download}}'
+    )
+    for url in SPEEDTEST_URLS:
+        cmd = [
+            "curl",
+            "-sS",
+            "-L",
+            "--ipv4",
+            "--noproxy",
+            "*",
+            "--interface",
+            interface,
+            "-o",
+            os.devnull,
+            "--connect-timeout",
+            str(SPEEDTEST_CONNECT_TIMEOUT),
+            "--max-time",
+            str(SPEEDTEST_MAX_TIME),
+            "-w",
+            write_fmt,
+            url,
+        ]
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=SPEEDTEST_MAX_TIME + 3,
+            )
+            stdout = (res.stdout or "").strip()
+            if stdout:
+                metrics = json.loads(stdout)
+                http_code = int(metrics.get("http") or 0)
+                downloaded = int(metrics.get("bytes") or 0)
+                ttfb_s = float(metrics.get("ttfb") or 0.0)
+                total_s = float(metrics.get("total") or 0.0)
+                speed_bps = int(round(float(metrics.get("speed") or 0.0)))
+                if res.returncode == 0 and 200 <= http_code < 400 and downloaded > 0:
+                    ttfb_ms = max(1, int(round(ttfb_s * 1000.0))) if ttfb_s > 0 else 0
+                    if speed_bps <= 0 and total_s > 0:
+                        speed_bps = int(round(downloaded / max(total_s - ttfb_s, 0.05)))
+                    return {
+                        "ok": True,
+                        "ttfb_ms": ttfb_ms,
+                        "download_bps": max(0, speed_bps),
+                        "bytes": downloaded,
+                    }
+                if res.returncode == 28:
+                    last_error = "timeout"
+                else:
+                    last_error = f"http_{http_code}" if http_code else f"curl_exit_{res.returncode}"
+            else:
+                last_error = "timeout" if res.returncode == 28 else f"curl_exit_{res.returncode}"
+        except subprocess.TimeoutExpired:
+            last_error = "timeout"
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            last_error = type(exc).__name__.lower()
+    return {
+        "ok": False,
+        "ttfb_ms": 0,
+        "download_bps": 0,
+        "bytes": 0,
+        "error": last_error,
+    }
+
+
+def speedtest_candidate(candidate_id: str) -> dict[str, Any]:
+    """对候选节点池中的单个未连接节点执行临时隔离隧道流式测速（严格串行 + 112 MiB 内存护栏 + 必回收）。"""
+    node_id = str(candidate_id or "").strip()
+    if not node_id or len(node_id) > 256:
+        return {"ok": False, "error_code": "invalid_request"}
+    node = next((n for n in read_nodes() if str(n.get("id") or "").strip() == node_id), None)
+    if node is None:
+        return {"ok": False, "error_code": "candidate_not_found"}
+    if node.get("probe_status") != "available" or not str(node.get("config_text") or "").strip():
+        return {"ok": False, "error_code": "candidate_unavailable"}
+
+    target_key = f"candidate:{node_id}"
+    now = time.time()
+    with _speedtest_cache_lock:
+        cached = dict(_speedtest_cache.get(target_key) or {})
+    if (
+        cached
+        and cached.get("node_id") == node_id
+        and now - float(cached.get("tested_at") or 0) < SPEEDTEST_CANDIDATE_CACHE_TTL_SECONDS
+    ):
+        ttfb_ms = parse_int(cached.get("ttfb_ms"))
+        download_bps = parse_int(cached.get("download_bps"))
+        speedtest_ok = bool(cached.get("speedtest_ok"))
+        return {
+            "ok": True,
+            "target": target_key,
+            "node_id": node_id,
+            "speedtest_ok": speedtest_ok,
+            "ttfb_ms": ttfb_ms,
+            "download_bps": download_bps,
+            "bytes": parse_int(cached.get("bytes")),
+            "tested_at": float(cached.get("tested_at") or now),
+            "dns_timeouts_15m": 0,
+            "diagnosis": _speed_diagnosis(ttfb_ms, download_bps, 0, speedtest_ok),
+            "error": str(cached.get("error") or ""),
+            "cached": True,
+        }
+
+    mem_avail = _speedtest_mem_available_bytes()
+    if mem_avail is not None and mem_avail < SPEEDTEST_CANDIDATE_MIN_MEM_AVAILABLE_BYTES:
+        return {"ok": False, "error_code": "low_memory"}
+
+    if not _speedtest_lock.acquire(blocking=False):
+        return {"ok": False, "error_code": "speedtest_busy"}
+
+    probe_capacity_owned = False
+    tun_index = None
+    test_route_table = None
+    process = None
+    temp_path = test_config_path(f"speed_{node_id}")
+    try:
+        probe_capacity_owned = openvpn_probe_capacity.acquire(timeout=1.0)
+        if not probe_capacity_owned:
+            return {"ok": False, "error_code": "operation_busy"}
+
+        CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+        temp_path.write_text(str(node.get("config_text") or ""), encoding="utf-8")
+        tun_index = get_free_test_index()
+        interface = f"tun{tun_index}"
+        dial_ok, _dial_msg, process = run_openvpn_until_ready(
+            str(temp_path),
+            keep_alive=True,
+            route_nopull=True,
+            timeout=10,
+            dev=interface,
+            report_status=False,
+        )
+        if not dial_ok:
+            measurement = {"ok": False, "ttfb_ms": 0, "download_bps": 0, "bytes": 0, "error": "dial_failed"}
+        else:
+            test_route_table = TEST_ROUTE_TABLE_BASE + tun_index
+            if not setup_policy_routing(interface, test_route_table):
+                measurement = {"ok": False, "ttfb_ms": 0, "download_bps": 0, "bytes": 0, "error": "route_failed"}
+            else:
+                measurement = _run_interface_curl_speedtest(interface)
+
+        tested_at = time.time()
+        speedtest_ok = bool(measurement.get("ok"))
+        ttfb_ms = parse_int(measurement.get("ttfb_ms"))
+        download_bps = parse_int(measurement.get("download_bps"))
+        downloaded_bytes = parse_int(measurement.get("bytes"))
+        err_msg = str(measurement.get("error") or "")
+        diagnosis = _speed_diagnosis(ttfb_ms, download_bps, 0, speedtest_ok)
+        record = {
+            "node_id": node_id,
+            "speedtest_ok": speedtest_ok,
+            "ttfb_ms": ttfb_ms,
+            "download_bps": download_bps,
+            "bytes": downloaded_bytes,
+            "tested_at": tested_at,
+            "error": err_msg,
+        }
+        with _speedtest_cache_lock:
+            _speedtest_cache[target_key] = record
+            _prune_speedtest_cache_locked()
+        return {
+            "ok": True,
+            "target": target_key,
+            "node_id": node_id,
+            "speedtest_ok": speedtest_ok,
+            "ttfb_ms": ttfb_ms,
+            "download_bps": download_bps,
+            "bytes": downloaded_bytes,
+            "tested_at": tested_at,
+            "dns_timeouts_15m": 0,
+            "diagnosis": diagnosis,
+            "error": err_msg,
+            "cached": False,
+        }
+    finally:
+        if test_route_table is not None:
+            cleanup_policy_routing(test_route_table)
+        stop_process(process)
+        if tun_index is not None:
+            release_test_index(tun_index)
+        if probe_capacity_owned:
+            openvpn_probe_capacity.release()
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _speedtest_lock.release()
 
 
 def managed_slot_snapshot(i: int) -> dict[str, Any]:

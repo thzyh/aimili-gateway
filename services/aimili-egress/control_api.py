@@ -20,6 +20,7 @@ CAPABILITIES = [
     "candidate-countries.read",
     "candidates.refresh.country",
     "candidates.refresh.status",
+    "candidates.speedtest",
     "capacity.read",
     "capacity.update",
     "slots.create",
@@ -179,6 +180,13 @@ class ControlHandler(BaseHTTPRequestHandler):
             return
         if self.command == "GET" and path == f"{API_PREFIX}/candidates":
             self._manager_result(self.server.manager.safe_candidate_snapshot())
+            return
+        if self.command == "POST" and path == f"{API_PREFIX}/candidates/speedtest":
+            payload = self._read_object({"candidateId"})
+            candidate_id = str(payload.get("candidateId") or "").strip()
+            if not candidate_id or len(candidate_id) > 256:
+                raise ValueError("invalid request")
+            self._manager_result(self.server.manager.speedtest_candidate(candidate_id))
             return
         if self.command == "GET" and path == f"{API_PREFIX}/capacity":
             self._manager_result(self.server.manager.capacity_snapshot())

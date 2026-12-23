@@ -225,4 +225,8 @@ it('separates active exit replacement from standby replacement and pins extra fa
   expect(tbodyRows[1].attributes('data-favorite-row-id')).toBe('fav_offline_1')
   expect(tbodyRows[1].text()).toContain('暂离线')
   expect(tbodyRows[2].attributes('data-row-id')).toBe('cand-normal')
+
+  // Candidate row supports single-node speedtest button
+  await wrapper.get('[data-speedtest="cand-normal"]').trigger('click')
+  expect(wrapper.emitted('speedtest')?.[0]).toEqual([mixedRows[2]])
 })

@@ -168,19 +168,33 @@ class SpeedtestAndSlotTypeTests(unittest.TestCase):
             "cached": False,
         }
         manager.speedtest_main.return_value = {"ok": False, "error_code": "main_disabled"}
+        manager.speedtest_candidate.return_value = {
+            "ok": True,
+            "target": "candidate:jp-cand-1",
+            "node_id": "jp-cand-1",
+            "speedtest_ok": True,
+            "ttfb_ms": 510,
+            "download_bps": 1_320_000,
+            "bytes": 1_500_000,
+            "tested_at": time.time(),
+            "dns_timeouts_15m": 0,
+            "diagnosis": "healthy",
+            "cached": False,
+        }
 
         server = control_api.create_server(manager, ("127.0.0.1", 0), "tok-speed")
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             port = server.server_address[1]
-            for path, expected_target in (
-                ("/control/v1/slots/2/speedtest", "slot:2"),
-                ("/control/v1/standbys/3/speedtest", "standby:3"),
+            for path, payload_body, expected_target in (
+                ("/control/v1/slots/2/speedtest", b"{}", "slot:2"),
+                ("/control/v1/standbys/3/speedtest", b"{}", "standby:3"),
+                ("/control/v1/candidates/speedtest", b'{"candidateId":"jp-cand-1"}', "candidate:jp-cand-1"),
             ):
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}{path}",
-                    data=b"{}",
+                    data=payload_body,
                     method="POST",
                     headers={"Authorization": "Bearer tok-speed", "Content-Type": "application/json"},
                 )
@@ -191,6 +205,60 @@ class SpeedtestAndSlotTypeTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_speedtest_candidate_dials_temp_tunnel_cleans_up_and_caches(self) -> None:
+        fake_node = {
+            "id": "jp-cand-99",
+            "probe_status": "available",
+            "config_text": "client\ndev tun\n",
+        }
+        fake_proc = mock.MagicMock()
+        with (
+            mock.patch.object(vm, "read_nodes", return_value=[fake_node]),
+            mock.patch.object(vm, "_speedtest_mem_available_bytes", return_value=180 * 1024 * 1024),
+            mock.patch.object(vm, "get_free_test_index", return_value=77),
+            mock.patch.object(vm, "release_test_index") as release_idx,
+            mock.patch.object(vm, "run_openvpn_until_ready", return_value=(True, "ok", fake_proc)),
+            mock.patch.object(vm, "setup_policy_routing", return_value=True),
+            mock.patch.object(vm, "cleanup_policy_routing") as cleanup_route,
+            mock.patch.object(vm, "stop_process") as stop_proc,
+            mock.patch.object(
+                vm,
+                "_run_interface_curl_speedtest",
+                return_value={"ok": True, "ttfb_ms": 530, "download_bps": 1_650_000, "bytes": 1_500_000},
+            ) as curl_mock,
+        ):
+            res = vm.speedtest_candidate("jp-cand-99")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["speedtest_ok"])
+            self.assertFalse(res["cached"])
+            self.assertEqual(res["ttfb_ms"], 530)
+            self.assertEqual(res["diagnosis"], "healthy")
+            cleanup_route.assert_called_once()
+            stop_proc.assert_called_once_with(fake_proc)
+            release_idx.assert_called_once_with(77)
+
+            # Immediate repeat hits 60s cache without redialing
+            res2 = vm.speedtest_candidate("jp-cand-99")
+            self.assertTrue(res2["ok"])
+            self.assertTrue(res2["cached"])
+            self.assertEqual(curl_mock.call_count, 1)
+
+            # Snapshot fields include cached candidate speedtest
+            fields = vm._speedtest_fields_for("candidate:jp-cand-99", "jp-cand-99", "", max_age=1800.0)
+            self.assertEqual(fields["ttfb_ms"], 530)
+            self.assertEqual(fields["download_bps"], 1_650_000)
+
+        # Memory guard (< 112 MiB) rejects candidate speedtest
+        with vm._speedtest_cache_lock:
+            vm._speedtest_cache.clear()
+        with (
+            mock.patch.object(vm, "read_nodes", return_value=[fake_node]),
+            mock.patch.object(vm, "_speedtest_mem_available_bytes", return_value=100 * 1024 * 1024),
+        ):
+            low = vm.speedtest_candidate("jp-cand-99")
+            self.assertFalse(low["ok"])
+            self.assertEqual(low["error_code"], "low_memory")
 
 
 if __name__ == "__main__":

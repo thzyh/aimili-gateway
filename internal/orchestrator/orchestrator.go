@@ -168,6 +168,10 @@ type speedtestAimiliClient interface {
 	SpeedtestSlot(context.Context, int) (aimili.SpeedtestResult, error)
 }
 
+type candidateSpeedtestAimiliClient interface {
+	SpeedtestCandidate(context.Context, string) (aimili.SpeedtestResult, error)
+}
+
 type mainAssignmentAimiliClient interface {
 	MainAssignment(context.Context) (aimili.MainAssignmentStatus, error)
 	StageMainAssignment(context.Context, aimili.MainAssignmentRequest) (aimili.MainAssignmentStatus, error)
@@ -779,6 +783,35 @@ func (o *Orchestrator) Speedtest(ctx context.Context, id string) (aimili.Speedte
 	}
 	group, err := o.store.GetProxyGroup(ctx, trimmed)
 	if err != nil {
+		if errors.Is(err, store.ErrProxyGroupNotFound) {
+			candClient, ok := o.aimili.(candidateSpeedtestAimiliClient)
+			if !ok {
+				return aimili.SpeedtestResult{}, &Error{Code: "not_found"}
+			}
+			candidates, candErr := o.aimili.Candidates(ctx)
+			if candErr != nil {
+				return aimili.SpeedtestResult{}, operationError(candErr)
+			}
+			for _, candidate := range candidates {
+				cid := strings.TrimSpace(candidate.ID)
+				if cid == "" {
+					continue
+				}
+				matched := cid == trimmed
+				if !matched {
+					if identity, idErr := domain.NewProxyGroupIdentity(candidate.CountryCode, domain.ProxyType(candidate.ProxyType), cid); idErr == nil && identity.ID == trimmed {
+						matched = true
+					}
+				}
+				if matched {
+					result, testErr := candClient.SpeedtestCandidate(ctx, cid)
+					if testErr != nil {
+						return aimili.SpeedtestResult{}, operationError(testErr)
+					}
+					return result, nil
+				}
+			}
+		}
 		return aimili.SpeedtestResult{}, operationError(err)
 	}
 	if group.AimiliSlot < 0 {

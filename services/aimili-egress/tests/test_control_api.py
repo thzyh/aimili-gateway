@@ -245,6 +245,7 @@ class ControlAPITests(unittest.TestCase):
                 "candidate-countries.read",
                 "candidates.refresh.country",
                 "candidates.refresh.status",
+                "candidates.speedtest",
                 "capacity.read",
                 "capacity.update",
                 "slots.create",

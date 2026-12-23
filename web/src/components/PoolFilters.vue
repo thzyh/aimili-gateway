@@ -29,7 +29,7 @@ const emit = defineEmits<{
 <template>
   <div class="filters" aria-label="节点筛选">
     <label class="search-box">
-      <AppIcon name="search" :size="14" class="search-icon" />
+      <AppIcon name="search" :size="13" class="search-icon" />
       <input
         data-search-filter
         type="search"
@@ -100,10 +100,10 @@ const emit = defineEmits<{
       type="button"
       data-open-favorites
       class="fav-manage-btn"
-      title="查看与管理全部收藏节点（含当前离线收藏）"
+      title="查看与管理全部收藏节点（含离线收藏与备注）"
       @click="emit('open-favorites')"
     >
-      收藏管理<span v-if="typeof favoritesCount === 'number'" class="mono"> ({{ favoritesCount }})</span>
+      ★ 收藏<span v-if="typeof favoritesCount === 'number'" class="mono">({{ favoritesCount }})</span>
     </button>
   </div>
 </template>
@@ -113,7 +113,7 @@ const emit = defineEmits<{
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
   width: 100%;
 }
@@ -122,63 +122,71 @@ const emit = defineEmits<{
   position: relative;
   display: flex;
   align-items: center;
-  flex: 1 1 180px;
-  min-width: 160px;
+  flex: 1 1 160px;
+  min-width: 140px;
 }
 
 .search-icon {
   position: absolute;
-  left: 10px;
+  left: 8px;
   color: var(--muted-text);
   pointer-events: none;
 }
 
 .search-box input {
   width: 100%;
-  height: 36px;
-  padding: 0 10px 0 32px;
+  height: 30px;
+  padding: 0 8px 0 26px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--input);
   color: var(--text);
   font: inherit;
-  font-size: 13px;
+  font-size: 12px;
+}
+
+.search-box input:focus,
+.filters select:focus {
+  border-color: var(--accent);
+}
+
+.filters select {
+  height: 30px;
+  min-width: 96px;
+  padding: 0 20px 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--input);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.filters select.country-filter {
+  flex: 0 1 142px;
+  min-width: 118px;
 }
 
 .fav-manage-btn {
-  height: 36px;
-  padding: 0 11px;
-  border: 1px solid var(--border);
+  min-height: 30px;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border));
   border-radius: var(--radius-sm);
-  background: var(--panel);
-  color: var(--text);
+  background: color-mix(in srgb, var(--warning) 10%, var(--panel));
+  color: var(--warning);
   font: inherit;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
 }
 
 .fav-manage-btn:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-.filters select {
-  height: 36px;
-  min-width: 104px;
-  padding: 0 24px 0 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--input);
-  color: var(--text);
-  font: inherit;
-  font-size: 13px;
-}
-
-.filters select.country-filter {
-  flex: 0 1 156px;
-  min-width: 132px;
+  filter: none;
+  box-shadow: none;
+  border-color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 16%, var(--panel));
 }
 
 @media (max-width: 640px) {

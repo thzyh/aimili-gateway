@@ -87,9 +87,6 @@ let destroyed = false
 const dismissedRefreshStorageKey = 'aimili-gateway:pool-refresh-notice-dismissed:v1'
 
 const title = computed(() => props.protocol === 'vless' ? 'VPN 节点池' : 'SOCKS5H 代理池')
-const description = computed(() => props.protocol === 'vless'
-  ? '每个逻辑出口可独立使用 TCP/Vision、XHTTP/REALITY 或 Hysteria2；mixed/SOCKS5H 始终保持不变。'
-  : '每个在线出口对应一个支持代理 DNS 的 SOCKS5H 地址。')
 
 const countries = computed(() => {
   const officialNames = new Map(candidateCountries.value.map(item => [item.code.trim().toUpperCase(), countryDisplayName(item.code, [item])]))
@@ -258,15 +255,13 @@ const proxyTypeLabel = (row: ProxyGroupPayload) =>
 const standbyCandidateLabel = (row: ProxyGroupPayload) => {
   const scorePart = row.qualityScore && row.qualityScore > 0 ? ` · ${Math.round(row.qualityScore)}分` : ''
   const protoPart = row.proto ? ` · ${row.proto.toUpperCase()}` : ''
-  return `${row.isFavorite ? '★ ' : ''}${countryDisplayName(row.countryCode, [{ code: row.countryCode, name: row.countryName || row.countryCode }])} · ${proxyTypeLabel(row)}${scorePart}${protoPart} · ${row.exitIp || row.candidateIp || '尚无出口 IP'}${row.candidateLatencyMs ? ` · ${row.candidateLatencyMs} ms` : ''}`
+  const speedPart = row.speedTestedAt && row.downloadBps && row.downloadBps > 0
+    ? ` · 实测 ${formatDownloadSpeed(row.downloadBps)}`
+    : ''
+  return `${row.isFavorite ? '★ ' : ''}${countryDisplayName(row.countryCode, [{ code: row.countryCode, name: row.countryName || row.countryCode }])} · ${proxyTypeLabel(row)}${scorePart}${protoPart}${speedPart} · ${row.exitIp || row.candidateIp || '尚无出口 IP'}${row.candidateLatencyMs ? ` · ${row.candidateLatencyMs} ms` : ''}`
 }
 const standbySummaryState = (row: DedicatedStandbyPayload) =>
   ({ disabled: '未启用', preparing: '正在准备', ready: '已就绪', degraded: '检查异常', waiting_manual: '等待人工处理', retry_wait: '等待重试' } as Record<string, string>)[row.status] || '尚无状态'
-const standbySummaryMeta = (row: DedicatedStandbyPayload) => {
-  const scorePart = row.quality_score && row.quality_score > 0 ? ` · ${Math.round(row.quality_score)}分` : ''
-  const protoPart = row.proto ? ` ${row.proto.toUpperCase()}` : ''
-  return `${standbyTargetLabel(row)} · ${standbySummaryState(row)} · ${row.egress_ok ? '真实出口有效' : '真实出口未就绪'}${row.exit_ip || row.candidate_ip ? ` · ${row.exit_ip || row.candidate_ip}` : ''}${scorePart}${protoPart}`
-}
 const lastSyncedLabel = computed(() => {
   if (!lastSyncedAt.value) return '刚刚同步'
   return new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(lastSyncedAt.value))
@@ -901,26 +896,39 @@ async function checkRow(row: ProxyGroupPayload): Promise<void> {
 }
 
 async function speedtestRow(row: ProxyGroupPayload): Promise<void> {
-  const subject = row.egressSource === 'main' ? '主连接' : row.slotNumber ? `出口 ${row.slotNumber}` : `${row.countryName || row.countryCode}出口`
+  const isCandidate = row.status === 'standby'
+  const subject = isCandidate
+    ? `候选节点 ${row.exitIp || row.candidateIp || row.countryCode}`
+    : row.egressSource === 'main'
+      ? '主连接'
+      : row.slotNumber
+        ? `出口 ${row.slotNumber}`
+        : `${row.countryName || row.countryCode}出口`
   setRowBusy(row.id, true)
   setSpeedtestRowBusy(row.id, true)
-  topNotice.value = makeNotice('progress', `正在对${subject}执行实机测速`, '通过服务端流式下载 1.5 MB 样本测量首包延迟 (TTFB)、下载速度与近 15 分钟 DNS 状态，不会中断已有连接。')
+  topNotice.value = makeNotice(
+    'progress',
+    `正在对${subject}执行实机测速`,
+    isCandidate
+      ? '正在隔离临时隧道拨号并流式下载 1.5 MB 测真实速度（约 4–10 秒），测完立即销毁回收，不影响在线出口。'
+      : '通过服务端流式下载 1.5 MB 样本测量首包延迟 (TTFB)、下载速度与近 15 分钟 DNS 状态，不会中断已有连接。',
+  )
   try {
     const result = await apiFetch<SpeedtestPayload>(`/api/v1/proxy-groups/${row.id}/speedtest`, { method: 'POST', body: '{}' })
     const diagText = speedDiagnosisLabel(result.diagnosis) || '已测'
     const dnsText = result.dns_timeouts_15m > 0 ? ` · 近15分钟 DNS 超时 ${result.dns_timeouts_15m} 次` : ''
-    const cacheText = result.cached ? '（15秒缓存）' : ''
+    const cacheText = result.cached ? (isCandidate ? '（60秒缓存）' : '（15秒缓存）') : ''
     if (result.speedtest_ok) {
       topNotice.value = makeNotice(
         result.diagnosis === 'congested' ? 'error' : result.diagnosis === 'slow' ? 'info' : 'success',
         `${subject}实机测速完成 · ${diagText}${cacheText}`,
-        `首包延迟 TTFB ${formatTtfb(result.ttfb_ms)} · 下载速度 ${formatDownloadSpeed(result.download_bps)}${dnsText}（服务端实测：VPS → 出口隧道）`,
+        `首包延迟 TTFB ${formatTtfb(result.ttfb_ms)} · 下载速度 ${formatDownloadSpeed(result.download_bps)}${dnsText}（服务端实测）`,
       )
     } else {
       topNotice.value = makeNotice(
         'error',
         `${subject}实机测速超时或拥堵${cacheText}`,
-        `本次流式测速未能完成（${result.error || 'timeout'}）${dnsText}；建议对比专属热备或更换节点。`,
+        `本次流式测速未能完成（${result.error || 'timeout'}）${dnsText}；建议优先选择其他畅通节点。`,
       )
     }
     await loadGroups(false)
@@ -1083,18 +1091,17 @@ function formatRefreshTime(value?: number): string {
 <template>
   <AppShell>
     <section class="page-heading">
-      <div>
-        <p class="eyebrow">ONLINE EGRESS POOL</p>
+      <div class="heading-left">
         <h1>{{ title }}</h1>
-        <p class="subtitle">{{ description }}</p>
+        <span class="proto-spec mono">{{ protocol === 'vless' ? 'TCP · XHTTP · HY2' : 'SOCKS5H · DNS' }}</span>
       </div>
       <div class="heading-actions">
         <button data-refresh-all class="secondary" :disabled="busy !== ''" @click="refreshAllCountries">
-          <AppIcon name="refresh" :size="14" />
-          <span>{{ busy === 'all-country-refresh' ? '正在刷新…' : '刷新所有国家' }}</span>
+          <AppIcon name="refresh" :size="13" />
+          <span>{{ busy === 'all-country-refresh' ? '刷新中…' : '刷新所有国家' }}</span>
         </button>
         <button data-check-all class="secondary" :disabled="busy !== ''" @click="checkAllRows">
-          <AppIcon name="activity" :size="14" />
+          <AppIcon name="activity" :size="13" />
           <span>{{ busy === 'check-all' ? `检测中 ${checkProgress}` : '检测全部出口' }}</span>
         </button>
         <button
@@ -1104,7 +1111,7 @@ function formatRefreshTime(value?: number): string {
           :title="supplementCountry ? '检测该国全部官方候选；最终受全局保护上限限制' : '请先在“补充国家”中选择国家'"
           @click="refreshCountry"
         >
-          <span>{{ busy === 'country-refresh' ? '正在检测…' : supplementCountry ? '优先检测该国家' : '请先选择补充国家' }}</span>
+          <span>{{ busy === 'country-refresh' ? '检测中…' : supplementCountry ? '优先检测该国家' : '请先选择补充国家' }}</span>
         </button>
         <button
           v-if="protocol === 'vless'"
@@ -1112,7 +1119,7 @@ function formatRefreshTime(value?: number): string {
           :disabled="busy !== '' || !subscriptionReady"
           @click="copySubscription"
         >
-          <AppIcon name="copy" :size="14" />
+          <AppIcon name="copy" :size="13" />
           <span>复制节点订阅</span>
         </button>
         <button
@@ -1122,15 +1129,15 @@ function formatRefreshTime(value?: number): string {
           :disabled="busy !== ''"
           @click="rotateSOCKS5HCredentials"
         >
-          <AppIcon name="key" :size="14" />
-          <span>{{ busy === 'rotate-socks-credentials' ? '正在更换…' : '随机更换用户名和密码' }}</span>
+          <AppIcon name="key" :size="13" />
+          <span>{{ busy === 'rotate-socks-credentials' ? '更换中…' : '随机更换用户名和密码' }}</span>
         </button>
         <button data-copy-all class="secondary" :disabled="busy !== ''" @click="copyAll">
-          <AppIcon name="copy" :size="14" />
-          <span>复制节点列表</span>
+          <AppIcon name="copy" :size="13" />
+          <span>复制列表</span>
         </button>
         <button data-export class="secondary" :disabled="busy !== ''" @click="exportRows">
-          <AppIcon name="download" :size="14" />
+          <AppIcon name="download" :size="13" />
           <span>导出</span>
         </button>
       </div>
@@ -1154,62 +1161,7 @@ function formatRefreshTime(value?: number): string {
     />
 
     <UiNotice v-if="topNotice" :key="topNotice.id" data-top-notice :notice="topNotice" @close="topNotice = null" />
-
-    <section class="pool-toolbar">
-      <PoolFilters
-        :countries="countries"
-        :official-countries="officialCountries"
-        :country="country"
-        :supplement-country="supplementCountry"
-        :proxy-type="proxyType"
-        :status="status"
-        :sort="sort"
-        :search="search"
-        :favorites-count="favoritesList.length"
-        @country="country = $event"
-        @supplement-country="supplementCountry = $event"
-        @proxy-type="proxyType = $event"
-        @status="status = $event"
-        @sort="sort = $event"
-        @search="search = $event"
-        @open-favorites="favoritesOpen = true; void loadFavorites()"
-      />
-      <div data-pool-stats class="pool-stats">
-        <span data-pool-stats-official class="pool-stat official">官方 <strong class="mono">{{ officialCandidateTotal }}</strong></span>
-        <span data-pool-stats-valid class="pool-stat valid" title="本机已检测通过并保留的有效缓存节点（含上方运行中与热备占用）">候选节点 <strong class="mono">{{ poolStats?.validNodeCount ?? '—' }}</strong> 个</span>
-        <span
-          data-pool-stats-type
-          class="pool-stat type-breakdown"
-          title="下方未占用可选节点的 IP 类型分布（已排除上方运行中与专属热备占用的节点）"
-        >
-          可选 <strong class="mono">{{ standbyCandidateRows.length }}</strong>：住宅 <strong class="mono">{{ residentialCandidateCount }}</strong> · 公开代理 <strong class="mono">{{ publicProxyCandidateCount }}</strong><template v-if="datacenterOnlyCandidateCount > 0"> · 机房 <strong class="mono">{{ datacenterOnlyCandidateCount }}</strong></template>
-        </span>
-        <span data-pool-stats-countries class="pool-stat countries"><strong class="mono">{{ poolStats?.validCountryCount ?? countries.length }}</strong> 国</span>
-      </div>
-    </section>
-
     <UiNotice v-if="refreshNotice" :key="refreshNotice.id" data-refresh-notice class="refresh-notice" :notice="refreshNotice" @close="dismissRefreshNotice" />
-
-    <section v-if="dedicatedStandbys.length > 0" data-dedicated-standbys class="standby-summary-bar">
-      <div class="standby-summary-heading">
-        <div>
-          <p class="eyebrow">DEDICATED HOT STANDBY</p>
-          <strong>专属热备用</strong>
-          <span>{{ standbyReadyCount }}/{{ standbyTargetCount }} 已就绪</span>
-        </div>
-        <span v-if="standbyManualCount" class="standby-summary-warning">{{ standbyManualCount }} 个等待人工处理</span>
-      </div>
-      <div class="standby-summary-items">
-        <span
-          v-for="row in dedicatedStandbys"
-          :key="row.index"
-          :data-standby-summary="row.index"
-          :class="['standby-summary-item mono', { ready: row.status === 'ready', fault: row.status === 'waiting_manual' }]"
-        >
-          {{ standbySummaryMeta(row) }}
-        </span>
-      </div>
-    </section>
 
     <div v-if="loading" class="loading-skeleton" role="status" aria-live="polite">
       <div class="skeleton-card" />
@@ -1238,7 +1190,42 @@ function formatRefreshTime(value?: number): string {
       @standby-promote="openStandbyPromote"
       @standby-speedtest="speedtestStandby"
       @toggle-favorite="toggleFavorite"
-    />
+    >
+      <template #candidate-stats>
+        <div data-pool-stats class="pool-stats">
+          <span data-pool-stats-official class="pool-stat official">官方 <strong class="mono">{{ officialCandidateTotal }}</strong></span>
+          <span data-pool-stats-valid class="pool-stat valid" title="本机已检测通过并保留的有效缓存节点（含上方运行中与热备占用）">候选节点 <strong class="mono">{{ poolStats?.validNodeCount ?? '—' }}</strong> 个</span>
+          <span
+            data-pool-stats-type
+            class="pool-stat type-breakdown"
+            title="未占用可选节点的 IP 类型分布"
+          >
+            可选 <strong class="mono">{{ standbyCandidateRows.length }}</strong>：住宅 <strong class="mono">{{ residentialCandidateCount }}</strong> · 公开代理 <strong class="mono">{{ publicProxyCandidateCount }}</strong><template v-if="datacenterOnlyCandidateCount > 0"> · 机房 <strong class="mono">{{ datacenterOnlyCandidateCount }}</strong></template>
+          </span>
+          <span data-pool-stats-countries class="pool-stat countries"><strong class="mono">{{ poolStats?.validCountryCount ?? countries.length }}</strong> 国</span>
+        </div>
+      </template>
+      <template #candidate-filters>
+        <PoolFilters
+          :countries="countries"
+          :official-countries="officialCountries"
+          :country="country"
+          :supplement-country="supplementCountry"
+          :proxy-type="proxyType"
+          :status="status"
+          :sort="sort"
+          :search="search"
+          :favorites-count="favoritesList.length"
+          @country="country = $event"
+          @supplement-country="supplementCountry = $event"
+          @proxy-type="proxyType = $event"
+          @status="status = $event"
+          @sort="sort = $event"
+          @search="search = $event"
+          @open-favorites="favoritesOpen = true; void loadFavorites()"
+        />
+      </template>
+    </PoolTable>
 
     <FavoritesDialog
       v-if="favoritesOpen"
@@ -1511,10 +1498,35 @@ function formatRefreshTime(value?: number): string {
 <style scoped>
 .page-heading {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
-  gap: 20px;
-  margin-bottom: 18px;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin-bottom: 10px;
+}
+
+.heading-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.page-heading h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 760;
+  letter-spacing: -0.02em;
+}
+
+.proto-spec {
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
 }
 
 .promote-compare {
@@ -1811,57 +1823,48 @@ function formatRefreshTime(value?: number): string {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 8px;
+  gap: 6px;
 }
 
 [data-top-notice],
 .refresh-notice {
-  margin: 0 0 14px;
-}
-
-.pool-toolbar {
-  display: grid;
-  gap: 10px;
-  margin-bottom: 14px;
-  padding: 12px 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--panel);
-  box-shadow: var(--shadow-soft);
+  margin: 0 0 10px;
 }
 
 .pool-stats {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
-  padding-top: 9px;
-  border-top: 1px solid var(--border-soft);
-  font-size: 12px;
+  gap: 5px;
+  font-size: 11px;
 }
 
 .pool-stat {
   display: inline-flex;
   align-items: baseline;
-  gap: 4px;
-  padding: 5px 10px;
+  gap: 3px;
+  padding: 2px 7px;
   border: 1px solid var(--border);
-  border-radius: 999px;
-  font-weight: 700;
+  border-radius: 5px;
+  font-weight: 600;
   background: var(--panel);
+  color: var(--text-secondary);
 }
 
 .pool-stat.official {
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
   color: var(--accent);
   background: var(--accent-soft);
 }
 
 .pool-stat.valid {
+  border-color: color-mix(in srgb, var(--healthy) 28%, var(--border));
   color: var(--healthy);
   background: var(--healthy-soft);
 }
 
 .pool-stat.countries {
+  border-color: color-mix(in srgb, var(--residential-fg) 28%, var(--border));
   color: var(--residential-fg);
   background: var(--residential-bg);
 }

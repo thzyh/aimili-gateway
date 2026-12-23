@@ -8,8 +8,13 @@ body {
   margin: 0;
   min-width: 20rem;
   min-height: 100vh;
-  background: var(--bg);
+  background-color: var(--bg);
+  background-image: var(--bg-glow), var(--bg-grid);
+  background-size: 100% 100%, 24px 24px;
+  background-attachment: fixed;
   color: var(--text);
+  font-size: 13px;
+  line-height: 1.45;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -17,23 +22,25 @@ button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  min-height: 36px;
-  padding: 0 14px;
-  border: 1px solid transparent;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 11px;
+  border: 1px solid color-mix(in srgb, var(--accent) 50%, transparent);
   border-radius: var(--radius-sm);
-  background: var(--accent);
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
   color: #ffffff;
   cursor: pointer;
   font: inherit;
-  font-weight: 650;
-  font-size: 13px;
+  font-weight: 600;
+  font-size: 12px;
   line-height: 1;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s ease, opacity 0.15s ease;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
 }
 
 button:hover:not(:disabled) {
-  background: var(--accent-hover);
+  filter: brightness(1.06);
+  box-shadow: var(--tech-glow);
 }
 
 button.secondary {
@@ -43,8 +50,10 @@ button.secondary {
 }
 
 button.secondary:hover:not(:disabled) {
+  filter: none;
   border-color: var(--border-strong);
   background: var(--hover);
+  box-shadow: none;
 }
 
 button.ghost-button {
@@ -54,14 +63,16 @@ button.ghost-button {
 }
 
 button.ghost-button:hover:not(:disabled) {
+  filter: none;
   border-color: var(--border-strong);
   color: var(--text);
   background: var(--subtle);
+  box-shadow: none;
 }
 
 button:disabled {
   cursor: not-allowed;
-  opacity: 0.5;
+  opacity: 0.45;
 }
 
 button:focus-visible,
@@ -69,28 +80,28 @@ a:focus-visible,
 select:focus-visible,
 input:focus-visible,
 textarea:focus-visible {
-  outline: 3px solid var(--focus);
-  outline-offset: 2px;
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
 
 .mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   font-variant-numeric: tabular-nums;
 }
 
 .latency-fast {
   color: var(--healthy);
-  font-weight: 700;
+  font-weight: 650;
 }
 
 .latency-medium {
   color: var(--warning);
-  font-weight: 700;
+  font-weight: 650;
 }
 
 .latency-slow {
   color: var(--danger);
-  font-weight: 700;
+  font-weight: 650;
 }
 
 .latency-unknown {

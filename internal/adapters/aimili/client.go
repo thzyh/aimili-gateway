@@ -91,6 +91,10 @@ type Candidate struct {
 	Score           int     `json:"score"`
 	ProbeStatus     string  `json:"probe_status"`
 	LastProbeAt     float64 `json:"last_probe_at"`
+	TTFBMS          int     `json:"ttfb_ms,omitempty"`
+	DownloadBPS     int64   `json:"download_bps,omitempty"`
+	SpeedTestedAt   float64 `json:"speed_tested_at,omitempty"`
+	SpeedDiagnosis  string  `json:"speed_diagnosis,omitempty"`
 }
 
 type CandidateCountry struct {

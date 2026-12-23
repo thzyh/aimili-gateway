@@ -413,6 +413,10 @@ func (o *Orchestrator) Pool(ctx context.Context) ([]domain.ProxyGroup, error) {
 			standby.ExitIPCheckedAt = candidate.ExitIPCheckedAt
 		}
 		standby.CandidateLatencyMS = candidate.LatencyMS
+		standby.TTFBMS = candidate.TTFBMS
+		standby.DownloadBPS = candidate.DownloadBPS
+		standby.SpeedTestedAt = candidate.SpeedTestedAt
+		standby.SpeedDiagnosis = strings.TrimSpace(candidate.SpeedDiagnosis)
 		standby.Status = domain.ProxyGroupStandby
 		appendUnique(standby)
 	}
