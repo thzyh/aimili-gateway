@@ -162,4 +162,67 @@ it('renders speedtest telemetry, diagnosis chips, and emits speedtest events for
   await wrapper.get('[data-standby-speedtest="agw-main"]').trigger('click')
   expect(wrapper.emitted('standby-speedtest')?.[0]).toEqual([telemetryRows[0], telemetryStandbys[0]])
   expect(wrapper.find('[data-standby-speedtest="slot-one"]').exists()).toBe(false)
+
+  // Manual dismiss of active & standby speedtest strips and re-show upon re-trigger
+  await wrapper.get('[data-speedtest-dismiss="slot-one"]').trigger('click')
+  expect(wrapper.find('[data-row-speedtest="slot-one"]').exists()).toBe(false)
+  await wrapper.get('[data-speedtest="slot-one"]').trigger('click')
+  expect(wrapper.find('[data-row-speedtest="slot-one"]').exists()).toBe(true)
+
+  await wrapper.get('[data-standby-speedtest-dismiss="agw-main"]').trigger('click')
+  expect(wrapper.find('[data-standby-speed-info="agw-main"]').exists()).toBe(false)
+  await wrapper.get('[data-standby-speedtest="agw-main"]').trigger('click')
+  expect(wrapper.find('[data-standby-speed-info="agw-main"]').exists()).toBe(true)
+})
+
+it('separates active exit replacement from standby replacement and pins extra favorites at top of candidate pool', async () => {
+  const extraFavorites = [
+    {
+      id: 'fav_online_1',
+      node_id: 'JP_131.129.255.200_29163_udp',
+      ip: '131.129.255.200',
+      exit_ip: '131.129.255.200',
+      country_short: 'JP',
+      country: 'Japan',
+      proxy_type: 'residential',
+      online: true,
+      in_use_by: 'slot:2',
+      quality_score: 86,
+      proto: 'udp',
+      created_at: 1_700_000_000,
+      updated_at: 1_700_000_000,
+      last_seen_at: 1_700_000_000,
+    },
+    {
+      id: 'fav_offline_1',
+      node_id: 'JP_180.53.88.29_1194_tcp',
+      ip: '180.53.88.29',
+      exit_ip: '180.53.88.29',
+      country_short: 'JP',
+      country: 'Japan',
+      proxy_type: 'residential',
+      online: false,
+      created_at: 1_700_000_000,
+      updated_at: 1_700_000_000,
+      last_seen_at: 1_700_000_000,
+    },
+  ]
+  const mixedRows = [
+    ...rows,
+    { id: 'cand-normal', countryCode: 'JP', countryName: '日本', proxyType: 'datacenter', status: 'standby', fixed: false, vlessPort: 0, mixedPort: 0, candidateIp: '198.51.100.99', exitIp: '198.51.100.99', candidateLatencyMs: 120, vlessLatencyMs: 0, socksLatencyMs: 0, version: 1 },
+  ] as ProxyGroupPayload[]
+  const wrapper = mount(PoolTable, {
+    props: { rows: mixedRows, protocol: 'vless', busy: '', standbys, extraFavorites },
+  })
+  await wrapper.get('[data-replace-active="slot-one"]').trigger('click')
+  expect(wrapper.emitted('replace-active')?.[0]).toEqual([mixedRows[1]])
+  expect(wrapper.get('[data-standby-cell="slot-one"]').find('[data-standby-manual="slot-one"]').exists()).toBe(true)
+
+  const tbodyRows = wrapper.findAll('tbody tr')
+  expect(tbodyRows).toHaveLength(3)
+  expect(tbodyRows[0].attributes('data-favorite-row-id')).toBe('fav_online_1')
+  expect(tbodyRows[0].text()).toContain('出口位 3 使用中')
+  expect(tbodyRows[1].attributes('data-favorite-row-id')).toBe('fav_offline_1')
+  expect(tbodyRows[1].text()).toContain('暂离线')
+  expect(tbodyRows[2].attributes('data-row-id')).toBe('cand-normal')
 })

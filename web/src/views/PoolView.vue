@@ -20,7 +20,6 @@ import {
 } from '../api/client'
 import AppIcon from '../components/AppIcon.vue'
 import AppShell from '../components/AppShell.vue'
-import CountryAvailability from '../components/CountryAvailability.vue'
 import FavoritesDialog from '../components/FavoritesDialog.vue'
 import PoolFilters from '../components/PoolFilters.vue'
 import PoolSummaryBar from '../components/PoolSummaryBar.vue'
@@ -175,6 +174,47 @@ const standbyCandidateRows = computed(() => groups.value.filter(row => row.statu
 const residentialCandidateCount = computed(() => standbyCandidateRows.value.filter(row => row.proxyType === 'residential').length)
 const publicProxyCandidateCount = computed(() => standbyCandidateRows.value.filter(row => row.proxyType !== 'residential' && row.ipQuality === 'proxy').length)
 const datacenterOnlyCandidateCount = computed(() => standbyCandidateRows.value.filter(row => row.proxyType !== 'residential' && row.ipQuality !== 'proxy').length)
+
+const extraFavoriteCandidateRows = computed<FavoriteNodePayload[]>(() => {
+  const existingStandby = rows.value.filter(row => runtimeRank(row) === null)
+  const existingFavIds = new Set(existingStandby.map(row => row.favoriteId).filter(Boolean))
+  const existingIPs = new Set(
+    existingStandby.flatMap(row => [row.exitIp, row.candidateIp]).filter(Boolean),
+  )
+  const kw = search.value.trim().toLowerCase()
+  return favoritesList.value
+    .filter(fav => {
+      if (existingFavIds.has(fav.id)) return false
+      if ((fav.exit_ip && existingIPs.has(fav.exit_ip)) || (fav.ip && existingIPs.has(fav.ip))) return false
+      const favCountry = (fav.country_short || '').trim().toUpperCase()
+      if (country.value && favCountry !== country.value) return false
+      const favType: ProxyType = fav.proxy_type === 'residential' ? 'residential' : 'datacenter'
+      if (proxyType.value && favType !== proxyType.value) return false
+      if (status.value === 'standby' || status.value === 'fault' || status.value === 'processing') return false
+      if (status.value === 'ready' && !fav.online) return false
+      if (kw) {
+        const hay = [
+          fav.id,
+          fav.node_id,
+          fav.ip,
+          fav.exit_ip,
+          favCountry,
+          fav.country,
+          countryDisplayName(favCountry, [{ code: favCountry, name: fav.country || favCountry }]),
+          fav.note,
+        ].filter(Boolean).join(' ').toLowerCase()
+        if (!hay.includes(kw)) return false
+      }
+      return true
+    })
+    .sort((a, b) => {
+      const onlineDiff = (a.online ? 0 : 1) - (b.online ? 0 : 1)
+      if (onlineDiff !== 0) return onlineDiff
+      const scoreDiff = (b.quality_score ?? -1) - (a.quality_score ?? -1)
+      if (scoreDiff !== 0) return scoreDiff
+      return (b.last_seen_at ?? 0) - (a.last_seen_at ?? 0)
+    })
+})
 const runtimeExitRows = computed(() => groups.value.filter(row => runtimeRank(row) !== null))
 const activeReadyCount = computed(() => runtimeExitRows.value.filter(row => row.status === 'ready').length)
 const activeFaultCount = computed(() => runtimeExitRows.value.filter(row => poolStatusGroup(row.status) === 'fault').length)
@@ -518,15 +558,13 @@ async function retryDedicatedStandby(index: number): Promise<void> {
   }
 }
 
-function openStandbyManual(row: ProxyGroupPayload): void {
+function openActiveReplacement(row: ProxyGroupPayload): void {
   if (standbyBusy.value || busy.value) return
-  const target = row.egressSource === 'main' || row.id === 'agw-main' ? 'main' : `slot:${(row.slotNumber ?? 0) - 1}`
-  const standby = dedicatedStandbys.value.find(item => item.target === target && item.status !== 'disabled')
-  standbyManualIndex.value = standby?.index ?? null
+  standbyManualIndex.value = null
   selectedCandidateID.value = ''
   standbyManualNotice.value = null
   replacementOpen.value = true
-  replacementMode.value = standby ? 'standby' : 'active'
+  replacementMode.value = 'active'
   replacementTarget.value = row.id
   replacementNotice.value = null
   replacementCountry.value = country.value
@@ -534,11 +572,24 @@ function openStandbyManual(row: ProxyGroupPayload): void {
   replacementSearch.value = ''
 }
 
-function setReplacementMode(mode: 'active' | 'standby'): void {
-  if (busy.value || standbyBusy.value) return
-  replacementMode.value = mode
+function openStandbyManual(row: ProxyGroupPayload): void {
+  if (standbyBusy.value || busy.value) return
+  const target = row.egressSource === 'main' || row.id === 'agw-main' ? 'main' : `slot:${(row.slotNumber ?? 0) - 1}`
+  const standby = dedicatedStandbys.value.find(item => item.target === target && item.status !== 'disabled')
+  if (!standby) {
+    openActiveReplacement(row)
+    return
+  }
+  standbyManualIndex.value = standby.index
   selectedCandidateID.value = ''
+  standbyManualNotice.value = null
+  replacementOpen.value = true
+  replacementMode.value = 'standby'
+  replacementTarget.value = row.id
   replacementNotice.value = null
+  replacementCountry.value = country.value
+  replacementType.value = proxyType.value
+  replacementSearch.value = ''
 }
 
 async function confirmReplacement(): Promise<void> {
@@ -1139,8 +1190,6 @@ function formatRefreshTime(value?: number): string {
 
     <UiNotice v-if="refreshNotice" :key="refreshNotice.id" data-refresh-notice class="refresh-notice" :notice="refreshNotice" @close="dismissRefreshNotice" />
 
-    <CountryAvailability :rows="candidateCountries" />
-
     <section v-if="dedicatedStandbys.length > 0" data-dedicated-standbys class="standby-summary-bar">
       <div class="standby-summary-heading">
         <div>
@@ -1178,11 +1227,13 @@ function formatRefreshTime(value?: number): string {
       :speedtest-row-ids="speedtestRowIds"
       :speedtest-standby-indices="speedtestStandbyIndices"
       :standbys="dedicatedStandbys"
+      :extra-favorites="extraFavoriteCandidateRows"
       @copy="copyAddress"
       @qr="openQrDialog"
       @check="checkRow"
       @speedtest="speedtestRow"
       @protocol="switchProtocol"
+      @replace-active="openActiveReplacement"
       @standby-manual="openStandbyManual"
       @standby-promote="openStandbyPromote"
       @standby-speedtest="speedtestStandby"
@@ -1331,29 +1382,8 @@ function formatRefreshTime(value?: number): string {
         <button class="dialog-close" type="button" aria-label="关闭" :disabled="standbyBusy" @click="closeReplacement">
           <AppIcon name="close" :size="18" />
         </button>
-        <p class="eyebrow">EGRESS &amp; HOT STANDBY</p>
+        <p class="eyebrow">{{ replacementMode === 'standby' ? 'DEDICATED HOT STANDBY' : 'ACTIVE EGRESS REPLACEMENT' }}</p>
         <h2 id="replace-title">{{ replacementDialogTitle }}</h2>
-
-        <div class="replacement-modes" role="group" aria-label="替换用途">
-          <button
-            data-mode-active
-            type="button"
-            :aria-pressed="replacementMode === 'active'"
-            :disabled="!!busy || standbyBusy"
-            @click="setReplacementMode('active')"
-          >
-            替换现有出口
-          </button>
-          <button
-            data-mode-standby
-            type="button"
-            :aria-pressed="replacementMode === 'standby'"
-            :disabled="!!busy || standbyBusy || standbyManualIndex === null"
-            @click="setReplacementMode('standby')"
-          >
-            更换专属备用
-          </button>
-        </div>
 
         <div class="replacement-filters">
           <label>

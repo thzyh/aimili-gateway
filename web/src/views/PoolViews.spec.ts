@@ -794,10 +794,10 @@ it('merges dedicated standby state into each exit row and reuses manual assignme
 	expect(wrapper.findAll('[role="dialog"]')).toHaveLength(1)
 	await wrapper.get('[data-replacement-country]').setValue('US')
 	await wrapper.get('[data-replacement-candidate]').setValue('us-standby')
-	expect(wrapper.find('[data-mode-active]').exists()).toBe(true)
+	expect(wrapper.find('[data-mode-active]').exists()).toBe(false)
 	expect((wrapper.get('[data-replacement-country]').element as HTMLSelectElement).value).toBe('US')
 	expect((wrapper.get('[data-replacement-candidate]').element as HTMLSelectElement).value).toBe('us-standby')
-	expect(wrapper.find('[data-mode-standby]').exists()).toBe(true)
+	expect(wrapper.find('[data-mode-standby]').exists()).toBe(false)
  expect(wrapper.find('[data-standby-target]').exists()).toBe(false)
  expect(wrapper.find('[data-replace-target]').exists()).toBe(false)
 	await wrapper.get('[data-replacement-country]').setValue('JP')
@@ -810,7 +810,7 @@ it('merges dedicated standby state into each exit row and reuses manual assignme
 	expect(mocks.apiFetch).toHaveBeenCalledWith('/api/v1/settings/aimilivpn/standbys/2/assign', { method: 'POST', body: JSON.stringify({ candidateId: 'us-standby' }) })
 })
 
-it('can switch the current-exit dialog to replace the active exit without target selection', async () => {
+it('opens dedicated active exit replacement dialog directly via the split replace-active button', async () => {
 	const standbys = [{ index: 1, target: 'slot:0', countries: [], status: 'ready', country: 'JP', proxy_type: 'residential', candidate_ip: '198.51.100.21', exit_ip: '203.0.113.21', egress_ok: true, checked_at: 1_700_000_000, last_error_code: '' }]
 	mocks.apiFetch.mockImplementation((path: string, init?: RequestInit) => {
 		if (path === '/api/v1/proxy-groups') return Promise.resolve(rows)
@@ -822,10 +822,8 @@ it('can switch the current-exit dialog to replace the active exit without target
 	})
 	const wrapper = mount(VpnPoolView)
 	await flushPromises()
-	await wrapper.get('[data-standby-manual="jp-one"]').trigger('click')
-	expect(wrapper.get('[data-mode-standby]').attributes('aria-pressed')).toBe('true')
-	await wrapper.get('[data-mode-active]').trigger('click')
-	expect(wrapper.get('[data-mode-active]').attributes('aria-pressed')).toBe('true')
+	await wrapper.get('[data-replace-active="jp-one"]').trigger('click')
+	expect(wrapper.get('[data-replace-dialog]').text()).toContain('替换运行出口')
 	expect(wrapper.find('[data-replace-target]').exists()).toBe(false)
 	await wrapper.get('[data-replacement-candidate]').setValue('us-standby')
 	await wrapper.get('[data-confirm-replace]').trigger('click')
@@ -845,9 +843,8 @@ it('keeps active replacement available without a dedicated standby and preserves
 	})
 	const wrapper = mount(VpnPoolView)
 	await flushPromises()
-	await wrapper.get('[data-standby-manual="jp-one"]').trigger('click')
-	expect(wrapper.get('[data-mode-active]').attributes('aria-pressed')).toBe('true')
-	expect((wrapper.get('[data-mode-standby]').element as HTMLButtonElement).disabled).toBe(true)
+	expect(wrapper.find('[data-country-availability]').exists()).toBe(false)
+	await wrapper.get('[data-replace-active="jp-one"]').trigger('click')
 	await wrapper.get('[data-replacement-candidate]').setValue('us-standby')
 	await wrapper.get('[data-confirm-replace]').trigger('click')
 	await flushPromises()
