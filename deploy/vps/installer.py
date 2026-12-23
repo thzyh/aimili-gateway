@@ -563,7 +563,7 @@ def install_gateway(args: argparse.Namespace, origin: str, domain: str, slots: i
     ROOT.mkdir(parents=True, exist_ok=True)
     os.chown(ROOT, uid, gid)
     os.chmod(ROOT, 0o711)
-    for path, mode, owner in ((ROOT / "ui", 0o700, (uid,gid)), (ROOT / "protocol-spool/requests", 0o700, (uid,gid)), (ROOT / "protocol-spool/results", 0o750, (0,gid)), (ROOT / "update-spool/requests", 0o700, (uid,gid)), (ROOT / "update-spool/results", 0o700, (uid,gid)), (Path("/var/lib/aimili-xui-protocol-transaction/transactions"), 0o700, (0,0)), (Path("/var/lib/aimili-xui-protocol-transaction/profiles"), 0o700, (0,0))):
+    for path, mode, owner in ((ROOT / "ui", 0o700, (uid,gid)), (ROOT / "protocol-spool", 0o750, (0,gid)), (ROOT / "protocol-spool/requests", 0o700, (uid,gid)), (ROOT / "protocol-spool/results", 0o750, (0,gid)), (ROOT / "update-spool", 0o750, (0,gid)), (ROOT / "update-spool/requests", 0o700, (uid,gid)), (ROOT / "update-spool/results", 0o700, (uid,gid)), (Path("/var/lib/aimili-xui-protocol-transaction/transactions"), 0o700, (0,0)), (Path("/var/lib/aimili-xui-protocol-transaction/profiles"), 0o700, (0,0))):
         path.mkdir(parents=True, exist_ok=True)
         os.chown(path, *owner)
         os.chmod(path, mode)
@@ -648,6 +648,8 @@ def firewall(slots: int, previous_source: str) -> None:
     mixed_ports = (31000, *range(30000, 30000+slots))
     for port in (22, 80, 443, 8443, *range(20000, 20016), *range(30000, 30016), 31000):
         run(["ufw", "allow", f"{port}/tcp"])
+    for port in (8443, *range(20000, 20016)):
+        run(["ufw", "allow", f"{port}/udp"])
     # 来源限制由 Xray 受管路由执行；UFW 限定来源会使网页开关失效。
     if previous_source:
         existing = run(["ufw", "status"]).splitlines()

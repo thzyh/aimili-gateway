@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -233,22 +234,25 @@ func newRuntimeServices(ctx context.Context, cfg config.Config, database *store.
 	if cfg.RealityServerName != "" {
 		realityServerName = cfg.RealityServerName
 	}
-	var protocolClient *protocoltxn.Client
+	orchestratorCfg := orchestrator.Config{
+		MaxGroups: cfg.MaxProxyGroups, MaxAimiliSlots: cfg.MaxAimiliSlots, VLESSPortStart: cfg.VLESSPortStart, VLESSPortEnd: cfg.VLESSPortEnd,
+		MixedPortStart: cfg.MixedPortStart, MixedPortEnd: cfg.MixedPortEnd, AggregateVLESSPort: cfg.AggregateVLESSPort, MainMixedPort: cfg.MainMixedPort,
+		PublicHost: publicHost, PublicOrigin: cfg.PublicOrigin, RealityServerName: realityServerName,
+		XrayPath: cfg.XrayPath, ProbeHost: cfg.ProbeHost,
+	}
 	if regularDirectoryExists(cfg.ProtocolRequestDir) && regularDirectoryExists(cfg.ProtocolResultDir) {
-		protocolClient, err = protocoltxn.New(protocoltxn.Config{
+		protocolClient, err := protocoltxn.New(protocoltxn.Config{
 			RequestDir: cfg.ProtocolRequestDir, ResultDir: cfg.ProtocolResultDir,
 			Timeout: time.Duration(cfg.ProtocolTimeoutSeconds) * time.Second, PollInterval: 100 * time.Millisecond,
 		})
 		if err != nil {
 			return runtimeServices{}, err
 		}
+		orchestratorCfg.ProtocolTransaction = protocolClient
+	} else if cfg.ProtocolRequestDir != "" || cfg.ProtocolResultDir != "" {
+		log.Printf("protocol transaction disabled: spool directories unavailable (request=%q result=%q)", cfg.ProtocolRequestDir, cfg.ProtocolResultDir)
 	}
-	proxy, err := orchestrator.New(orchestrator.Config{
-		MaxGroups: cfg.MaxProxyGroups, MaxAimiliSlots: cfg.MaxAimiliSlots, VLESSPortStart: cfg.VLESSPortStart, VLESSPortEnd: cfg.VLESSPortEnd,
-		MixedPortStart: cfg.MixedPortStart, MixedPortEnd: cfg.MixedPortEnd, AggregateVLESSPort: cfg.AggregateVLESSPort, MainMixedPort: cfg.MainMixedPort,
-		PublicHost: publicHost, PublicOrigin: cfg.PublicOrigin, RealityServerName: realityServerName,
-		XrayPath: cfg.XrayPath, ProbeHost: cfg.ProbeHost, ProtocolTransaction: protocolClient,
-	}, database, aimiliClient, xuiClient, validator.New(20*time.Second), masterKey)
+	proxy, err := orchestrator.New(orchestratorCfg, database, aimiliClient, xuiClient, validator.New(20*time.Second), masterKey)
 	if err != nil {
 		return runtimeServices{}, err
 	}
