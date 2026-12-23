@@ -15,6 +15,7 @@ import {
   type ProtocolModePayload,
   type ProxyGroupPayload,
   type ProxyType,
+  type SpeedtestPayload,
   type SubscriptionPayload,
 } from '../api/client'
 import AppIcon from '../components/AppIcon.vue'
@@ -29,6 +30,12 @@ import UiNotice from '../components/UiNotice.vue'
 import { codeFromError, countryDisplayName, messageForCode, type NoticeKind, type UiNoticeData } from '../components/errorMessages'
 import { poolStatusGroup, type PoolStatusGroup } from '../components/poolStatus'
 import { qualityTier, qualityTooltip } from '../components/qualityScore'
+import {
+  formatDownloadSpeed,
+  formatTtfb,
+  speedDiagnosisLabel,
+  ttfbTierClass,
+} from '../components/speedtest'
 
 const props = defineProps<{ protocol: 'vless' | 'socks5h' }>()
 const groups = ref<ProxyGroupPayload[]>([])
@@ -42,6 +49,8 @@ const sort = ref('residential_first')
 const search = ref('')
 const busy = ref('')
 const busyRowIds = ref<string[]>([])
+const speedtestRowIds = ref<string[]>([])
+const speedtestStandbyIndices = ref<number[]>([])
 const checkProgress = ref('')
 const loading = ref(true)
 const staleData = ref(false)
@@ -164,7 +173,8 @@ const rows = computed(() => {
 
 const standbyCandidateRows = computed(() => groups.value.filter(row => row.status === 'standby'))
 const residentialCandidateCount = computed(() => standbyCandidateRows.value.filter(row => row.proxyType === 'residential').length)
-const datacenterCandidateCount = computed(() => standbyCandidateRows.value.filter(row => row.proxyType !== 'residential').length)
+const publicProxyCandidateCount = computed(() => standbyCandidateRows.value.filter(row => row.proxyType !== 'residential' && row.ipQuality === 'proxy').length)
+const datacenterOnlyCandidateCount = computed(() => standbyCandidateRows.value.filter(row => row.proxyType !== 'residential' && row.ipQuality !== 'proxy').length)
 const runtimeExitRows = computed(() => groups.value.filter(row => runtimeRank(row) !== null))
 const activeReadyCount = computed(() => runtimeExitRows.value.filter(row => row.status === 'ready').length)
 const activeFaultCount = computed(() => runtimeExitRows.value.filter(row => poolStatusGroup(row.status) === 'fault').length)
@@ -250,6 +260,22 @@ function setRowBusy(id: string, active: boolean): void {
     if (!busyRowIds.value.includes(id)) busyRowIds.value = [...busyRowIds.value, id]
   } else {
     busyRowIds.value = busyRowIds.value.filter(item => item !== id)
+  }
+}
+
+function setSpeedtestRowBusy(id: string, active: boolean): void {
+  if (active) {
+    if (!speedtestRowIds.value.includes(id)) speedtestRowIds.value = [...speedtestRowIds.value, id]
+  } else {
+    speedtestRowIds.value = speedtestRowIds.value.filter(item => item !== id)
+  }
+}
+
+function setSpeedtestStandbyBusy(index: number, active: boolean): void {
+  if (active) {
+    if (!speedtestStandbyIndices.value.includes(index)) speedtestStandbyIndices.value = [...speedtestStandbyIndices.value, index]
+  } else {
+    speedtestStandbyIndices.value = speedtestStandbyIndices.value.filter(item => item !== index)
   }
 }
 
@@ -823,6 +849,68 @@ async function checkRow(row: ProxyGroupPayload): Promise<void> {
   }
 }
 
+async function speedtestRow(row: ProxyGroupPayload): Promise<void> {
+  const subject = row.egressSource === 'main' ? '主连接' : row.slotNumber ? `出口 ${row.slotNumber}` : `${row.countryName || row.countryCode}出口`
+  setRowBusy(row.id, true)
+  setSpeedtestRowBusy(row.id, true)
+  topNotice.value = makeNotice('progress', `正在对${subject}执行实机测速`, '通过服务端流式下载 1.5 MB 样本测量首包延迟 (TTFB)、下载速度与近 15 分钟 DNS 状态，不会中断已有连接。')
+  try {
+    const result = await apiFetch<SpeedtestPayload>(`/api/v1/proxy-groups/${row.id}/speedtest`, { method: 'POST', body: '{}' })
+    const diagText = speedDiagnosisLabel(result.diagnosis) || '已测'
+    const dnsText = result.dns_timeouts_15m > 0 ? ` · 近15分钟 DNS 超时 ${result.dns_timeouts_15m} 次` : ''
+    const cacheText = result.cached ? '（15秒缓存）' : ''
+    if (result.speedtest_ok) {
+      topNotice.value = makeNotice(
+        result.diagnosis === 'congested' ? 'error' : result.diagnosis === 'slow' ? 'info' : 'success',
+        `${subject}实机测速完成 · ${diagText}${cacheText}`,
+        `首包延迟 TTFB ${formatTtfb(result.ttfb_ms)} · 下载速度 ${formatDownloadSpeed(result.download_bps)}${dnsText}（服务端实测：VPS → 出口隧道）`,
+      )
+    } else {
+      topNotice.value = makeNotice(
+        'error',
+        `${subject}实机测速超时或拥堵${cacheText}`,
+        `本次流式测速未能完成（${result.error || 'timeout'}）${dnsText}；建议对比专属热备或更换节点。`,
+      )
+    }
+    await loadGroups(false)
+  } catch (error) {
+    topNotice.value = makeNotice('error', `${subject}测速未能执行`, localizedError(error, '实机测速未能执行，请稍后重试。'))
+  } finally {
+    setSpeedtestRowBusy(row.id, false)
+    setRowBusy(row.id, false)
+  }
+}
+
+async function speedtestStandby(row: ProxyGroupPayload, standby: DedicatedStandbyPayload): Promise<void> {
+  const subject = `${replacementTargetLabel(row)}专属热备`
+  setSpeedtestStandbyBusy(standby.index, true)
+  topNotice.value = makeNotice('progress', `正在对${subject}执行实机测速`, '通过热备隧道流式下载 1.5 MB 样本评估真实速度，不影响当前运行出口。')
+  try {
+    const result = await apiFetch<SpeedtestPayload>(`/api/v1/settings/aimilivpn/standbys/${standby.index}/speedtest`, { method: 'POST', body: '{}' })
+    const diagText = speedDiagnosisLabel(result.diagnosis) || '已测'
+    const dnsText = result.dns_timeouts_15m > 0 ? ` · 近15分钟 DNS 超时 ${result.dns_timeouts_15m} 次` : ''
+    const cacheText = result.cached ? '（15秒缓存）' : ''
+    if (result.speedtest_ok) {
+      topNotice.value = makeNotice(
+        result.diagnosis === 'congested' ? 'error' : result.diagnosis === 'slow' ? 'info' : 'success',
+        `${subject}实机测速完成 · ${diagText}${cacheText}`,
+        `首包延迟 TTFB ${formatTtfb(result.ttfb_ms)} · 下载速度 ${formatDownloadSpeed(result.download_bps)}${dnsText}`,
+      )
+    } else {
+      topNotice.value = makeNotice(
+        'error',
+        `${subject}实机测速超时或拥堵${cacheText}`,
+        `热备测速未能完成（${result.error || 'timeout'}）${dnsText}；建议更换热备节点后再切换。`,
+      )
+    }
+    await loadDedicatedStandbys(true)
+  } catch (error) {
+    topNotice.value = makeNotice('error', `${subject}测速未能执行`, localizedError(error, '热备实机测速未能执行，请稍后重试。'))
+  } finally {
+    setSpeedtestStandbyBusy(standby.index, false)
+  }
+}
+
 async function checkAllRows(): Promise<void> {
   const targets = groups.value
     .filter(row => row.egressSource === 'main' || (typeof row.slotNumber === 'number' && row.slotNumber > 0))
@@ -1037,8 +1125,14 @@ function formatRefreshTime(value?: number): string {
       />
       <div data-pool-stats class="pool-stats">
         <span data-pool-stats-official class="pool-stat official">官方 <strong class="mono">{{ officialCandidateTotal }}</strong></span>
-        <span data-pool-stats-valid class="pool-stat valid" title="本机已检测通过并保留的候选；容量在高级设置中调整">候选节点 <strong class="mono">{{ poolStats?.validNodeCount ?? '—' }}</strong> 个</span>
-        <span data-pool-stats-type class="pool-stat type-breakdown" title="当前候选池中住宅节点与公开代理/机房节点的分布">住宅 <strong class="mono">{{ residentialCandidateCount }}</strong> · 机房 <strong class="mono">{{ datacenterCandidateCount }}</strong></span>
+        <span data-pool-stats-valid class="pool-stat valid" title="本机已检测通过并保留的有效缓存节点（含上方运行中与热备占用）">候选节点 <strong class="mono">{{ poolStats?.validNodeCount ?? '—' }}</strong> 个</span>
+        <span
+          data-pool-stats-type
+          class="pool-stat type-breakdown"
+          title="下方未占用可选节点的 IP 类型分布（已排除上方运行中与专属热备占用的节点）"
+        >
+          可选 <strong class="mono">{{ standbyCandidateRows.length }}</strong>：住宅 <strong class="mono">{{ residentialCandidateCount }}</strong> · 公开代理 <strong class="mono">{{ publicProxyCandidateCount }}</strong><template v-if="datacenterOnlyCandidateCount > 0"> · 机房 <strong class="mono">{{ datacenterOnlyCandidateCount }}</strong></template>
+        </span>
         <span data-pool-stats-countries class="pool-stat countries"><strong class="mono">{{ poolStats?.validCountryCount ?? countries.length }}</strong> 国</span>
       </div>
     </section>
@@ -1081,13 +1175,17 @@ function formatRefreshTime(value?: number): string {
       :protocol="protocol"
       :busy="standbyBusy ? 'standby' : busy"
       :busy-row-ids="busyRowIds"
+      :speedtest-row-ids="speedtestRowIds"
+      :speedtest-standby-indices="speedtestStandbyIndices"
       :standbys="dedicatedStandbys"
       @copy="copyAddress"
       @qr="openQrDialog"
       @check="checkRow"
+      @speedtest="speedtestRow"
       @protocol="switchProtocol"
       @standby-manual="openStandbyManual"
       @standby-promote="openStandbyPromote"
+      @standby-speedtest="speedtestStandby"
       @toggle-favorite="toggleFavorite"
     />
 
@@ -1127,6 +1225,11 @@ function formatRefreshTime(value?: number): string {
               </span>
               <span v-if="promoteModal.row.proto" :class="['proto-tag', 'mono', promoteModal.row.proto]">{{ promoteModal.row.proto.toUpperCase() }}</span>
             </div>
+            <div v-if="(promoteModal.row.speedTestedAt && promoteModal.row.speedTestedAt > 0) || promoteModal.row.speedDiagnosis" class="compare-speed mono">
+              <span v-if="promoteModal.row.ttfbMs && promoteModal.row.ttfbMs > 0" :class="ttfbTierClass(promoteModal.row.ttfbMs)">TTFB {{ formatTtfb(promoteModal.row.ttfbMs) }}</span>
+              <span v-if="promoteModal.row.downloadBps && promoteModal.row.downloadBps > 0">· {{ formatDownloadSpeed(promoteModal.row.downloadBps) }}</span>
+              <span v-if="promoteModal.row.speedDiagnosis" class="compare-diag" :data-diagnosis="promoteModal.row.speedDiagnosis">{{ speedDiagnosisLabel(promoteModal.row.speedDiagnosis) }}</span>
+            </div>
           </div>
           <span class="compare-arrow" :class="{ swap: promoteModal.swap && promoteModal.row.status === 'ready' }" aria-hidden="true">
             {{ promoteModal.swap && promoteModal.row.status === 'ready' ? '⇄' : '→' }}
@@ -1143,6 +1246,11 @@ function formatRefreshTime(value?: number): string {
                 {{ promoteModal.standby.quality_score && promoteModal.standby.quality_score > 0 ? `${Math.round(promoteModal.standby.quality_score)} 分` : '评分 —' }}
               </span>
               <span v-if="promoteModal.standby.proto" :class="['proto-tag', 'mono', promoteModal.standby.proto]">{{ promoteModal.standby.proto.toUpperCase() }}</span>
+            </div>
+            <div v-if="(promoteModal.standby.speed_tested_at && promoteModal.standby.speed_tested_at > 0) || promoteModal.standby.speed_diagnosis" class="compare-speed mono">
+              <span v-if="promoteModal.standby.ttfb_ms && promoteModal.standby.ttfb_ms > 0" :class="ttfbTierClass(promoteModal.standby.ttfb_ms)">TTFB {{ formatTtfb(promoteModal.standby.ttfb_ms) }}</span>
+              <span v-if="promoteModal.standby.download_bps && promoteModal.standby.download_bps > 0">· {{ formatDownloadSpeed(promoteModal.standby.download_bps) }}</span>
+              <span v-if="promoteModal.standby.speed_diagnosis" class="compare-diag" :data-diagnosis="promoteModal.standby.speed_diagnosis">{{ speedDiagnosisLabel(promoteModal.standby.speed_diagnosis) }}</span>
             </div>
           </div>
         </div>
@@ -1429,6 +1537,38 @@ function formatRefreshTime(value?: number): string {
   margin-top: 2px;
 }
 
+.compare-speed {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.compare-diag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.compare-diag[data-diagnosis="healthy"] {
+  background: var(--healthy-soft);
+  color: var(--healthy);
+}
+
+.compare-diag[data-diagnosis="slow"] {
+  background: color-mix(in srgb, var(--warning) 16%, var(--panel));
+  color: var(--warning);
+}
+
+.compare-diag[data-diagnosis="congested"] {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .replace-current-summary {
   display: flex;
   align-items: center;
@@ -1650,11 +1790,14 @@ function formatRefreshTime(value?: number): string {
 }
 
 .pool-toolbar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 12px;
+  display: grid;
+  gap: 10px;
   margin-bottom: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  box-shadow: var(--shadow-soft);
 }
 
 .pool-stats {
@@ -1662,7 +1805,8 @@ function formatRefreshTime(value?: number): string {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  margin-left: auto;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-soft);
   font-size: 12px;
 }
 

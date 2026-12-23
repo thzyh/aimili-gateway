@@ -273,7 +273,7 @@ func writeMaintenanceError(response http.ResponseWriter, err error) {
 		code = maintenanceError.Code
 	}
 	status := http.StatusServiceUnavailable
-	if code == "repair_failed" || code == "check_failed" || code == "maintenance_busy" || code == "operation_busy" || code == "candidate_unavailable" || code == "candidate_in_use" || code == "capacity_limit_exceeded" || code == "capacity_below_active" || code == "capacity_upgrade_required" || code == "capacity_update_failed" || code == "standby_not_ready" || code == "standby_unhealthy" || code == "standby_promote_failed" || code == "favorites_limit_exceeded" {
+	if code == "repair_failed" || code == "check_failed" || code == "maintenance_busy" || code == "operation_busy" || code == "candidate_unavailable" || code == "candidate_in_use" || code == "capacity_limit_exceeded" || code == "capacity_below_active" || code == "capacity_upgrade_required" || code == "capacity_update_failed" || code == "standby_not_ready" || code == "standby_unhealthy" || code == "standby_promote_failed" || code == "speedtest_busy" || code == "speedtest_failed" || code == "low_memory" || code == "egress_not_ready" || code == "main_disabled" || code == "favorites_limit_exceeded" {
 		status = http.StatusConflict
 	} else if code == "not_found" {
 		status = http.StatusNotFound

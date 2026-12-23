@@ -44,6 +44,7 @@ export interface ProxyGroupPayload {
   protocolMode?: ProtocolMode; desiredProtocolMode?: ProtocolMode; protocolState?: ProtocolState; subscriptionState?: SubscriptionState
   availableProtocolModes?: ProtocolMode[]
   vlessPort: number; mixedPort: number; candidateIp?: string; exitIp: string; exitIpCheckedAt?: number; candidateLatencyMs: number; vlessLatencyMs: number; socksLatencyMs: number
+  ttfbMs?: number; downloadBps?: number; speedTestedAt?: number; dnsTimeouts15m?: number; speedDiagnosis?: string
   lastErrorCode?: string; autoRepairPerformed?: boolean; version: number; lastCheckedAt?: string
 }
 export interface ConnectionsPayload { protocolMode: ProtocolMode; publicUri: string; vlessUri?: string; vlessError?: string; socks5hUri: string }
@@ -74,6 +75,12 @@ export interface DedicatedStandbyPayload {
   attempt_count?: number; next_attempt_at?: number; started_at?: number; ip_quality_status?: string
   quality_score?: number; quality_reasons?: string[]; proto?: string
   is_favorite?: boolean; favorite_id?: string; favorite_note?: string
+  ttfb_ms?: number; download_bps?: number; speed_tested_at?: number; dns_timeouts_15m?: number; speed_diagnosis?: string
+}
+export interface SpeedtestPayload {
+  target: string; node_id: string; speedtest_ok: boolean
+  ttfb_ms: number; download_bps: number; bytes: number; tested_at: number
+  dns_timeouts_15m: number; diagnosis: string; error?: string; cached?: boolean
 }
 export interface PromoteStandbyPayload {
   target: string; swapped: boolean; node_id: string; exit_ip: string; country: string; proxy_type: string

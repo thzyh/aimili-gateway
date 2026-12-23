@@ -14,6 +14,14 @@ type StandbyPromoteService interface {
 	PromoteDedicatedStandby(context.Context, int, bool) (aimili.PromoteStandbyResult, error)
 }
 
+type StandbySpeedtestService interface {
+	SpeedtestDedicatedStandby(context.Context, int) (aimili.SpeedtestResult, error)
+}
+
+type proxySpeedtester interface {
+	Speedtest(context.Context, string) (aimili.SpeedtestResult, error)
+}
+
 type FavoriteService interface {
 	Favorites(context.Context) (aimili.FavoriteList, error)
 	SaveFavorite(context.Context, aimili.SaveFavoriteRequest) (aimili.FavoriteNode, error)
@@ -104,6 +112,24 @@ func (s *server) handlePromoteDedicatedStandby(w http.ResponseWriter, r *http.Re
 		_ = syncer.SyncRuntimeOnce(r.Context())
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *server) handleSpeedtestDedicatedStandby(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authorizeSessionMutation(w, r); !ok {
+		return
+	}
+	service, ok := s.maintenance.(StandbySpeedtestService)
+	if !ok {
+		writeAPIError(w, http.StatusServiceUnavailable, "not_configured")
+		return
+	}
+	index, err := strconv.Atoi(r.PathValue("index"))
+	if err != nil || index < 0 || index > 64 {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	result, testErr := service.SpeedtestDedicatedStandby(r.Context(), index)
+	writeMaintenanceResult(w, result, testErr)
 }
 
 func (s *server) handleFavorites(w http.ResponseWriter, r *http.Request) {

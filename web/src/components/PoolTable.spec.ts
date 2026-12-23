@@ -127,3 +127,39 @@ it('renders quality score and protocol badge on active runtime cards and dedicat
   expect(standbyQuality.text()).toContain('UDP')
   expect(standbyQuality.attributes('title') ?? '').toContain('低拥堵')
 })
+
+it('renders speedtest telemetry, diagnosis chips, and emits speedtest events for active exits and ready standbys', async () => {
+  const telemetryRows = rows.map(item => (
+    item.id === 'slot-one'
+      ? { ...item, ttfbMs: 480, downloadBps: 1_840_000, speedTestedAt: 1_700_000_000, dnsTimeouts15m: 0, speedDiagnosis: 'healthy' }
+      : { ...item, dnsTimeouts15m: 4, speedDiagnosis: 'congested' }
+  ))
+  const telemetryStandbys = standbys.map(sb => (
+    sb.index === 0
+      ? { ...sb, ttfb_ms: 920, download_bps: 250_000, speed_tested_at: 1_700_000_000, dns_timeouts_15m: 1, speed_diagnosis: 'slow' }
+      : sb
+  ))
+  const wrapper = mount(PoolTable, {
+    props: { rows: telemetryRows, protocol: 'vless', busy: '', standbys: telemetryStandbys },
+  })
+  const slotStrip = wrapper.get('[data-row-speedtest="slot-one"]')
+  expect(slotStrip.text()).toContain('480 ms')
+  expect(slotStrip.text()).toContain('1.75 MB/s')
+  expect(slotStrip.text()).toContain('畅通')
+
+  const mainStrip = wrapper.get('[data-row-speedtest="agw-main"]')
+  expect(mainStrip.text()).toContain('DNS超时 4次(15m)')
+  expect(mainStrip.text()).toContain('拥堵/抖动')
+
+  const standbyStrip = wrapper.get('[data-standby-speed-info="agw-main"]')
+  expect(standbyStrip.text()).toContain('920 ms')
+  expect(standbyStrip.text()).toContain('244 KB/s')
+  expect(standbyStrip.text()).toContain('偏慢')
+
+  await wrapper.get('[data-speedtest="slot-one"]').trigger('click')
+  expect(wrapper.emitted('speedtest')?.[0]).toEqual([telemetryRows[1]])
+
+  await wrapper.get('[data-standby-speedtest="agw-main"]').trigger('click')
+  expect(wrapper.emitted('standby-speedtest')?.[0]).toEqual([telemetryRows[0], telemetryStandbys[0]])
+  expect(wrapper.find('[data-standby-speedtest="slot-one"]').exists()).toBe(false)
+})

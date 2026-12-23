@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 import base64
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import errno
 import os
 import secrets
@@ -361,7 +361,62 @@ DNS_TOTAL_TIMEOUT = parse_positive_float(os.environ.get("LOCAL_PROXY_DNS_TOTAL_T
 DNS_SERVER_DEMOTE_SECONDS = parse_positive_float(os.environ.get("LOCAL_PROXY_DNS_DEMOTE_SECONDS"), 1800.0)
 DNS_SERVER_DEMOTE_MAX_SECONDS = max(DNS_SERVER_DEMOTE_SECONDS, 3600.0)
 DNS_BG_REFRESH_LIMIT = 16
+DNS_FAILURE_WINDOW_SECONDS = 900.0
+DNS_FAILURE_HISTORY_MAX = 64
 _dns_thread_local = threading.local()
+_dns_failures_lock = threading.Lock()
+_dns_failures: dict[str, deque[float]] = {}
+
+
+def record_dns_failure(device: str, now: float | None = None) -> None:
+    """记录指定隧道网卡最近一次 DNS 解析失败时间，供实机诊断使用。"""
+    dev = str(device or "").strip()
+    if not dev:
+        return
+    ts = time.time() if now is None else float(now)
+    cutoff = ts - DNS_FAILURE_WINDOW_SECONDS
+    with _dns_failures_lock:
+        history = _dns_failures.get(dev)
+        if history is None:
+            history = deque(maxlen=DNS_FAILURE_HISTORY_MAX)
+            _dns_failures[dev] = history
+        history.append(ts)
+        while history and history[0] < cutoff:
+            history.popleft()
+
+
+def dns_failure_count(
+    device: str,
+    window_seconds: float = DNS_FAILURE_WINDOW_SECONDS,
+    now: float | None = None,
+) -> int:
+    """统计指定隧道网卡在时间窗口内（默认 15 分钟）的 DNS 失败次数。"""
+    dev = str(device or "").strip()
+    if not dev:
+        return 0
+    ts = time.time() if now is None else float(now)
+    window = max(1.0, float(window_seconds))
+    cutoff = ts - window
+    max_cutoff = ts - max(DNS_FAILURE_WINDOW_SECONDS, window)
+    with _dns_failures_lock:
+        history = _dns_failures.get(dev)
+        if not history:
+            return 0
+        while history and history[0] < max_cutoff:
+            history.popleft()
+        if not history:
+            _dns_failures.pop(dev, None)
+            return 0
+        return sum(1 for item in history if item >= cutoff)
+
+
+def clear_dns_failures(device: str) -> None:
+    """清理指定隧道网卡的 DNS 失败计数（如隧道切换或重建后）。"""
+    dev = str(device or "").strip()
+    if not dev:
+        return
+    with _dns_failures_lock:
+        _dns_failures.pop(dev, None)
 
 def dns_query_over_tun0(host: str, qtype: int, dns_server: str, timeout: float, device: str = "tun0") -> str | None:
     import random
@@ -443,6 +498,7 @@ def dns_query_over_tun0(host: str, qtype: int, dns_server: str, timeout: float, 
                 f"UDP无有效响应，已尝试同隧道TCP，耗时={elapsed_ms}ms",
             )
     except Exception as exc:
+        record_dns_failure(device)
         diagnostic(f"dns-failed:{device}:{dns_server}",
             f"[DNS失败] device={device} server={dns_server} qtype={qtype} "
             f"阶段异常={type(exc).__name__} 耗时={int((time.monotonic()-started)*1000)}ms",

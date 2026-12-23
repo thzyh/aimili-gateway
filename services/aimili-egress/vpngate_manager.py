@@ -1252,6 +1252,7 @@ def safe_main_status() -> dict[str, Any]:
         "port": int(state.get("proxy_port") or LOCAL_PROXY_PORT),
         "egress_ok": main_egress_ok,
         "active": bool(running and active_id),
+        **_speedtest_fields_for("main", active_id, current_main_device() if running else ""),
         "repair_status": repair.get("status", ""),
         "auto_repair_attempted": int(repair.get("attempt_count") or 0) > 0,
         "last_error_code": repair.get("error_code", ""),
@@ -7024,6 +7025,11 @@ def dedicated_standby_snapshot() -> list[dict[str, Any]]:
             "ip_quality_status": "not_implemented",
             **quality_fields,
             **_favorite_fields_for_node(runtime),
+            **_speedtest_fields_for(
+                f"standby:{index}",
+                node_id,
+                str(runtime.get("device") or standby_device(index)) if alive else "",
+            ),
         })
     return result
 
@@ -8929,6 +8935,282 @@ def record_slot_egress_probe(
         slot["egress_ok"] = False
         return True
 
+SPEEDTEST_CACHE_TTL_SECONDS = 15.0
+SPEEDTEST_MIN_MEM_AVAILABLE_BYTES = 96 * 1024 * 1024
+SPEEDTEST_CONNECT_TIMEOUT = 6
+SPEEDTEST_MAX_TIME = 10
+SPEEDTEST_URLS = (
+    "https://speed.cloudflare.com/__down?bytes=1500000",
+    "https://speed.cloudflare.com/__down?bytes=500000",
+)
+_speedtest_lock = threading.Lock()
+_speedtest_cache_lock = threading.Lock()
+_speedtest_cache: dict[str, dict[str, Any]] = {}
+
+
+def _speedtest_mem_available_bytes() -> int | None:
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1]) * 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _speed_diagnosis(
+    ttfb_ms: int,
+    download_bps: int,
+    dns_timeouts_15m: int,
+    speedtest_ok: bool | None,
+) -> str:
+    if speedtest_ok is False:
+        return "congested"
+    if dns_timeouts_15m >= 3:
+        return "congested"
+    if speedtest_ok is True:
+        if ttfb_ms > 1500:
+            return "congested"
+        if ttfb_ms > 800 or (0 < download_bps < 300 * 1024) or dns_timeouts_15m >= 1:
+            return "slow"
+        return "healthy"
+    if dns_timeouts_15m >= 1:
+        return "slow"
+    return ""
+
+
+def _speedtest_fields_for(target_key: str, node_id: str, device: str) -> dict[str, Any]:
+    dns_timeouts = proxy_server.dns_failure_count(device) if device else 0
+    with _speedtest_cache_lock:
+        cached = dict(_speedtest_cache.get(target_key) or {})
+    if not node_id or cached.get("node_id") != node_id:
+        cached = {}
+    ttfb_ms = parse_int(cached.get("ttfb_ms")) if cached else 0
+    download_bps = parse_int(cached.get("download_bps")) if cached else 0
+    tested_at = float(cached.get("tested_at") or 0) if cached else 0.0
+    speedtest_ok = cached.get("speedtest_ok") if cached else None
+    diagnosis = _speed_diagnosis(ttfb_ms, download_bps, dns_timeouts, speedtest_ok)
+    result: dict[str, Any] = {}
+    if tested_at > 0:
+        result["ttfb_ms"] = ttfb_ms
+        result["download_bps"] = download_bps
+        result["speed_tested_at"] = tested_at
+    if dns_timeouts > 0:
+        result["dns_timeouts_15m"] = dns_timeouts
+    if diagnosis:
+        result["speed_diagnosis"] = diagnosis
+    return result
+
+
+def _run_curl_speedtest(port: int, *, include_proxy_auth: bool = False) -> dict[str, Any]:
+    proxy_url = f"socks5h://127.0.0.1:{int(port)}"
+    auth_args: list[str] = []
+    if include_proxy_auth:
+        user, password = proxy_server.get_proxy_credentials()
+        if user is not None and password is not None:
+            auth_args = ["--proxy-user", f"{user}:{password}"]
+    last_error = "speedtest_failed"
+    write_fmt = (
+        '{"http":%{http_code},"ttfb":%{time_starttransfer},'
+        '"total":%{time_total},"bytes":%{size_download},"speed":%{speed_download}}'
+    )
+    for url in SPEEDTEST_URLS:
+        cmd = [
+            "curl",
+            "-sS",
+            "-L",
+            "-o",
+            os.devnull,
+            "-x",
+            proxy_url,
+            *auth_args,
+            "--connect-timeout",
+            str(SPEEDTEST_CONNECT_TIMEOUT),
+            "--max-time",
+            str(SPEEDTEST_MAX_TIME),
+            "-w",
+            write_fmt,
+            url,
+        ]
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=SPEEDTEST_MAX_TIME + 3,
+            )
+            stdout = (res.stdout or "").strip()
+            if stdout:
+                metrics = json.loads(stdout)
+                http_code = int(metrics.get("http") or 0)
+                downloaded = int(metrics.get("bytes") or 0)
+                ttfb_s = float(metrics.get("ttfb") or 0.0)
+                total_s = float(metrics.get("total") or 0.0)
+                speed_bps = int(round(float(metrics.get("speed") or 0.0)))
+                if res.returncode == 0 and 200 <= http_code < 400 and downloaded > 0:
+                    ttfb_ms = max(1, int(round(ttfb_s * 1000.0))) if ttfb_s > 0 else 0
+                    if speed_bps <= 0 and total_s > 0:
+                        speed_bps = int(round(downloaded / max(total_s - ttfb_s, 0.05)))
+                    return {
+                        "ok": True,
+                        "ttfb_ms": ttfb_ms,
+                        "download_bps": max(0, speed_bps),
+                        "bytes": downloaded,
+                    }
+                last_error = f"http_{http_code}" if http_code else f"curl_exit_{res.returncode}"
+            else:
+                last_error = f"curl_exit_{res.returncode}"
+        except subprocess.TimeoutExpired:
+            last_error = "timeout"
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            last_error = type(exc).__name__.lower()
+    return {
+        "ok": False,
+        "ttfb_ms": 0,
+        "download_bps": 0,
+        "bytes": 0,
+        "error": last_error,
+    }
+
+
+def run_egress_speedtest(target_type: str, index: int = 0) -> dict[str, Any]:
+    """针对主连接、固定出口或专属热备执行按需流式测速（零内存缓存，串行锁 + 内存护栏）。"""
+    if target_type == "main":
+        if not main_connection_enabled():
+            return {"ok": False, "error_code": "main_disabled"}
+        state = get_state()
+        running = active_openvpn_running()
+        node_id = str(active_openvpn_node_id or "") if running else ""
+        if not running or not node_id or not state.get("proxy_ok"):
+            return {"ok": False, "error_code": "egress_not_ready"}
+        target_key = "main"
+        port = int(state.get("proxy_port") or LOCAL_PROXY_PORT)
+        device = current_main_device()
+        include_auth = True
+    elif target_type == "slot":
+        try:
+            slot_idx = int(index)
+        except (TypeError, ValueError):
+            return {"ok": False, "error_code": "invalid_request"}
+        with exit_slots_lock:
+            slot = dict(exit_slots.get(slot_idx) or {})
+        if not slot:
+            return {"ok": False, "error_code": "slot_not_found"}
+        node_id = str(slot.get("node_id") or "")
+        if not node_id or not slot.get("egress_ok") or slot.get("status") not in ("up", "ready"):
+            return {"ok": False, "error_code": "egress_not_ready"}
+        target_key = f"slot:{slot_idx}"
+        port = parse_int(slot.get("port")) or slot_port(slot_idx)
+        device = runtime_slot_device(slot_idx)
+        include_auth = False
+    elif target_type == "standby":
+        try:
+            st_idx = int(index)
+        except (TypeError, ValueError):
+            return {"ok": False, "error_code": "invalid_request"}
+        config = next((row for row in dedicated_standby_config_snapshot() if row["index"] == st_idx), None)
+        if not config or not config.get("target") or not _standby_enabled(config):
+            return {"ok": False, "error_code": "standby_disabled"}
+        with dedicated_standby_lock:
+            runtime = dict(dedicated_standbys.get(st_idx) or {})
+        process = runtime.get("process")
+        alive = process is not None and process.poll() is None
+        node_id = str(runtime.get("node_id") or "")
+        if not alive or not node_id or not runtime.get("egress_ok"):
+            return {"ok": False, "error_code": "egress_not_ready"}
+        target_key = f"standby:{st_idx}"
+        port = parse_int(runtime.get("port")) or standby_port(st_idx)
+        device = str(runtime.get("device") or standby_device(st_idx))
+        include_auth = False
+    else:
+        return {"ok": False, "error_code": "invalid_request"}
+
+    now = time.time()
+    dns_timeouts = proxy_server.dns_failure_count(device) if device else 0
+    with _speedtest_cache_lock:
+        cached = dict(_speedtest_cache.get(target_key) or {})
+    if (
+        cached
+        and cached.get("node_id") == node_id
+        and now - float(cached.get("tested_at") or 0) < SPEEDTEST_CACHE_TTL_SECONDS
+    ):
+        ttfb_ms = parse_int(cached.get("ttfb_ms"))
+        download_bps = parse_int(cached.get("download_bps"))
+        speedtest_ok = bool(cached.get("speedtest_ok"))
+        return {
+            "ok": True,
+            "target": target_key,
+            "node_id": node_id,
+            "speedtest_ok": speedtest_ok,
+            "ttfb_ms": ttfb_ms,
+            "download_bps": download_bps,
+            "bytes": parse_int(cached.get("bytes")),
+            "tested_at": float(cached.get("tested_at") or now),
+            "dns_timeouts_15m": dns_timeouts,
+            "diagnosis": _speed_diagnosis(ttfb_ms, download_bps, dns_timeouts, speedtest_ok),
+            "error": str(cached.get("error") or ""),
+            "cached": True,
+        }
+
+    mem_avail = _speedtest_mem_available_bytes()
+    if mem_avail is not None and mem_avail < SPEEDTEST_MIN_MEM_AVAILABLE_BYTES:
+        return {"ok": False, "error_code": "low_memory"}
+
+    if not _speedtest_lock.acquire(blocking=False):
+        return {"ok": False, "error_code": "speedtest_busy"}
+    try:
+        measurement = _run_curl_speedtest(port, include_proxy_auth=include_auth)
+        tested_at = time.time()
+        dns_timeouts = proxy_server.dns_failure_count(device) if device else 0
+        speedtest_ok = bool(measurement.get("ok"))
+        ttfb_ms = parse_int(measurement.get("ttfb_ms"))
+        download_bps = parse_int(measurement.get("download_bps"))
+        downloaded_bytes = parse_int(measurement.get("bytes"))
+        err_msg = str(measurement.get("error") or "")
+        diagnosis = _speed_diagnosis(ttfb_ms, download_bps, dns_timeouts, speedtest_ok)
+        record = {
+            "node_id": node_id,
+            "speedtest_ok": speedtest_ok,
+            "ttfb_ms": ttfb_ms,
+            "download_bps": download_bps,
+            "bytes": downloaded_bytes,
+            "tested_at": tested_at,
+            "error": err_msg,
+        }
+        with _speedtest_cache_lock:
+            _speedtest_cache[target_key] = record
+        return {
+            "ok": True,
+            "target": target_key,
+            "node_id": node_id,
+            "speedtest_ok": speedtest_ok,
+            "ttfb_ms": ttfb_ms,
+            "download_bps": download_bps,
+            "bytes": downloaded_bytes,
+            "tested_at": tested_at,
+            "dns_timeouts_15m": dns_timeouts,
+            "diagnosis": diagnosis,
+            "error": err_msg,
+            "cached": False,
+        }
+    finally:
+        _speedtest_lock.release()
+
+
+def speedtest_main() -> dict[str, Any]:
+    return run_egress_speedtest("main", 0)
+
+
+def speedtest_slot(i: int) -> dict[str, Any]:
+    return run_egress_speedtest("slot", i)
+
+
+def speedtest_standby(index: int) -> dict[str, Any]:
+    return run_egress_speedtest("standby", index)
+
+
 def managed_slot_snapshot(i: int) -> dict[str, Any]:
     """返回 Gateway 控制面需要的槽位安全快照。"""
     with exit_slots_lock:
@@ -8952,16 +9234,31 @@ def managed_slot_snapshot(i: int) -> dict[str, Any]:
         None,
     )
     country_name = str((current_node or {}).get("country") or slot.get("country") or "")
+    actual_ip_type = str(
+        slot.get("ip_type")
+        or (quality_node or {}).get("ip_type")
+        or (quality_node or {}).get("proxy_type")
+        or ""
+    ).strip()
+    resolved_proxy_type = (
+        normalize_proxy_type(actual_ip_type)
+        if actual_ip_type
+        else (get_slot_type_map().get(str(i)) or "datacenter")
+    )
+    resolved_ip_quality = str(
+        (quality_node or {}).get("quality") or slot.get("quality") or ""
+    ).strip().lower()
     repair = egress_repair_store.get(f"slot:{i}")
     return {
         "ok": True,
         "slot": i,
         "country": country,
         "country_name": country_name,
-        "proxy_type": get_slot_type_map().get(str(i)) or normalize_proxy_type(slot.get("ip_type")),
-        **({"ip_quality": str((current_node or {}).get("quality") or slot.get("quality") or "").strip().lower()} if str((current_node or {}).get("quality") or slot.get("quality") or "").strip() else {}),
+        "proxy_type": resolved_proxy_type,
+        **({"ip_quality": resolved_ip_quality} if resolved_ip_quality else {}),
         **_node_quality_fields(slot, quality_node),
         **_favorite_fields_for_node(current_node or slot),
+        **_speedtest_fields_for(f"slot:{i}", node_id, runtime_slot_device(i)),
         "port": parse_int(slot.get("port")) or slot_port(i),
         "status": slot.get("status") or "down",
         "node_id": node_id,
@@ -8971,7 +9268,7 @@ def managed_slot_snapshot(i: int) -> dict[str, Any]:
         "latency_ms": parse_int(slot.get("latency_ms")),
         "checked_at": slot.get("egress_checked_at") or 0,
         "desired_country": str(slot.get("desired_country") or country).upper(),
-        "desired_proxy_type": str(slot.get("desired_proxy_type") or get_slot_type_map().get(str(i)) or normalize_proxy_type(slot.get("ip_type"))),
+        "desired_proxy_type": str(slot.get("desired_proxy_type") or get_slot_type_map().get(str(i)) or resolved_proxy_type),
         "fallback_active": bool(slot.get("fallback_active")),
         "fallback_reason": str(slot.get("fallback_reason") or ""),
         "fallback_since": float(slot.get("fallback_since") or 0),

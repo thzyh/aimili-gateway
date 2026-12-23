@@ -5,12 +5,22 @@ import AppIcon from './AppIcon.vue'
 import { countryDisplayName } from './errorMessages'
 import { poolStatusDetail, poolStatusGroup, poolStatusLabel } from './poolStatus'
 import { qualityTier, qualityTooltip as formatQualityTooltip } from './qualityScore'
+import {
+  formatDownloadSpeed,
+  formatSpeedTestedTime,
+  formatTtfb,
+  speedDiagnosisLabel,
+  speedDiagnosisTooltip,
+  ttfbTierClass,
+} from './speedtest'
 
 const props = defineProps<{
   rows: ProxyGroupPayload[]
   protocol: 'vless' | 'socks5h'
   busy: string
   busyRowIds?: string[]
+  speedtestRowIds?: string[]
+  speedtestStandbyIndices?: number[]
   standbys?: DedicatedStandbyPayload[]
 }>()
 
@@ -30,9 +40,11 @@ const emit = defineEmits<{
   copy: [row: ProxyGroupPayload]
   qr: [row: ProxyGroupPayload]
   check: [row: ProxyGroupPayload]
+  speedtest: [row: ProxyGroupPayload]
   protocol: [row: ProxyGroupPayload, mode: ProtocolMode]
   'standby-manual': [row: ProxyGroupPayload]
   'standby-promote': [row: ProxyGroupPayload, standby: DedicatedStandbyPayload]
+  'standby-speedtest': [row: ProxyGroupPayload, standby: DedicatedStandbyPayload]
   'toggle-favorite': [target: ToggleFavoriteTarget]
 }>()
 
@@ -44,6 +56,14 @@ const candidateRows = computed(() => props.rows.filter(row => !isRuntimeRow(row)
 
 const isRowBusy = (row: ProxyGroupPayload) =>
   props.busy !== '' || (props.busyRowIds?.includes(row.id) ?? false)
+const isSpeedtestingRow = (row: ProxyGroupPayload) =>
+  props.speedtestRowIds?.includes(row.id) ?? false
+const isSpeedtestingStandby = (standby?: DedicatedStandbyPayload) =>
+  standby !== undefined && (props.speedtestStandbyIndices?.includes(standby.index) ?? false)
+const hasRowSpeedTelemetry = (row: ProxyGroupPayload) =>
+  Boolean((row.speedTestedAt && row.speedTestedAt > 0) || (row.dnsTimeouts15m && row.dnsTimeouts15m > 0) || row.speedDiagnosis)
+const hasStandbySpeedTelemetry = (standby?: DedicatedStandbyPayload) =>
+  Boolean(standby && ((standby.speed_tested_at && standby.speed_tested_at > 0) || (standby.dns_timeouts_15m && standby.dns_timeouts_15m > 0) || standby.speed_diagnosis))
 
 const typeKey = (row: ProxyGroupPayload) =>
   row.proxyType === 'residential' ? 'residential' : row.ipQuality === 'proxy' ? 'proxy' : 'datacenter'
@@ -215,6 +235,47 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
             </div>
           </div>
 
+          <div
+            v-if="hasRowSpeedTelemetry(row)"
+            :data-row-speedtest="row.id"
+            class="card-speed-strip"
+            :title="speedDiagnosisTooltip({
+              ttfbMs: row.ttfbMs,
+              downloadBps: row.downloadBps,
+              dnsTimeouts15m: row.dnsTimeouts15m,
+              testedAt: row.speedTestedAt,
+              diagnosis: row.speedDiagnosis,
+            })"
+          >
+            <div class="speed-strip-metrics mono">
+              <template v-if="row.speedTestedAt && row.speedTestedAt > 0">
+                <template v-if="(row.ttfbMs && row.ttfbMs > 0) || (row.downloadBps && row.downloadBps > 0)">
+                  <span class="speed-metric">
+                    <small>TTFB</small>
+                    <strong :class="ttfbTierClass(row.ttfbMs)">{{ formatTtfb(row.ttfbMs) }}</strong>
+                  </span>
+                  <span class="speed-sep">·</span>
+                  <span class="speed-metric">
+                    <small>下载</small>
+                    <strong>{{ formatDownloadSpeed(row.downloadBps) }}</strong>
+                  </span>
+                </template>
+                <span v-else class="speed-metric speed-failed">测速超时/不可达</span>
+                <span v-if="formatSpeedTestedTime(row.speedTestedAt)" class="speed-time">{{ formatSpeedTestedTime(row.speedTestedAt) }}</span>
+              </template>
+              <span v-if="row.dnsTimeouts15m && row.dnsTimeouts15m > 0" class="dns-warn-chip">
+                DNS超时 {{ row.dnsTimeouts15m }}次(15m)
+              </span>
+            </div>
+            <span
+              v-if="row.speedDiagnosis"
+              class="diagnosis-pill"
+              :data-diagnosis="row.speedDiagnosis"
+            >
+              {{ speedDiagnosisLabel(row.speedDiagnosis) }}
+            </span>
+          </div>
+
           <div v-if="protocol === 'vless'" class="card-protocol-row">
             <span class="metric-label">公网协议</span>
             <select
@@ -251,6 +312,17 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
                   @click="toggleStandbyFavorite(standbyFor(row)!)"
                 >
                   {{ standbyFor(row)?.is_favorite ? '★' : '☆' }}
+                </button>
+                <button
+                  v-if="standbyFor(row)?.status === 'ready' && standbyFor(row)?.egress_ok"
+                  type="button"
+                  class="speedtest-standby-btn"
+                  :data-standby-speedtest="row.id"
+                  :disabled="isRowBusy(row) || isSpeedtestingStandby(standbyFor(row))"
+                  title="对专属热备执行按需服务端流式测速（TTFB + 下载速度）"
+                  @click="emit('standby-speedtest', row, standbyFor(row)!)"
+                >
+                  {{ isSpeedtestingStandby(standbyFor(row)) ? '测速中…' : '测速' }}
                 </button>
                 <button
                   v-if="standbyFor(row)?.status === 'ready' && standbyFor(row)?.egress_ok"
@@ -295,6 +367,36 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
                 {{ standbyFor(row)?.egress_ok ? '真实出口有效' : '真实出口未就绪' }}
               </small>
             </div>
+            <div
+              v-if="hasStandbySpeedTelemetry(standbyFor(row))"
+              :data-standby-speed-info="row.id"
+              class="standby-speed-row mono"
+              :title="speedDiagnosisTooltip({
+                ttfbMs: standbyFor(row)?.ttfb_ms,
+                downloadBps: standbyFor(row)?.download_bps,
+                dnsTimeouts15m: standbyFor(row)?.dns_timeouts_15m,
+                testedAt: standbyFor(row)?.speed_tested_at,
+                diagnosis: standbyFor(row)?.speed_diagnosis,
+              })"
+            >
+              <span v-if="standbyFor(row)?.speed_tested_at && standbyFor(row)!.speed_tested_at! > 0">
+                <template v-if="(standbyFor(row)?.ttfb_ms && standbyFor(row)!.ttfb_ms! > 0) || (standbyFor(row)?.download_bps && standbyFor(row)!.download_bps! > 0)">
+                  TTFB <strong :class="ttfbTierClass(standbyFor(row)?.ttfb_ms)">{{ formatTtfb(standbyFor(row)?.ttfb_ms) }}</strong>
+                  · <strong>{{ formatDownloadSpeed(standbyFor(row)?.download_bps) }}</strong>
+                </template>
+                <span v-else class="speed-failed">测速超时</span>
+              </span>
+              <span v-if="standbyFor(row)?.dns_timeouts_15m && standbyFor(row)!.dns_timeouts_15m! > 0" class="dns-warn-chip mini">
+                DNS超时 {{ standbyFor(row)!.dns_timeouts_15m }}次
+              </span>
+              <span
+                v-if="standbyFor(row)?.speed_diagnosis"
+                class="diagnosis-pill mini"
+                :data-diagnosis="standbyFor(row)?.speed_diagnosis"
+              >
+                {{ speedDiagnosisLabel(standbyFor(row)?.speed_diagnosis) }}
+              </span>
+            </div>
           </div>
 
           <div class="card-footer">
@@ -338,7 +440,18 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
                 @click="emit('check', row)"
               >
                 <AppIcon name="refresh" :size="13" />
-                <span>{{ props.busyRowIds?.includes(row.id) ? '检测中…' : '检测' }}</span>
+                <span>{{ props.busyRowIds?.includes(row.id) && !isSpeedtestingRow(row) ? '检测中…' : '检测' }}</span>
+              </button>
+              <button
+                v-if="row.status === 'ready'"
+                :data-speedtest="row.id"
+                class="icon-button speedtest-button"
+                :disabled="isRowBusy(row) || isSpeedtestingRow(row)"
+                title="服务端实测该出口的首包延迟 (TTFB)、实际下载速度与 DNS 抖动状态"
+                @click="emit('speedtest', row)"
+              >
+                <AppIcon name="activity" :size="13" />
+                <span>{{ isSpeedtestingRow(row) ? '测速中…' : '测速' }}</span>
               </button>
               <button
                 v-else-if="row.status === 'repair_required' || row.status === 'degraded'"
@@ -682,6 +795,125 @@ function toggleStandbyFavorite(sb: DedicatedStandbyPayload): void {
 .promote-standby-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.speedtest-standby-btn {
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.speedtest-standby-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.speedtest-standby-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.card-speed-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--subtle) 65%, var(--panel));
+  font-size: 11.5px;
+}
+
+.speed-strip-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.speed-metric {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+}
+
+.speed-metric small {
+  color: var(--muted-text);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.speed-sep,
+.speed-time {
+  color: var(--muted-text);
+  font-size: 10.5px;
+}
+
+.speed-failed {
+  color: var(--danger);
+  font-weight: 650;
+}
+
+.dns-warn-chip {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warning) 15%, var(--panel));
+  color: var(--warning);
+  font-size: 10.5px;
+  font-weight: 650;
+}
+
+.dns-warn-chip.mini {
+  padding: 0 5px;
+  font-size: 10px;
+}
+
+.diagnosis-pill {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.diagnosis-pill.mini {
+  padding: 1px 6px;
+  font-size: 10px;
+}
+
+.diagnosis-pill[data-diagnosis="healthy"] {
+  background: var(--healthy-soft);
+  color: var(--healthy);
+}
+
+.diagnosis-pill[data-diagnosis="slow"] {
+  background: color-mix(in srgb, var(--warning) 16%, var(--panel));
+  color: var(--warning);
+}
+
+.diagnosis-pill[data-diagnosis="congested"] {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.standby-speed-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border-soft);
+  font-size: 10.5px;
+  color: var(--text-secondary);
 }
 
 .status-stack {

@@ -47,6 +47,11 @@ type proxyGroupResponse struct {
 	CandidateLatencyMS     int                     `json:"candidateLatencyMs"`
 	VLESSLatencyMS         int                     `json:"vlessLatencyMs"`
 	SOCKSLatencyMS         int                     `json:"socksLatencyMs"`
+	TTFBMS                 int                     `json:"ttfbMs,omitempty"`
+	DownloadBPS            int64                   `json:"downloadBps,omitempty"`
+	SpeedTestedAt          float64                 `json:"speedTestedAt,omitempty"`
+	DNSTimeouts15m         int                     `json:"dnsTimeouts15m,omitempty"`
+	SpeedDiagnosis         string                  `json:"speedDiagnosis,omitempty"`
 	LastErrorCode          string                  `json:"lastErrorCode,omitempty"`
 	AutoRepairPerformed    bool                    `json:"autoRepairPerformed,omitempty"`
 	Version                int64                   `json:"version"`
@@ -365,6 +370,23 @@ func (s *server) handleCheckProxyGroup(response http.ResponseWriter, request *ht
 		return
 	}
 	writeJSON(response, http.StatusOK, safeProxyGroup(group))
+}
+
+func (s *server) handleSpeedtestProxyGroup(response http.ResponseWriter, request *http.Request) {
+	if _, ok := s.authorizeMutation(response, request); !ok {
+		return
+	}
+	tester, ok := s.proxyManager.(proxySpeedtester)
+	if !ok {
+		writeAPIError(response, http.StatusServiceUnavailable, "not_configured")
+		return
+	}
+	result, err := tester.Speedtest(request.Context(), request.PathValue("id"))
+	if err != nil {
+		writeProxyError(response, err)
+		return
+	}
+	writeJSON(response, http.StatusOK, result)
 }
 
 func (s *server) handleActivateProxyGroup(response http.ResponseWriter, request *http.Request) {
@@ -907,7 +929,7 @@ func safeProxyGroup(group domain.ProxyGroup) proxyGroupResponse {
 			}
 		}
 	}
-	result := proxyGroupResponse{ID: group.ID, CountryCode: group.CountryCode, CountryName: group.CountryName, ProxyType: group.ProxyType, IPQuality: group.IPQuality, QualityScore: group.QualityScore, QualityReasons: qualityReasons, Proto: group.Proto, IsFavorite: group.IsFavorite, FavoriteID: group.FavoriteID, FavoriteNote: group.FavoriteNote, Status: group.Status, EgressSource: group.EgressSource, PublicPort: group.PublicPort, VLESSPort: group.PublicPort, MixedPort: group.MixedPort, CandidateIP: group.CandidateIP, ExitIP: group.ExitIP, ExitIPCheckedAt: group.ExitIPCheckedAt, CandidateLatencyMS: group.CandidateLatencyMS, VLESSLatencyMS: group.VLESSLatencyMS, SOCKSLatencyMS: group.SOCKSLatencyMS, LastErrorCode: group.LastErrorCode, AutoRepairPerformed: group.AutoRepairPerformed, Version: group.Version, SlotNumber: slotNumber, Fixed: fixed}
+	result := proxyGroupResponse{ID: group.ID, CountryCode: group.CountryCode, CountryName: group.CountryName, ProxyType: group.ProxyType, IPQuality: group.IPQuality, QualityScore: group.QualityScore, QualityReasons: qualityReasons, Proto: group.Proto, IsFavorite: group.IsFavorite, FavoriteID: group.FavoriteID, FavoriteNote: group.FavoriteNote, Status: group.Status, EgressSource: group.EgressSource, PublicPort: group.PublicPort, VLESSPort: group.PublicPort, MixedPort: group.MixedPort, CandidateIP: group.CandidateIP, ExitIP: group.ExitIP, ExitIPCheckedAt: group.ExitIPCheckedAt, CandidateLatencyMS: group.CandidateLatencyMS, VLESSLatencyMS: group.VLESSLatencyMS, SOCKSLatencyMS: group.SOCKSLatencyMS, TTFBMS: group.TTFBMS, DownloadBPS: group.DownloadBPS, SpeedTestedAt: group.SpeedTestedAt, DNSTimeouts15m: group.DNSTimeouts15m, SpeedDiagnosis: group.SpeedDiagnosis, LastErrorCode: group.LastErrorCode, AutoRepairPerformed: group.AutoRepairPerformed, Version: group.Version, SlotNumber: slotNumber, Fixed: fixed}
 	if group.ProtocolState.Valid() {
 		protocol := safeProtocolMode(domain.EgressProtocolMode{ActiveMode: group.ProtocolMode, DesiredMode: group.DesiredProtocolMode, State: group.ProtocolState, LastErrorCode: group.ProtocolLastErrorCode})
 		result.ProtocolMode = protocol.ProtocolMode

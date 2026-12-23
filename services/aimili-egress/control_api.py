@@ -27,18 +27,21 @@ CAPABILITIES = [
     "slots.rotate",
     "slots.check",
     "slots.assign",
+    "slots.speedtest",
     "slots.delete",
     "standbys.read",
     "standbys.configure",
     "standbys.assign",
     "standbys.retry",
     "standbys.promote",
+    "standbys.speedtest",
     "favorites.read",
     "favorites.write",
     "recovery.read",
     "recovery.update",
     "events.read",
     "main.read",
+    "main.speedtest",
     "main.assignment.read",
     "main.assign",
     "main.assign.commit",
@@ -116,7 +119,7 @@ class ControlHandler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _slot_route(path: str) -> tuple[int, str] | None:
-        match = re.fullmatch(r"/control/v1/slots/(\d+)(?:/(rotate|check|assign))?", path)
+        match = re.fullmatch(r"/control/v1/slots/(\d+)(?:/(rotate|check|assign|speedtest))?", path)
         if not match:
             return None
         return int(match.group(1)), match.group(2) or ""
@@ -224,6 +227,13 @@ class ControlHandler(BaseHTTPRequestHandler):
                 )
             )
             return
+        standby_speedtest = re.fullmatch(r"/control/v1/standbys/(\d+)/speedtest", path)
+        if self.command == "POST" and standby_speedtest:
+            self._read_object(set())
+            self._manager_result(
+                self.server.manager.speedtest_standby(int(standby_speedtest.group(1)))
+            )
+            return
         if self.command == "GET" and path == f"{API_PREFIX}/favorites":
             self._manager_result(self.server.manager.list_favorites())
             return
@@ -278,6 +288,10 @@ class ControlHandler(BaseHTTPRequestHandler):
             return
         if self.command == "GET" and path == f"{API_PREFIX}/main":
             self._manager_result(self.server.manager.safe_main_status())
+            return
+        if self.command == "POST" and path == f"{API_PREFIX}/main/speedtest":
+            self._read_object(set())
+            self._manager_result(self.server.manager.speedtest_main())
             return
         if self.command == "GET" and path == f"{API_PREFIX}/main/assignment":
             result = self.server.manager.main_assignment_snapshot()
@@ -454,7 +468,7 @@ class ControlHandler(BaseHTTPRequestHandler):
             if self.command == "GET" and not action:
                 self._manager_result(self.server.manager.managed_slot_snapshot(slot))
                 return
-            if self.command == "POST" and action in ("rotate", "check", "assign"):
+            if self.command == "POST" and action in ("rotate", "check", "assign", "speedtest"):
                 payload = self._read_object({"candidateId", "country", "proxyType"} if action == "assign" else set())
                 if action == "assign":
                     candidate_id = str(payload.get("candidateId") or "").strip()
@@ -463,6 +477,9 @@ class ControlHandler(BaseHTTPRequestHandler):
                     if not candidate_id or len(candidate_id) > 256 or not re.fullmatch(r"[A-Z]{2}", country) or proxy_type not in ("residential", "datacenter"):
                         raise ValueError("invalid request")
                     self._manager_result(self.server.manager.assign_managed_slot(slot, candidate_id, country, proxy_type))
+                    return
+                if action == "speedtest":
+                    self._manager_result(self.server.manager.speedtest_slot(slot))
                     return
                 method = (
                     self.server.manager.rotate_managed_slot

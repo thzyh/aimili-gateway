@@ -145,3 +145,35 @@ func (c *Client) UpdateFavoriteNote(ctx context.Context, id string, note string)
 func (c *Client) DeleteFavorite(ctx context.Context, id string) error {
 	return c.do(ctx, c.readTimeout, http.MethodDelete, fmt.Sprintf("control/v1/favorites/%s", id), nil, nil)
 }
+
+type SpeedtestResult struct {
+	Target         string  `json:"target"`
+	NodeID         string  `json:"node_id"`
+	SpeedtestOK    bool    `json:"speedtest_ok"`
+	TTFBMS         int     `json:"ttfb_ms"`
+	DownloadBPS    int64   `json:"download_bps"`
+	Bytes          int64   `json:"bytes"`
+	TestedAt       float64 `json:"tested_at"`
+	DNSTimeouts15m int     `json:"dns_timeouts_15m"`
+	Diagnosis      string  `json:"diagnosis"`
+	Error          string  `json:"error,omitempty"`
+	Cached         bool    `json:"cached"`
+}
+
+func (c *Client) SpeedtestMain(ctx context.Context) (SpeedtestResult, error) {
+	var result SpeedtestResult
+	err := c.do(ctx, c.operationTimeout, http.MethodPost, "control/v1/main/speedtest", struct{}{}, &result)
+	return result, err
+}
+
+func (c *Client) SpeedtestSlot(ctx context.Context, slot int) (SpeedtestResult, error) {
+	var result SpeedtestResult
+	err := c.do(ctx, c.operationTimeout, http.MethodPost, fmt.Sprintf("control/v1/slots/%d/speedtest", slot), struct{}{}, &result)
+	return result, err
+}
+
+func (c *Client) SpeedtestStandby(ctx context.Context, index int) (SpeedtestResult, error) {
+	var result SpeedtestResult
+	err := c.do(ctx, c.operationTimeout, http.MethodPost, fmt.Sprintf("control/v1/standbys/%d/speedtest", index), struct{}{}, &result)
+	return result, err
+}

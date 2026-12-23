@@ -57,6 +57,11 @@ type ProxyGroup struct {
 	CandidateLatencyMS    int
 	VLESSLatencyMS        int
 	SOCKSLatencyMS        int
+	TTFBMS                int
+	DownloadBPS           int64
+	SpeedTestedAt         float64
+	DNSTimeouts15m        int
+	SpeedDiagnosis        string
 	Status                ProxyGroupStatus
 	EgressSource          EgressSource
 	AimiliSlot            int

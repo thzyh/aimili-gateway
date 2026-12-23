@@ -172,6 +172,11 @@ type Slot struct {
 	OK                  bool    `json:"ok"`
 	LatencyMS           int     `json:"latency_ms"`
 	CheckedAt           float64 `json:"checked_at"`
+	TTFBMS              int     `json:"ttfb_ms,omitempty"`
+	DownloadBPS         int64   `json:"download_bps,omitempty"`
+	SpeedTestedAt       float64 `json:"speed_tested_at,omitempty"`
+	DNSTimeouts15m      int     `json:"dns_timeouts_15m,omitempty"`
+	SpeedDiagnosis      string  `json:"speed_diagnosis,omitempty"`
 	DesiredCountry      string  `json:"desired_country,omitempty"`
 	DesiredProxyType    string  `json:"desired_proxy_type,omitempty"`
 	FallbackActive      bool    `json:"fallback_active,omitempty"`
@@ -208,6 +213,11 @@ type DedicatedStandby struct {
 	IsFavorite      bool     `json:"is_favorite,omitempty"`
 	FavoriteID      string   `json:"favorite_id,omitempty"`
 	FavoriteNote    string   `json:"favorite_note,omitempty"`
+	TTFBMS          int      `json:"ttfb_ms,omitempty"`
+	DownloadBPS     int64    `json:"download_bps,omitempty"`
+	SpeedTestedAt   float64  `json:"speed_tested_at,omitempty"`
+	DNSTimeouts15m  int      `json:"dns_timeouts_15m,omitempty"`
+	SpeedDiagnosis  string   `json:"speed_diagnosis,omitempty"`
 }
 
 type DedicatedStandbyConfig struct {
@@ -231,9 +241,14 @@ type MainStatus struct {
 	FavoriteNote        string `json:"favorite_note,omitempty"`
 	ExitIP              string `json:"exit_ip"`
 	Port                int    `json:"port"`
-	EgressOK            bool   `json:"egress_ok"`
-	Active              bool   `json:"active"`
-	RepairStatus        string `json:"repair_status"`
+	EgressOK            bool    `json:"egress_ok"`
+	Active              bool    `json:"active"`
+	TTFBMS              int     `json:"ttfb_ms,omitempty"`
+	DownloadBPS         int64   `json:"download_bps,omitempty"`
+	SpeedTestedAt       float64 `json:"speed_tested_at,omitempty"`
+	DNSTimeouts15m      int     `json:"dns_timeouts_15m,omitempty"`
+	SpeedDiagnosis      string  `json:"speed_diagnosis,omitempty"`
+	RepairStatus        string  `json:"repair_status"`
 	AutoRepairAttempted bool   `json:"auto_repair_attempted"`
 	LastErrorCode       string `json:"last_error_code"`
 }

@@ -16,6 +16,10 @@ type standbyPromoteSource interface {
 	PromoteDedicatedStandby(context.Context, int, bool) (aimili.PromoteStandbyResult, error)
 }
 
+type standbySpeedtestSource interface {
+	SpeedtestStandby(context.Context, int) (aimili.SpeedtestResult, error)
+}
+
 type favoriteSource interface {
 	Favorites(context.Context) (aimili.FavoriteList, error)
 	SaveFavorite(context.Context, aimili.SaveFavoriteRequest) (aimili.FavoriteNode, error)
@@ -32,6 +36,7 @@ func recoveryError(err error) error {
 		switch adapterError.Code {
 		case "invalid_request", "invalid_recovery_settings", "recovery_settings_storage_failed", "operation_busy",
 			"standby_not_ready", "standby_unhealthy", "standby_promote_failed", "standby_disabled",
+			"speedtest_busy", "speedtest_failed", "low_memory", "egress_not_ready", "main_disabled", "slot_not_found",
 			"favorites_limit_exceeded", "not_found":
 			return &Error{Code: adapterError.Code}
 		}
@@ -71,6 +76,15 @@ func (s *Service) PromoteDedicatedStandby(ctx context.Context, index int, swap b
 		return aimili.PromoteStandbyResult{}, &Error{Code: "not_configured"}
 	}
 	result, err := source.PromoteDedicatedStandby(ctx, index, swap)
+	return result, recoveryError(err)
+}
+
+func (s *Service) SpeedtestDedicatedStandby(ctx context.Context, index int) (aimili.SpeedtestResult, error) {
+	source, ok := s.aimili.(standbySpeedtestSource)
+	if !ok {
+		return aimili.SpeedtestResult{}, &Error{Code: "not_configured"}
+	}
+	result, err := source.SpeedtestStandby(ctx, index)
 	return result, recoveryError(err)
 }
 

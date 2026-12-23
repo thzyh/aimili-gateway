@@ -163,6 +163,11 @@ type assignAimiliClient interface {
 	AssignSlotNode(context.Context, int, aimili.AssignSlotRequest) (aimili.Slot, error)
 }
 
+type speedtestAimiliClient interface {
+	SpeedtestMain(context.Context) (aimili.SpeedtestResult, error)
+	SpeedtestSlot(context.Context, int) (aimili.SpeedtestResult, error)
+}
+
 type mainAssignmentAimiliClient interface {
 	MainAssignment(context.Context) (aimili.MainAssignmentStatus, error)
 	StageMainAssignment(context.Context, aimili.MainAssignmentRequest) (aimili.MainAssignmentStatus, error)
@@ -742,6 +747,11 @@ func applySlotSnapshot(group *domain.ProxyGroup, slot aimili.Slot) {
 	group.IsFavorite = slot.IsFavorite
 	group.FavoriteID = slot.FavoriteID
 	group.FavoriteNote = slot.FavoriteNote
+	group.TTFBMS = slot.TTFBMS
+	group.DownloadBPS = slot.DownloadBPS
+	group.SpeedTestedAt = slot.SpeedTestedAt
+	group.DNSTimeouts15m = slot.DNSTimeouts15m
+	group.SpeedDiagnosis = strings.TrimSpace(slot.SpeedDiagnosis)
 	group.AutoRepairPerformed = slot.AutoRepairPerformed
 	if slot.LatencyMS >= 0 {
 		group.CandidateLatencyMS = slot.LatencyMS
@@ -752,6 +762,33 @@ func applySlotSnapshot(group *domain.ProxyGroup, slot aimili.Slot) {
 			group.ExitIPCheckedAt = slot.CheckedAt
 		}
 	}
+}
+
+func (o *Orchestrator) Speedtest(ctx context.Context, id string) (aimili.SpeedtestResult, error) {
+	client, ok := o.aimili.(speedtestAimiliClient)
+	if !ok {
+		return aimili.SpeedtestResult{}, &Error{Code: "not_configured"}
+	}
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "agw-main" {
+		result, err := client.SpeedtestMain(ctx)
+		if err != nil {
+			return aimili.SpeedtestResult{}, operationError(err)
+		}
+		return result, nil
+	}
+	group, err := o.store.GetProxyGroup(ctx, trimmed)
+	if err != nil {
+		return aimili.SpeedtestResult{}, operationError(err)
+	}
+	if group.AimiliSlot < 0 {
+		return aimili.SpeedtestResult{}, &Error{Code: "egress_not_ready"}
+	}
+	result, err := client.SpeedtestSlot(ctx, group.AimiliSlot)
+	if err != nil {
+		return aimili.SpeedtestResult{}, operationError(err)
+	}
+	return result, nil
 }
 
 func (o *Orchestrator) Disable(ctx context.Context, id string) error {

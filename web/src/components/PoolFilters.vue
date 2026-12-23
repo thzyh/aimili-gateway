@@ -90,8 +90,8 @@ const emit = defineEmits<{
       aria-label="排序"
       @change="emit('sort', ($event.target as HTMLSelectElement).value)"
     >
-      <option value="residential_first">住宅优先（置顶 + 优选评分）</option>
-      <option value="quality">按优选评分排序</option>
+      <option value="residential_first">住宅优先</option>
+      <option value="quality">优选评分</option>
       <option value="latency">延迟从低到高</option>
       <option value="country">按国家排序</option>
       <option value="updated">最近检测优先</option>
@@ -112,17 +112,18 @@ const emit = defineEmits<{
 .filters {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1;
+  width: 100%;
 }
 
 .search-box {
   position: relative;
   display: flex;
   align-items: center;
-  flex: 1 1 170px;
-  min-width: 150px;
+  flex: 1 1 180px;
+  min-width: 160px;
 }
 
 .search-icon {
@@ -165,8 +166,8 @@ const emit = defineEmits<{
 
 .filters select {
   height: 36px;
-  min-width: 112px;
-  padding: 0 26px 0 11px;
+  min-width: 104px;
+  padding: 0 24px 0 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--input);
@@ -176,8 +177,8 @@ const emit = defineEmits<{
 }
 
 .filters select.country-filter {
-  flex: 1 1 168px;
-  min-width: 140px;
+  flex: 0 1 156px;
+  min-width: 132px;
 }
 
 @media (max-width: 640px) {

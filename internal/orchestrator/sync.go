@@ -165,7 +165,7 @@ func (o *Orchestrator) SyncRuntimeOnce(ctx context.Context) (changed bool) {
 						if candidateID == "" {
 							candidateID = stored.CandidateID
 						}
-						if shouldEnable || stored.CandidateID != candidateID || stored.ExitIP != strings.TrimSpace(status.ExitIP) || stored.CountryCode != country || stored.CountryName != countryName {
+						if shouldEnable || stored.CandidateID != candidateID || stored.ExitIP != strings.TrimSpace(status.ExitIP) || stored.CountryCode != country || stored.CountryName != countryName || stored.ProxyType != proxyType {
 							stored.Enabled = true
 							stored.CandidateID = candidateID
 							stored.ExitIP = strings.TrimSpace(status.ExitIP)
@@ -222,10 +222,12 @@ func (o *Orchestrator) SyncRuntimeOnce(ctx context.Context) (changed bool) {
 			exitIP := strings.TrimSpace(slot.ExitIP)
 			country := strings.ToUpper(strings.TrimSpace(slot.Country))
 			countryName := strings.TrimSpace(slot.CountryName)
+			proxyType := domain.ProxyType(strings.ToLower(strings.TrimSpace(slot.ProxyType)))
 			drifted := (candidateID != "" && candidateID != strings.TrimSpace(group.CandidateID)) ||
 				(net.ParseIP(exitIP) != nil && exitIP != strings.TrimSpace(group.ExitIP)) ||
 				(len(country) == 2 && country != group.CountryCode) ||
 				(countryName != "" && countryName != group.CountryName) ||
+				(proxyType.Valid() && proxyType != group.ProxyType) ||
 				group.Status != domain.ProxyGroupReady
 			if !drifted {
 				continue
