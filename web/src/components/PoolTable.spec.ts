@@ -129,6 +129,7 @@ it('renders quality score and protocol badge on active runtime cards and dedicat
 })
 
 it('renders speedtest telemetry, diagnosis chips, and emits speedtest events for active exits and ready standbys', async () => {
+  localStorage.clear()
   const telemetryRows = rows.map(item => (
     item.id === 'slot-one'
       ? { ...item, ttfbMs: 480, downloadBps: 1_840_000, speedTestedAt: 1_700_000_000, dnsTimeouts15m: 0, speedDiagnosis: 'healthy' }
@@ -136,12 +137,16 @@ it('renders speedtest telemetry, diagnosis chips, and emits speedtest events for
   ))
   const telemetryStandbys = standbys.map(sb => (
     sb.index === 0
-      ? { ...sb, ttfb_ms: 920, download_bps: 250_000, speed_tested_at: 1_700_000_000, dns_timeouts_15m: 1, speed_diagnosis: 'slow' }
+      ? { ...sb, node_id: 'sb-fav-0', is_favorite: true, ttfb_ms: 920, download_bps: 250_000, speed_tested_at: 1_700_000_000, dns_timeouts_15m: 1, speed_diagnosis: 'slow' }
       : sb
   ))
   const wrapper = mount(PoolTable, {
     props: { rows: telemetryRows, protocol: 'vless', busy: '', standbys: telemetryStandbys },
   })
+  // Favorited standby must render strictly ONE star button (no duplicate star badge)
+  const standbyRight = wrapper.get('[data-standby-cell="agw-main"] .standby-right')
+  expect(standbyRight.text().match(/★/g)).toHaveLength(1)
+
   const slotStrip = wrapper.get('[data-row-speedtest="slot-one"]')
   expect(slotStrip.text()).toContain('480 ms')
   expect(slotStrip.text()).toContain('1.75 MB/s')
@@ -163,16 +168,23 @@ it('renders speedtest telemetry, diagnosis chips, and emits speedtest events for
   expect(wrapper.emitted('standby-speedtest')?.[0]).toEqual([telemetryRows[0], telemetryStandbys[0]])
   expect(wrapper.find('[data-standby-speedtest="slot-one"]').exists()).toBe(false)
 
-  // Manual dismiss of active & standby speedtest strips and re-show upon re-trigger
+  // Manual dismiss persists across remount (page reload) and re-shows upon re-trigger
   await wrapper.get('[data-speedtest-dismiss="slot-one"]').trigger('click')
   expect(wrapper.find('[data-row-speedtest="slot-one"]').exists()).toBe(false)
-  await wrapper.get('[data-speedtest="slot-one"]').trigger('click')
-  expect(wrapper.find('[data-row-speedtest="slot-one"]').exists()).toBe(true)
-
   await wrapper.get('[data-standby-speedtest-dismiss="agw-main"]').trigger('click')
   expect(wrapper.find('[data-standby-speed-info="agw-main"]').exists()).toBe(false)
-  await wrapper.get('[data-standby-speedtest="agw-main"]').trigger('click')
-  expect(wrapper.find('[data-standby-speed-info="agw-main"]').exists()).toBe(true)
+
+  const remounted = mount(PoolTable, {
+    props: { rows: telemetryRows, protocol: 'vless', busy: '', standbys: telemetryStandbys },
+  })
+  expect(remounted.find('[data-row-speedtest="slot-one"]').exists()).toBe(false)
+  expect(remounted.find('[data-standby-speed-info="agw-main"]').exists()).toBe(false)
+
+  await remounted.get('[data-speedtest="slot-one"]').trigger('click')
+  expect(remounted.find('[data-row-speedtest="slot-one"]').exists()).toBe(true)
+  await remounted.get('[data-standby-speedtest="agw-main"]').trigger('click')
+  expect(remounted.find('[data-standby-speed-info="agw-main"]').exists()).toBe(true)
+  localStorage.clear()
 })
 
 it('separates active exit replacement from standby replacement and pins extra favorites at top of candidate pool', async () => {

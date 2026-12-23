@@ -1058,8 +1058,12 @@ function refreshNoticeFor(current: CountryRefreshPayload): UiNoticeData | null {
 function refreshResultFingerprint(current: CountryRefreshPayload): string {
   if (current.state === 'idle' || current.state === 'running') return ''
   const timestamp = current.finishedAt || current.startedAt || 0
-  if (!timestamp) return ''
-  return JSON.stringify([current.state, current.country, current.resultCode || current.errorCode || '', timestamp])
+  return JSON.stringify([
+    current.state,
+    current.country,
+    current.resultCode || current.errorCode || '',
+    timestamp || `${current.testedCount}:${current.validCount}`,
+  ])
 }
 
 function showRefreshNotice(current: CountryRefreshPayload): void {

@@ -60,8 +60,49 @@ const regularCandidateRows = computed(() => candidateRows.value.filter(row => !r
 const extraFavoriteRows = computed(() => props.extraFavorites ?? [])
 const totalCandidateCount = computed(() => candidateRows.value.length + extraFavoriteRows.value.length)
 
-const dismissedRowSpeed = ref<Record<string, string>>({})
-const dismissedStandbySpeed = ref<Record<number, string>>({})
+const dismissedSpeedtestStorageKey = 'aimili-gateway:dismissed-speedtest:v1'
+
+function loadDismissedSpeedState(): { rows: Record<string, string>; standbys: Record<number, string> } {
+  try {
+    const raw = localStorage.getItem(dismissedSpeedtestStorageKey)
+    if (!raw) return { rows: {}, standbys: {} }
+    const parsed = JSON.parse(raw) as { rows?: Record<string, unknown>; standbys?: Record<string, unknown> }
+    const rows: Record<string, string> = {}
+    const standbys: Record<number, string> = {}
+    if (parsed && typeof parsed.rows === 'object' && parsed.rows !== null) {
+      for (const [k, v] of Object.entries(parsed.rows)) {
+        if (typeof v === 'string' && v) rows[k] = v
+      }
+    }
+    if (parsed && typeof parsed.standbys === 'object' && parsed.standbys !== null) {
+      for (const [k, v] of Object.entries(parsed.standbys)) {
+        const idx = Number(k)
+        if (Number.isFinite(idx) && typeof v === 'string' && v) standbys[idx] = v
+      }
+    }
+    return { rows, standbys }
+  } catch {
+    return { rows: {}, standbys: {} }
+  }
+}
+
+function saveDismissedSpeedState(rows: Record<string, string>, standbys: Record<number, string>): void {
+  try {
+    const rowEntries = Object.entries(rows).slice(-100)
+    const sbEntries = Object.entries(standbys).slice(-32)
+    localStorage.setItem(
+      dismissedSpeedtestStorageKey,
+      JSON.stringify({
+        rows: Object.fromEntries(rowEntries),
+        standbys: Object.fromEntries(sbEntries),
+      }),
+    )
+  } catch { /* ignore storage quota or private mode */ }
+}
+
+const initialDismissed = loadDismissedSpeedState()
+const dismissedRowSpeed = ref<Record<string, string>>(initialDismissed.rows)
+const dismissedStandbySpeed = ref<Record<number, string>>(initialDismissed.standbys)
 
 const rowSpeedSignature = (row: ProxyGroupPayload) =>
   `${row.speedTestedAt ?? 0}|${row.dnsTimeouts15m ?? 0}|${row.speedDiagnosis ?? ''}`
@@ -69,11 +110,15 @@ const standbySpeedSignature = (standby?: DedicatedStandbyPayload) =>
   standby ? `${standby.speed_tested_at ?? 0}|${standby.dns_timeouts_15m ?? 0}|${standby.speed_diagnosis ?? ''}` : ''
 
 function dismissRowSpeed(row: ProxyGroupPayload): void {
-  dismissedRowSpeed.value = { ...dismissedRowSpeed.value, [row.id]: rowSpeedSignature(row) }
+  const next = { ...dismissedRowSpeed.value, [row.id]: rowSpeedSignature(row) }
+  dismissedRowSpeed.value = next
+  saveDismissedSpeedState(next, dismissedStandbySpeed.value)
 }
 
 function dismissStandbySpeed(standby: DedicatedStandbyPayload): void {
-  dismissedStandbySpeed.value = { ...dismissedStandbySpeed.value, [standby.index]: standbySpeedSignature(standby) }
+  const next = { ...dismissedStandbySpeed.value, [standby.index]: standbySpeedSignature(standby) }
+  dismissedStandbySpeed.value = next
+  saveDismissedSpeedState(dismissedRowSpeed.value, next)
 }
 
 function triggerRowSpeedtest(row: ProxyGroupPayload): void {
@@ -81,6 +126,7 @@ function triggerRowSpeedtest(row: ProxyGroupPayload): void {
     const next = { ...dismissedRowSpeed.value }
     delete next[row.id]
     dismissedRowSpeed.value = next
+    saveDismissedSpeedState(next, dismissedStandbySpeed.value)
   }
   emit('speedtest', row)
 }
@@ -90,6 +136,7 @@ function triggerStandbySpeedtest(row: ProxyGroupPayload, standby: DedicatedStand
     const next = { ...dismissedStandbySpeed.value }
     delete next[standby.index]
     dismissedStandbySpeed.value = next
+    saveDismissedSpeedState(dismissedRowSpeed.value, next)
   }
   emit('standby-speedtest', row, standby)
 }
@@ -482,7 +529,13 @@ function toggleExtraFavorite(fav: FavoriteNodePayload): void {
                 </span>
               </div>
               <div class="standby-right">
-                <span v-if="standbyFor(row)?.is_favorite" class="fav-mini-badge" :title="standbyFor(row)?.favorite_note || '已收藏'">★</span>
+                <small
+                  v-if="standbyFor(row)?.is_favorite && standbyFor(row)?.favorite_note"
+                  class="fav-note-chip"
+                  :title="standbyFor(row)?.favorite_note"
+                >
+                  {{ standbyFor(row)?.favorite_note }}
+                </small>
                 <button
                   v-if="standbyFor(row)?.node_id"
                   type="button"
@@ -490,7 +543,7 @@ function toggleExtraFavorite(fav: FavoriteNodePayload): void {
                   :class="{ active: standbyFor(row)?.is_favorite }"
                   :data-standby-favorite="row.id"
                   :disabled="isRowBusy(row)"
-                  :title="standbyFor(row)?.is_favorite ? '取消收藏此热备节点' : '收藏此热备节点'"
+                  :title="standbyFor(row)?.is_favorite ? (standbyFor(row)?.favorite_note ? `已收藏：${standbyFor(row)?.favorite_note}（点击取消）` : '已收藏（点击取消）') : '收藏此热备节点'"
                   @click="toggleStandbyFavorite(standbyFor(row)!)"
                 >
                   {{ standbyFor(row)?.is_favorite ? '★' : '☆' }}
