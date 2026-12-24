@@ -314,7 +314,7 @@ export const v2Api = {
       },
     ),
 
-  setSlotProtocol: (slotId: string, protocol: 'vless_reality' | 'hysteria2' | 'socks5') =>
+  setSlotProtocol: (slotId: string, protocol: 'vless_reality' | 'hysteria2') =>
     request<InboundPublic>(`/api/v2/slots/${encodeURIComponent(slotId)}/protocol`, {
       method: 'POST',
       body: JSON.stringify({ protocol }),

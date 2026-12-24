@@ -54,7 +54,7 @@ const emit = defineEmits<{
   forceRefresh: [slotId: string]
   copyLink: [slotId: string]
   showQr: [slotId: string]
-  changeProtocol: [slotId: string, protocol: 'vless_reality' | 'hysteria2' | 'socks5']
+  changeProtocol: [slotId: string, protocol: 'vless_reality' | 'hysteria2']
   changeCountry: [slotId: string, country: string]
 }>()
 
@@ -89,7 +89,7 @@ const mergedCountryOptions = computed(() => {
 })
 
 function onProtoChange(evt: Event) {
-  const val = (evt.target as HTMLSelectElement).value as 'vless_reality' | 'hysteria2' | 'socks5'
+  const val = (evt.target as HTMLSelectElement).value as 'vless_reality' | 'hysteria2'
   busyProto.value = true
   emit('changeProtocol', props.slot.slot_id, val)
   setTimeout(() => {
@@ -180,7 +180,7 @@ function onCountryChange(evt: Event) {
         <div class="flex min-w-0 items-center gap-1.5">
           <Shield class="h-3.5 w-3.5 shrink-0 text-[#00F0FF]" />
           <select
-            :value="inbound?.protocol || 'vless_reality'"
+            :value="inbound?.protocol === 'hysteria2' ? 'hysteria2' : 'vless_reality'"
             :disabled="busyProto"
             aria-label="切换公网入站协议"
             class="h-7 min-w-0 cursor-pointer rounded-md border border-[#00F0FF]/28 bg-[#040814]/90 px-1.5 text-[11px] font-medium text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
@@ -188,7 +188,6 @@ function onCountryChange(evt: Event) {
           >
             <option value="vless_reality">VLESS REALITY</option>
             <option value="hysteria2">Hysteria2</option>
-            <option value="socks5">SOCKS5H</option>
           </select>
           <span class="tabular-nums shrink-0 text-[#00F0FF]">:{{ inbound?.public_port ?? '—' }}</span>
         </div>
@@ -205,14 +204,6 @@ function onCountryChange(evt: Event) {
             {{ countryLabel(code) }}
           </option>
         </select>
-      </div>
-
-      <!-- Hysteria2 UDP 放行温馨提示 -->
-      <div
-        v-if="inbound?.protocol === 'hysteria2'"
-        class="mb-2.5 rounded-md border border-[#FFB84D]/30 bg-[#FFB84D]/8 px-2.5 py-1 text-[10px] text-[#FFB84D]"
-      >
-        提示：Hysteria2 基于 QUIC，请确保 VPS 防火墙已放行 UDP :{{ inbound.public_port }} 端口。
       </div>
 
       <!-- 实时流量统计 + 防老化倒计时 -->

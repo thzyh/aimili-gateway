@@ -495,8 +495,8 @@ func (s *Server) handleSlotProtocol(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	proto := strings.ToLower(strings.TrimSpace(req.Protocol))
-	if proto != "vless_reality" && proto != "hysteria2" && proto != "socks5" {
-		writeErr(w, http.StatusBadRequest, "仅支持 vless_reality / hysteria2 / socks5 协议")
+	if proto != "vless_reality" && proto != "hysteria2" {
+		writeErr(w, http.StatusBadRequest, "仅支持 vless_reality / hysteria2 协议（SOCKS5H 请使用专用代理池端口）")
 		return
 	}
 

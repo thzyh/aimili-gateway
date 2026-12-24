@@ -230,8 +230,14 @@ describe('Aimili 网关中文控制台验收测试', () => {
     expect(text).not.toContain('近期切换与运行事件')
     expect(text).not.toContain('出口 #')
     expect(text).not.toContain('住宅候选节点池')
+    expect(text).not.toContain('请确保 VPS 防火墙已放行 UDP')
     expect(text).not.toMatch(/\bAimili 网关\s*v2\b/i)
     expect(text).not.toMatch(/\b(null|undefined|NaN)\b/)
+
+    // 入站协议下拉仅保留 VLESS REALITY 与 Hysteria2（不含冗余 SOCKS5H）
+    const protoSelect = wrapper.find('select[aria-label="切换公网入站协议"]')
+    const protoOpts = protoSelect.findAll('option').map((o) => o.text())
+    expect(protoOpts).toEqual(['VLESS REALITY', 'Hysteria2'])
 
     // 手动关闭测速条后立即隐藏，并写入 localStorage 保证刷新不再显示
     const dismissBtn = wrapper.find('button[aria-label="关闭测速结果"]')

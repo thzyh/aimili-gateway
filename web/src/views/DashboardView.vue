@@ -215,10 +215,11 @@ async function handleSlotCountry(slotId: string, country: string) {
   }
 }
 
-async function handleSlotProtocol(slotId: string, proto: 'vless_reality' | 'hysteria2' | 'socks5') {
+async function handleSlotProtocol(slotId: string, proto: 'vless_reality' | 'hysteria2') {
   try {
-    await v2Api.setSlotProtocol(slotId, proto)
-    pushNotice('success', `${slotDisplayLabel(slotId)} 公网入站已热切换，其他出口零中断`)
+    const res = await v2Api.setSlotProtocol(slotId, proto)
+    const label = proto === 'hysteria2' ? `Hysteria2（UDP :${res.public_port}）` : `VLESS REALITY（TCP :${res.public_port}）`
+    pushNotice('success', `${slotDisplayLabel(slotId)} 已热切换为 ${label}，其他出口零中断`)
     await syncOverview()
   } catch (err) {
     pushNotice('error', err instanceof Error ? err.message : '切换入站协议失败')
