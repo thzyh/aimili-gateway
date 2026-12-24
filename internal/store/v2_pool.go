@@ -1,0 +1,312 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+// V2Favorite represents a persisted favorite VPN Gate node.
+type V2Favorite struct {
+	NodeID    string
+	IP        string
+	HostName  string
+	Country   string
+	Note      string
+	CreatedAt time.Time
+}
+
+// V2HomeHistoryRecord stores rolling 48h residential stability stats for node recall.
+type V2HomeHistoryRecord struct {
+	NodeID       string
+	IP           string
+	HostName     string
+	Country      string
+	OVPNConfig   string
+	OVPNProto    string
+	OVPNPort     int
+	SEPort       int
+	IsHome       bool
+	RecentChecks int
+	RecentOK     int
+	LastTwoOK    bool
+	AvgTTFBMs    int64
+	LastSeenAt   time.Time
+	LastOKAt     time.Time
+}
+
+// V2IPEnrichRecord caches ip-api.com/batch classification results (6h TTL).
+type V2IPEnrichRecord struct {
+	IP          string
+	CountryCode string
+	ISP         string
+	Org         string
+	Hosting     bool
+	Proxy       bool
+	Mobile      bool
+	FetchedAt   time.Time
+}
+
+// V2CooldownRecord persists cross-slot tiered failure cooldown state.
+type V2CooldownRecord struct {
+	NodeID        string
+	FailCount     int
+	CooldownUntil time.Time
+	LastReason    string
+	UpdatedAt     time.Time
+}
+
+// V2RouterSettings persists active slot count, standby mode, and candidate pool capacity.
+type V2RouterSettings struct {
+	SlotCount         int
+	StandbyMode       string
+	SharedStandbySize int
+	PoolCapacity      int
+	UpdatedAt         time.Time
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func parseTimeRFC3339(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+	t, _ := time.Parse(time.RFC3339, raw)
+	return t
+}
+
+func (s *Store) UpsertV2Favorite(ctx context.Context, fav V2Favorite) error {
+	if fav.CreatedAt.IsZero() {
+		fav.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO v2_favorites (node_id, ip, host_name, country, note, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(node_id) DO UPDATE SET
+			ip = excluded.ip,
+			host_name = excluded.host_name,
+			country = excluded.country,
+			note = excluded.note
+	`, fav.NodeID, fav.IP, fav.HostName, fav.Country, fav.Note, fav.CreatedAt.UTC().Format(time.RFC3339))
+	return err
+}
+
+func (s *Store) DeleteV2Favorite(ctx context.Context, nodeID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM v2_favorites WHERE node_id = ?`, nodeID)
+	return err
+}
+
+func (s *Store) ListV2Favorites(ctx context.Context) ([]V2Favorite, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT node_id, ip, host_name, country, note, created_at FROM v2_favorites ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []V2Favorite
+	for rows.Next() {
+		var r V2Favorite
+		var ts string
+		if err := rows.Scan(&r.NodeID, &r.IP, &r.HostName, &r.Country, &r.Note, &ts); err != nil {
+			return nil, err
+		}
+		r.CreatedAt = parseTimeRFC3339(ts)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertV2HomeHistory(ctx context.Context, rec V2HomeHistoryRecord) error {
+	if rec.LastSeenAt.IsZero() {
+		rec.LastSeenAt = time.Now().UTC()
+	}
+	lastOK := ""
+	if !rec.LastOKAt.IsZero() {
+		lastOK = rec.LastOKAt.UTC().Format(time.RFC3339)
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO v2_home_history (
+			node_id, ip, host_name, country, ovpn_config, ovpn_proto, ovpn_port, se_port,
+			is_home, recent_checks, recent_ok, last_two_ok, avg_ttfb_ms, last_seen_at, last_ok_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(node_id) DO UPDATE SET
+			ip = excluded.ip,
+			host_name = excluded.host_name,
+			country = excluded.country,
+			ovpn_config = CASE WHEN excluded.ovpn_config != '' THEN excluded.ovpn_config ELSE v2_home_history.ovpn_config END,
+			ovpn_proto = CASE WHEN excluded.ovpn_proto != '' THEN excluded.ovpn_proto ELSE v2_home_history.ovpn_proto END,
+			ovpn_port = CASE WHEN excluded.ovpn_port > 0 THEN excluded.ovpn_port ELSE v2_home_history.ovpn_port END,
+			se_port = CASE WHEN excluded.se_port > 0 THEN excluded.se_port ELSE v2_home_history.se_port END,
+			is_home = excluded.is_home,
+			recent_checks = excluded.recent_checks,
+			recent_ok = excluded.recent_ok,
+			last_two_ok = excluded.last_two_ok,
+			avg_ttfb_ms = excluded.avg_ttfb_ms,
+			last_seen_at = excluded.last_seen_at,
+			last_ok_at = CASE WHEN excluded.last_ok_at != '' THEN excluded.last_ok_at ELSE v2_home_history.last_ok_at END
+	`, rec.NodeID, rec.IP, rec.HostName, rec.Country, rec.OVPNConfig, rec.OVPNProto, rec.OVPNPort, rec.SEPort,
+		boolToInt(rec.IsHome), rec.RecentChecks, rec.RecentOK, boolToInt(rec.LastTwoOK), rec.AvgTTFBMs,
+		rec.LastSeenAt.UTC().Format(time.RFC3339), lastOK)
+	return err
+}
+
+func (s *Store) ListV2HomeHistorySince(ctx context.Context, since time.Time) ([]V2HomeHistoryRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT node_id, ip, host_name, country, ovpn_config, ovpn_proto, ovpn_port, se_port,
+		       is_home, recent_checks, recent_ok, last_two_ok, avg_ttfb_ms, last_seen_at, last_ok_at
+		FROM v2_home_history
+		WHERE last_seen_at >= ?
+		ORDER BY last_ok_at DESC
+	`, since.UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []V2HomeHistoryRecord
+	for rows.Next() {
+		var r V2HomeHistoryRecord
+		var isHome, lastTwo int
+		var seenStr, okStr string
+		if err := rows.Scan(&r.NodeID, &r.IP, &r.HostName, &r.Country, &r.OVPNConfig, &r.OVPNProto, &r.OVPNPort, &r.SEPort,
+			&isHome, &r.RecentChecks, &r.RecentOK, &lastTwo, &r.AvgTTFBMs, &seenStr, &okStr); err != nil {
+			return nil, err
+		}
+		r.IsHome = isHome != 0
+		r.LastTwoOK = lastTwo != 0
+		r.LastSeenAt = parseTimeRFC3339(seenStr)
+		r.LastOKAt = parseTimeRFC3339(okStr)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertV2IPEnrich(ctx context.Context, rec V2IPEnrichRecord) error {
+	if rec.FetchedAt.IsZero() {
+		rec.FetchedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO v2_ip_enrich_cache (ip, country_code, isp, org, hosting, proxy, mobile, fetched_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(ip) DO UPDATE SET
+			country_code = excluded.country_code,
+			isp = excluded.isp,
+			org = excluded.org,
+			hosting = excluded.hosting,
+			proxy = excluded.proxy,
+			mobile = excluded.mobile,
+			fetched_at = excluded.fetched_at
+	`, rec.IP, rec.CountryCode, rec.ISP, rec.Org, boolToInt(rec.Hosting), boolToInt(rec.Proxy), boolToInt(rec.Mobile),
+		rec.FetchedAt.UTC().Format(time.RFC3339))
+	return err
+}
+
+func (s *Store) ListV2IPEnrichSince(ctx context.Context, since time.Time) (map[string]V2IPEnrichRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT ip, country_code, isp, org, hosting, proxy, mobile, fetched_at
+		FROM v2_ip_enrich_cache
+		WHERE fetched_at >= ?
+	`, since.UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]V2IPEnrichRecord)
+	for rows.Next() {
+		var r V2IPEnrichRecord
+		var h, p, m int
+		var ts string
+		if err := rows.Scan(&r.IP, &r.CountryCode, &r.ISP, &r.Org, &h, &p, &m, &ts); err != nil {
+			return nil, err
+		}
+		r.Hosting = h != 0
+		r.Proxy = p != 0
+		r.Mobile = m != 0
+		r.FetchedAt = parseTimeRFC3339(ts)
+		out[r.IP] = r
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertV2Cooldown(ctx context.Context, rec V2CooldownRecord) error {
+	if rec.UpdatedAt.IsZero() {
+		rec.UpdatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO v2_node_cooldowns (node_id, fail_count, cooldown_until, last_reason, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(node_id) DO UPDATE SET
+			fail_count = excluded.fail_count,
+			cooldown_until = excluded.cooldown_until,
+			last_reason = excluded.last_reason,
+			updated_at = excluded.updated_at
+	`, rec.NodeID, rec.FailCount, rec.CooldownUntil.UTC().Format(time.RFC3339), rec.LastReason, rec.UpdatedAt.UTC().Format(time.RFC3339))
+	return err
+}
+
+func (s *Store) ListV2ActiveCooldowns(ctx context.Context, now time.Time) (map[string]V2CooldownRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT node_id, fail_count, cooldown_until, last_reason, updated_at
+		FROM v2_node_cooldowns
+		WHERE cooldown_until > ?
+	`, now.UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]V2CooldownRecord)
+	for rows.Next() {
+		var r V2CooldownRecord
+		var untilStr, updStr string
+		if err := rows.Scan(&r.NodeID, &r.FailCount, &untilStr, &r.LastReason, &updStr); err != nil {
+			return nil, err
+		}
+		r.CooldownUntil = parseTimeRFC3339(untilStr)
+		r.UpdatedAt = parseTimeRFC3339(updStr)
+		out[r.NodeID] = r
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetV2RouterSettings(ctx context.Context) (V2RouterSettings, error) {
+	var r V2RouterSettings
+	var ts string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT slot_count, standby_mode, shared_standby_size, pool_capacity, updated_at
+		FROM v2_router_settings WHERE id = 1
+	`).Scan(&r.SlotCount, &r.StandbyMode, &r.SharedStandbySize, &r.PoolCapacity, &ts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return V2RouterSettings{
+			SlotCount:         4,
+			StandbyMode:       "shared",
+			SharedStandbySize: 2,
+			PoolCapacity:      72,
+		}, nil
+	}
+	if err != nil {
+		return V2RouterSettings{}, err
+	}
+	r.UpdatedAt = parseTimeRFC3339(ts)
+	return r, nil
+}
+
+func (s *Store) SaveV2RouterSettings(ctx context.Context, cfg V2RouterSettings) error {
+	if cfg.UpdatedAt.IsZero() {
+		cfg.UpdatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO v2_router_settings (id, slot_count, standby_mode, shared_standby_size, pool_capacity, updated_at)
+		VALUES (1, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			slot_count = excluded.slot_count,
+			standby_mode = excluded.standby_mode,
+			shared_standby_size = excluded.shared_standby_size,
+			pool_capacity = excluded.pool_capacity,
+			updated_at = excluded.updated_at
+	`, cfg.SlotCount, cfg.StandbyMode, cfg.SharedStandbySize, cfg.PoolCapacity, cfg.UpdatedAt.UTC().Format(time.RFC3339))
+	return err
+}

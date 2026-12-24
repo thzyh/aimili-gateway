@@ -1,0 +1,328 @@
+package router
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/thzyh/aimili-gateway/internal/v2/tunnel"
+)
+
+type fakeSession struct {
+	info        tunnel.TunnelInfo
+	closed      atomic.Bool
+	probeErr    atomic.Pointer[error]
+	dialLatency time.Duration
+}
+
+func (s *fakeSession) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if s.closed.Load() {
+		return nil, errors.New("session closed")
+	}
+	if s.dialLatency > 0 {
+		time.Sleep(s.dialLatency)
+	}
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	return c1, nil
+}
+
+func (s *fakeSession) ListenPacket(network, address string) (net.PacketConn, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (s *fakeSession) Info() tunnel.TunnelInfo { return s.info }
+func (s *fakeSession) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+type fakeProvider struct {
+	mu       sync.Mutex
+	failIP   map[string]error
+	sessions map[string][]*fakeSession
+	dialCnt  atomic.Int64
+}
+
+func newFakeProvider() *fakeProvider {
+	return &fakeProvider{
+		failIP:   make(map[string]error),
+		sessions: make(map[string][]*fakeSession),
+	}
+}
+
+func (p *fakeProvider) Dial(ctx context.Context, node tunnel.CandidateNode) (tunnel.Session, error) {
+	p.dialCnt.Add(1)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err, ok := p.failIP[node.IP]; ok && err != nil {
+		return nil, err
+	}
+	s := &fakeSession{
+		info: tunnel.TunnelInfo{
+			NodeID:        node.ID,
+			HostName:      node.HostName,
+			IP:            node.IP,
+			Country:       node.Country,
+			Protocol:      tunnel.ProtocolSoftEther,
+			RemotePort:    443,
+			EstablishedAt: time.Now().UTC(),
+		},
+	}
+	p.sessions[node.ID] = append(p.sessions[node.ID], s)
+	return s, nil
+}
+
+func (p *fakeProvider) VerifyExit(ctx context.Context, session tunnel.Session) (tunnel.ProbeResult, error) {
+	fs, ok := session.(*fakeSession)
+	if ok {
+		if ep := fs.probeErr.Load(); ep != nil && *ep != nil {
+			return tunnel.ProbeResult{}, *ep
+		}
+		if fs.closed.Load() {
+			return tunnel.ProbeResult{}, errors.New("connect tcp 1.1.1.1:80: no route to host")
+		}
+	}
+	info := session.Info()
+	return tunnel.ProbeResult{
+		ExitIP:    info.IP,
+		TTFB:      45 * time.Millisecond,
+		CheckedAt: time.Now().UTC(),
+	}, nil
+}
+
+func (p *fakeProvider) Speedtest(ctx context.Context, session tunnel.Session, bytes int) (tunnel.SpeedtestResult, error) {
+	return tunnel.SpeedtestResult{DownloadMbps: 12.5}, nil
+}
+
+type fakeSupplier struct {
+	mu    sync.Mutex
+	nodes []tunnel.CandidateNode
+}
+
+func (s *fakeSupplier) PickCandidate(ctx context.Context, preferredCountry string, excludeIDs map[string]bool) (tunnel.CandidateNode, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, n := range s.nodes {
+		if excludeIDs[n.ID] {
+			continue
+		}
+		if preferredCountry == "" || n.Country == preferredCountry {
+			return n, nil
+		}
+	}
+	for _, n := range s.nodes {
+		if !excludeIDs[n.ID] {
+			return n, nil
+		}
+	}
+	return tunnel.CandidateNode{}, errors.New("no candidates left")
+}
+
+func TestSlotRouterMakeBeforeBreakAndBoundedDrain(t *testing.T) {
+	prov := newFakeProvider()
+	r := NewSlotRouter(prov, Options{
+		DefaultSlotCount: 4,
+		DrainTimeout:     200 * time.Millisecond,
+	})
+	defer r.Close()
+
+	// Fail-closed when slot has no tunnel.
+	if _, err := r.RouteDialContext(context.Background(), "slot-1", "tcp", "1.1.1.1:80"); !errors.Is(err, ErrSlotUnavailable) {
+		t.Fatalf("expected ErrSlotUnavailable, got %v", err)
+	}
+
+	// Bring up slot-1 with node-a.
+	nA := tunnel.CandidateNode{ID: "node-a", IP: "10.0.0.1", Country: "JP"}
+	if _, err := r.ReplaceSlot(context.Background(), "slot-1", nA); err != nil {
+		t.Fatalf("ReplaceSlot node-a failed: %v", err)
+	}
+	sessA := prov.sessions["node-a"][0]
+
+	// Hold an active in-flight connection on node-a.
+	connA, err := r.RouteDialContext(context.Background(), "slot-1", "tcp", "1.1.1.1:80")
+	if err != nil {
+		t.Fatalf("RouteDialContext failed: %v", err)
+	}
+
+	// Replacement failure MUST keep node-a healthy and unclosed.
+	prov.failIP["10.0.0.2"] = errors.New("dial timeout")
+	if _, err := r.ReplaceSlot(context.Background(), "slot-1", tunnel.CandidateNode{ID: "node-bad", IP: "10.0.0.2"}); err == nil {
+		t.Fatal("expected failed replacement")
+	}
+	if sessA.closed.Load() {
+		t.Fatal("node-a must NOT be closed when replacement failed")
+	}
+
+	// Successful replacement atomically switches to node-b while node-a drains gracefully.
+	nB := tunnel.CandidateNode{ID: "node-b", IP: "10.0.0.3", Country: "KR"}
+	if _, err := r.ReplaceSlot(context.Background(), "slot-1", nB); err != nil {
+		t.Fatalf("ReplaceSlot node-b failed: %v", err)
+	}
+	if sessA.closed.Load() {
+		t.Fatal("node-a should remain open while connA is still in-flight")
+	}
+	// Closing connA finishes drain immediately and closes sessA.
+	_ = connA.Close()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for !sessA.closed.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !sessA.closed.Load() {
+		t.Fatal("expected node-a session to close after draining")
+	}
+}
+
+func TestSlotRouterProactive45mRefreshAndFailover(t *testing.T) {
+	prov := newFakeProvider()
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	sup := &fakeSupplier{
+		nodes: []tunnel.CandidateNode{
+			{ID: "jp-1", IP: "10.1.0.1", Country: "JP"},
+			{ID: "kr-1", IP: "10.1.0.2", Country: "KR"},
+			{ID: "hk-1", IP: "10.1.0.3", Country: "HK"},
+		},
+	}
+
+	var failedIDs []string
+	r := NewSlotRouter(prov, Options{
+		DefaultSlotCount:  1,
+		StandbyMode:       StandbyModeShared,
+		SharedStandbySize: 1,
+		MaxSessionAge:     45 * time.Minute,
+		HealthyInterval:   90 * time.Second,
+		DegradedInterval:  20 * time.Second,
+		FailThreshold:     2,
+		Supplier:          sup,
+		NowFunc:           nowFn,
+		OnNodeFailed: func(nodeID, reason string) {
+			failedIDs = append(failedIDs, nodeID)
+		},
+	})
+	defer r.Close()
+
+	// Initial bring-up + shared standby fill.
+	if _, err := r.ReplaceSlot(context.Background(), "slot-1", sup.nodes[0]); err != nil {
+		t.Fatal(err)
+	}
+	r.MaintainOnce(context.Background())
+	snap := r.Snapshot()
+	if len(snap.SharedStandbys) != 1 {
+		t.Fatalf("expected 1 shared standby populated, got %d", len(snap.SharedStandbys))
+	}
+	gen1 := snap.Slots[0].Active.Generation
+
+	// Advance clock by 46 minutes -> triggers proactive same-node Make-Before-Break refresh!
+	clockMu.Lock()
+	curTime = curTime.Add(46 * time.Minute)
+	clockMu.Unlock()
+	r.MaintainOnce(context.Background())
+	snap = r.Snapshot()
+	if snap.Slots[0].Active.NodeID != "jp-1" || snap.Slots[0].Active.Generation <= gen1 {
+		t.Fatalf("expected proactive same-node refresh to new generation, got node=%s gen=%d (old %d)",
+			snap.Slots[0].Active.NodeID, snap.Slots[0].Active.Generation, gen1)
+	}
+
+	// Simulate "no route to host" hard death -> instant failover to shared standby!
+	latestSess := prov.sessions["jp-1"][len(prov.sessions["jp-1"])-1]
+	hardErr := errors.New("connect tcp 1.1.1.1:80: no route to host")
+	latestSess.probeErr.Store(&hardErr)
+	clockMu.Lock()
+	curTime = curTime.Add(2 * time.Minute)
+	clockMu.Unlock()
+
+	r.MaintainOnce(context.Background())
+	snap = r.Snapshot()
+	if snap.Slots[0].Active == nil || snap.Slots[0].Active.NodeID == "jp-1" {
+		t.Fatalf("expected failover away from dead jp-1, got %+v", snap.Slots[0].Active)
+	}
+	if len(failedIDs) == 0 || failedIDs[0] != "jp-1" {
+		t.Fatalf("expected OnNodeFailed for jp-1, got %v", failedIDs)
+	}
+}
+
+func TestStandbyModeSwitchAndChurnZeroGoroutineLeak(t *testing.T) {
+	prov := newFakeProvider()
+	r := NewSlotRouter(prov, Options{
+		DefaultSlotCount:  4,
+		StandbyMode:       StandbyModeShared,
+		SharedStandbySize: 2,
+		DrainTimeout:      50 * time.Millisecond,
+	})
+	defer r.Close()
+
+	for i := 1; i <= 4; i++ {
+		if _, err := r.ReplaceSlot(context.Background(), fmt.Sprintf("slot-%d", i), tunnel.CandidateNode{
+			ID: fmt.Sprintf("a-%d", i), IP: fmt.Sprintf("10.2.0.%d", i), Country: "JP",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.AddSharedStandby(context.Background(), tunnel.CandidateNode{ID: "sb-1", IP: "10.2.1.1", Country: "KR"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.AddSharedStandby(context.Background(), tunnel.CandidateNode{ID: "sb-2", IP: "10.2.1.2", Country: "HK"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch Shared -> Dedicated live: standbys migrate onto slots without disturbing active exits.
+	if err := r.SetStandbyMode(StandbyModeDedicated, 2); err != nil {
+		t.Fatal(err)
+	}
+	snap := r.Snapshot()
+	if snap.StandbyMode != StandbyModeDedicated || len(snap.SharedStandbys) != 0 {
+		t.Fatalf("expected dedicated mode with 0 shared standbys, got %+v", snap)
+	}
+	if snap.Slots[0].DedicatedStandby == nil || snap.Slots[0].DedicatedStandby.NodeID != "sb-1" {
+		t.Fatalf("expected sb-1 migrated to slot-1 dedicated standby, got %+v", snap.Slots[0].DedicatedStandby)
+	}
+
+	// Dedicated zero-dial swap trades active <-> standby cleanly.
+	if _, err := r.SwapWithStandby("slot-1"); err != nil {
+		t.Fatal(err)
+	}
+	snap = r.Snapshot()
+	if snap.Slots[0].Active.NodeID != "sb-1" || snap.Slots[0].DedicatedStandby.NodeID != "a-1" {
+		t.Fatalf("expected zero-dial trade between sb-1 and a-1, got active=%s standby=%s",
+			snap.Slots[0].Active.NodeID, snap.Slots[0].DedicatedStandby.NodeID)
+	}
+
+	// Switch back Dedicated -> Shared.
+	if err := r.SetStandbyMode(StandbyModeShared, 2); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Snapshot().SharedStandbys) != 2 {
+		t.Fatalf("expected 2 standbys returned to shared pool, got %d", len(r.Snapshot().SharedStandbys))
+	}
+
+	// 100 rapid replacements must not leak goroutines.
+	runtime.GC()
+	baseGR := runtime.NumGoroutine()
+	for i := 0; i < 100; i++ {
+		_, err := r.ReplaceSlot(context.Background(), "slot-1", tunnel.CandidateNode{
+			ID: fmt.Sprintf("churn-%d", i), IP: fmt.Sprintf("10.3.0.%d", i%250+1), Country: "JP",
+		})
+		if err != nil {
+			t.Fatalf("churn %d failed: %v", i, err)
+		}
+	}
+	runtime.GC()
+	time.Sleep(30 * time.Millisecond)
+	afterGR := runtime.NumGoroutine()
+	if afterGR > baseGR+4 {
+		t.Fatalf("possible goroutine leak after 100 replacements: before=%d after=%d", baseGR, afterGR)
+	}
+}

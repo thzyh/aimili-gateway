@@ -1,0 +1,87 @@
+package router
+
+import (
+	"context"
+	"time"
+
+	"github.com/thzyh/aimili-gateway/internal/v2/tunnel"
+)
+
+// StandbyMode controls whether hot standbys are pooled globally or bound 1:1 per active slot.
+type StandbyMode string
+
+const (
+	StandbyModeShared    StandbyMode = "shared"
+	StandbyModeDedicated StandbyMode = "dedicated"
+)
+
+// SlotHealthState summarizes a slot's runtime health.
+type SlotHealthState string
+
+const (
+	HealthHealthy  SlotHealthState = "healthy"
+	HealthDegraded SlotHealthState = "degraded"
+	HealthOffline  SlotHealthState = "offline"
+)
+
+// CandidateSupplier provides prioritized candidate nodes to refill slots or standby pools.
+type CandidateSupplier interface {
+	PickCandidate(ctx context.Context, preferredCountry string, excludeIDs map[string]bool) (tunnel.CandidateNode, error)
+}
+
+// Options configures SlotRouter behavior and timers.
+type Options struct {
+	DefaultSlotCount  int
+	StandbyMode       StandbyMode
+	SharedStandbySize int
+	DrainTimeout      time.Duration
+	MaxSessionAge     time.Duration // Proactive Make-Before-Break refresh threshold (default 45m).
+	HealthyInterval   time.Duration // Adaptive check interval when healthy (default 90s).
+	DegradedInterval  time.Duration // Adaptive check interval when degraded (default 20s).
+	FailThreshold     int           // Consecutive failures before failover (default 2).
+	Limiter           *tunnel.ConcurrencyLimiter
+	MemoryGuard       *tunnel.MemoryGuard
+	Supplier          CandidateSupplier
+	OnNodeFailed      func(nodeID string, reason string)
+	OnNodeSucceeded   func(nodeID string, exitIP string, ttfb time.Duration)
+	NowFunc           func() time.Time
+}
+
+// TunnelSnapshot is a read-only JSON-serializable view of a live tunnel.
+type TunnelSnapshot struct {
+	Generation    uint64              `json:"generation"`
+	NodeID        string              `json:"node_id"`
+	HostName      string              `json:"host_name"`
+	IP            string              `json:"ip"`
+	Country       string              `json:"country"`
+	Protocol      tunnel.ProtocolKind `json:"protocol"`
+	RemotePort    int                 `json:"remote_port"`
+	ExitIP        string              `json:"exit_ip"`
+	TTFBMs        int64               `json:"ttfb_ms"`
+	ActiveConns   int64               `json:"active_conns"`
+	EstablishedAt time.Time           `json:"established_at"`
+	LastCheckedAt time.Time           `json:"last_checked_at"`
+	AgeSeconds    int64               `json:"age_seconds"`
+}
+
+// SlotSnapshot describes one active exit slot and its optional dedicated standby.
+type SlotSnapshot struct {
+	SlotID           string          `json:"slot_id"`
+	DesiredCountry   string          `json:"desired_country,omitempty"`
+	Health           SlotHealthState `json:"health"`
+	ConsecFailures   int             `json:"consec_failures"`
+	LastError        string          `json:"last_error,omitempty"`
+	Active           *TunnelSnapshot `json:"active,omitempty"`
+	DedicatedStandby *TunnelSnapshot `json:"dedicated_standby,omitempty"`
+}
+
+// RouterSnapshot describes the full runtime state of SlotRouter for telemetry/UI/SSE.
+type RouterSnapshot struct {
+	StandbyMode       StandbyMode      `json:"standby_mode"`
+	SharedStandbySize int              `json:"shared_standby_size"`
+	ActiveSlotCount   int              `json:"active_slot_count"`
+	Slots             []SlotSnapshot   `json:"slots"`
+	SharedStandbys    []TunnelSnapshot `json:"shared_standbys"`
+	DrainingCount     int64            `json:"draining_count"`
+	UpdatedAt         time.Time        `json:"updated_at"`
+}

@@ -1,0 +1,492 @@
+package tunnel
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bclswl0827/govpn"
+	govpnOvpn "github.com/bclswl0827/govpn/protocols/openvpn"
+	govpnSE "github.com/bclswl0827/govpn/protocols/softether"
+)
+
+const (
+	defaultSoftEtherHub       = "VPNGATE"
+	defaultVPNGateUser        = "vpn"
+	defaultVPNGatePass        = "vpn"
+	defaultTraceTargetIP      = "1.1.1.1:80"
+	defaultTraceURL           = "http://1.1.1.1/cdn-cgi/trace"
+	defaultSpeedtestHost      = "speed.cloudflare.com"
+	defaultSpeedtestFallbackIP = "104.16.132.229"
+	defaultSpeedtestBytes     = 1500000
+)
+
+// GovpnOptions configures the dual-protocol userspace tunnel provider.
+type GovpnOptions struct {
+	PreferSoftEther  bool
+	AllowOpenVPN     bool
+	PortProbeTimeout time.Duration
+	ConnectTimeout   time.Duration
+	DHCPTimeout      time.Duration
+	ProbeTimeout     time.Duration
+	SpeedtestTimeout time.Duration
+	Limiter          *ConcurrencyLimiter
+	// Internal hooks for deterministic testing.
+	dialSoftEtherFn func(ctx context.Context, node CandidateNode) (Session, error)
+	dialOpenVPNFn   func(ctx context.Context, node CandidateNode) (Session, error)
+	speedtestIPFn   func() string
+}
+
+// GovpnProvider dials VPN Gate nodes using SoftEther native TLS first, falling back to OpenVPN.
+type GovpnProvider struct {
+	opts       GovpnOptions
+	cfIPMu     sync.Mutex
+	cachedCFIP string
+}
+
+// NewGovpnProvider builds a production-ready dual-protocol provider based on Phase 0 findings.
+func NewGovpnProvider(opts GovpnOptions) *GovpnProvider {
+	if !opts.PreferSoftEther && !opts.AllowOpenVPN {
+		opts.PreferSoftEther = true
+		opts.AllowOpenVPN = true
+	}
+	if opts.PortProbeTimeout <= 0 {
+		opts.PortProbeTimeout = 1800 * time.Millisecond
+	}
+	if opts.ConnectTimeout <= 0 {
+		opts.ConnectTimeout = 8 * time.Second
+	}
+	if opts.DHCPTimeout <= 0 {
+		opts.DHCPTimeout = 6 * time.Second
+	}
+	if opts.ProbeTimeout <= 0 {
+		opts.ProbeTimeout = 8 * time.Second
+	}
+	if opts.SpeedtestTimeout <= 0 {
+		opts.SpeedtestTimeout = 12 * time.Second
+	}
+	return &GovpnProvider{opts: opts}
+}
+
+type govpnSession struct {
+	session *govpn.Session
+	info    TunnelInfo
+	once    sync.Once
+}
+
+func (s *govpnSession) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if s.session == nil {
+		return nil, errors.New("tunnel session is nil")
+	}
+	return s.session.DialContext(ctx, network, address)
+}
+
+func (s *govpnSession) ListenPacket(network, address string) (net.PacketConn, error) {
+	if s.session == nil {
+		return nil, errors.New("tunnel session is nil")
+	}
+	return s.session.ListenPacket(network, address)
+}
+
+func (s *govpnSession) Info() TunnelInfo {
+	return s.info
+}
+
+func (s *govpnSession) Close() error {
+	var err error
+	s.once.Do(func() {
+		if s.session != nil {
+			err = s.session.Close()
+		}
+	})
+	return err
+}
+
+// Dial connects to the candidate node using SoftEther TLS first and falling back to OpenVPN.
+func (p *GovpnProvider) Dial(ctx context.Context, node CandidateNode) (Session, error) {
+	if strings.TrimSpace(node.IP) == "" {
+		return nil, errors.New("candidate node IP is required")
+	}
+	release, err := p.opts.Limiter.AcquireDial(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	var errs []string
+	if p.opts.PreferSoftEther {
+		seFn := p.opts.dialSoftEtherFn
+		if seFn == nil {
+			seFn = p.dialSoftEther
+		}
+		sess, err := seFn(ctx, node)
+		if err == nil {
+			return sess, nil
+		}
+		errs = append(errs, "softether: "+err.Error())
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+
+	if p.opts.AllowOpenVPN && strings.TrimSpace(node.OVPNConfig) != "" {
+		ovpnFn := p.opts.dialOpenVPNFn
+		if ovpnFn == nil {
+			ovpnFn = p.dialOpenVPN
+		}
+		sess, err := ovpnFn(ctx, node)
+		if err == nil {
+			return sess, nil
+		}
+		errs = append(errs, "openvpn: "+err.Error())
+	}
+
+	if len(errs) == 0 {
+		return nil, errors.New("no enabled protocol available for candidate node")
+	}
+	return nil, errors.New(strings.Join(errs, "; "))
+}
+
+// ExtractOVPNRemote extracts the primary remote protocol and port from an .ovpn payload.
+func ExtractOVPNRemote(ovpn string) (proto string, port int) {
+	proto = "udp"
+	sc := bufio.NewScanner(strings.NewReader(ovpn))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		switch strings.ToLower(fields[0]) {
+		case "proto":
+			if len(fields) >= 2 {
+				proto = strings.ToLower(fields[1])
+			}
+		case "remote":
+			if len(fields) >= 3 {
+				if p, err := strconv.Atoi(fields[2]); err == nil && p > 0 {
+					port = p
+				}
+			}
+			if len(fields) >= 4 {
+				proto = strings.ToLower(fields[3])
+			}
+		case "port":
+			if len(fields) >= 2 && port == 0 {
+				if p, err := strconv.Atoi(fields[1]); err == nil && p > 0 {
+					port = p
+				}
+			}
+		}
+	}
+	return proto, port
+}
+
+// SoftEtherCandidatePorts returns prioritized TCP ports for connecting to a SoftEther VPN Gate node.
+func SoftEtherCandidatePorts(node CandidateNode) []int {
+	ports := make([]int, 0, 6)
+	seen := make(map[int]bool, 6)
+	add := func(p int) {
+		if p > 0 && p <= 65535 && !seen[p] {
+			seen[p] = true
+			ports = append(ports, p)
+		}
+	}
+	if node.SEPort > 0 {
+		add(node.SEPort)
+	}
+	ovpnProto := node.OVPNProto
+	ovpnPort := node.OVPNPort
+	if ovpnPort == 0 && node.OVPNConfig != "" {
+		ovpnProto, ovpnPort = ExtractOVPNRemote(node.OVPNConfig)
+	}
+	if strings.HasPrefix(strings.ToLower(ovpnProto), "tcp") {
+		add(ovpnPort)
+	}
+	for _, p := range []int{443, 992, 5555, 1194} {
+		add(p)
+	}
+	if !strings.HasPrefix(strings.ToLower(ovpnProto), "tcp") {
+		add(ovpnPort)
+	}
+	return ports
+}
+
+func (p *GovpnProvider) probeSoftEtherPort(ctx context.Context, node CandidateNode) (int, error) {
+	candidates := SoftEtherCandidatePorts(node)
+	if len(candidates) == 0 {
+		return 0, errors.New("no candidate TCP ports")
+	}
+	// If SEPort was already verified by L1 probing, try it directly first without extra parallel probes.
+	if node.SEPort > 0 {
+		d := net.Dialer{Timeout: p.opts.PortProbeTimeout}
+		c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(node.IP, strconv.Itoa(node.SEPort)))
+		if err == nil {
+			_ = c.Close()
+			return node.SEPort, nil
+		}
+	}
+
+	type result struct {
+		port int
+		ok   bool
+	}
+	ch := make(chan result, len(candidates))
+	probeCtx, cancel := context.WithTimeout(ctx, p.opts.PortProbeTimeout+200*time.Millisecond)
+	defer cancel()
+
+	for _, port := range candidates {
+		go func(tp int) {
+			d := net.Dialer{Timeout: p.opts.PortProbeTimeout}
+			c, err := d.DialContext(probeCtx, "tcp", net.JoinHostPort(node.IP, strconv.Itoa(tp)))
+			if err == nil {
+				_ = c.Close()
+				ch <- result{port: tp, ok: true}
+				return
+			}
+			ch <- result{port: tp, ok: false}
+		}(port)
+	}
+
+	for i := 0; i < len(candidates); i++ {
+		select {
+		case r := <-ch:
+			if r.ok {
+				cancel()
+				return r.port, nil
+			}
+		case <-probeCtx.Done():
+			return 0, fmt.Errorf("softether port probe timeout among %v", candidates)
+		}
+	}
+	return 0, fmt.Errorf("no open softether tcp port among %v", candidates)
+}
+
+func (p *GovpnProvider) dialSoftEther(ctx context.Context, node CandidateNode) (Session, error) {
+	port, err := p.probeSoftEtherPort(ctx, node)
+	if err != nil {
+		return nil, err
+	}
+	cfg := govpnSE.Config{
+		Server:         node.IP,
+		Port:           port,
+		Hub:            defaultSoftEtherHub,
+		Username:       defaultVPNGateUser,
+		AuthType:       govpnSE.AuthAnonymous,
+		SkipVerify:     true,
+		OpenSSLCompat:  true,
+		MaxConnections: 1,
+		ConnectTimeout: p.opts.ConnectTimeout,
+		DHCPTimeout:    p.opts.DHCPTimeout,
+		Logger:         log.New(io.Discard, "", 0),
+	}
+	client := govpnSE.NewClient(cfg)
+	sess, err := client.Start(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("port %d: %w", port, err)
+	}
+	return &govpnSession{
+		session: sess,
+		info: TunnelInfo{
+			NodeID:        node.ID,
+			HostName:      node.HostName,
+			IP:            node.IP,
+			Country:       node.Country,
+			Protocol:      ProtocolSoftEther,
+			RemotePort:    port,
+			EstablishedAt: time.Now().UTC(),
+		},
+	}, nil
+}
+
+func (p *GovpnProvider) dialOpenVPN(ctx context.Context, node CandidateNode) (Session, error) {
+	cfg, err := govpnOvpn.ParseConfig([]byte(node.OVPNConfig))
+	if err != nil {
+		return nil, fmt.Errorf("parse ovpn: %w", err)
+	}
+	cfg.Logger = log.New(io.Discard, "", 0)
+	if cfg.TLSVersionMin == 0 {
+		cfg.TLSVersionMin = tls.VersionTLS10
+	}
+	if cfg.Username == "" {
+		cfg.Username = defaultVPNGateUser
+		cfg.Password = defaultVPNGatePass
+	}
+	if len(cfg.DataCiphers) == 0 {
+		cfg.DataCiphers = []string{"AES-128-CBC", "AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305"}
+	}
+	client := govpnOvpn.NewClient(*cfg)
+	sess, err := client.Start(ctx)
+	if err != nil {
+		return nil, err
+	}
+	port := cfg.Port
+	if len(cfg.Remotes) > 0 && cfg.Remotes[0].Port > 0 {
+		port = cfg.Remotes[0].Port
+	}
+	return &govpnSession{
+		session: sess,
+		info: TunnelInfo{
+			NodeID:        node.ID,
+			HostName:      node.HostName,
+			IP:            node.IP,
+			Country:       node.Country,
+			Protocol:      ProtocolOpenVPN,
+			RemotePort:    port,
+			EstablishedAt: time.Now().UTC(),
+		},
+	}, nil
+}
+
+// VerifyExit issues an IP-literal HTTP probe strictly inside the tunnel (fail-closed, zero host DNS leak).
+func (p *GovpnProvider) VerifyExit(ctx context.Context, session Session) (ProbeResult, error) {
+	if session == nil {
+		return ProbeResult{}, errors.New("session is nil")
+	}
+	pctx, cancel := context.WithTimeout(ctx, p.opts.ProbeTimeout)
+	defer cancel()
+
+	tr := &http.Transport{
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return session.DialContext(dctx, "tcp", defaultTraceTargetIP)
+		},
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+
+	hc := &http.Client{Transport: tr, Timeout: p.opts.ProbeTimeout}
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, defaultTraceURL, nil)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	start := time.Now()
+	resp, err := hc.Do(req)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	ttfb := time.Since(start)
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	var exitIP string
+	for _, line := range strings.Split(string(body), "\n") {
+		if strings.HasPrefix(line, "ip=") {
+			exitIP = strings.TrimSpace(strings.TrimPrefix(line, "ip="))
+			break
+		}
+	}
+	if exitIP == "" {
+		return ProbeResult{}, fmt.Errorf("trace response status=%d missing exit ip", resp.StatusCode)
+	}
+	return ProbeResult{
+		ExitIP:    exitIP,
+		TTFB:      ttfb,
+		CheckedAt: time.Now().UTC(),
+	}, nil
+}
+
+func (p *GovpnProvider) resolveSpeedtestIP() string {
+	if p.opts.speedtestIPFn != nil {
+		return p.opts.speedtestIPFn()
+	}
+	p.cfIPMu.Lock()
+	defer p.cfIPMu.Unlock()
+	if p.cachedCFIP != "" {
+		return p.cachedCFIP
+	}
+	ips, err := net.LookupIP(defaultSpeedtestHost)
+	if err == nil {
+		for _, ip := range ips {
+			if ip4 := ip.To4(); ip4 != nil {
+				p.cachedCFIP = ip4.String()
+				return p.cachedCFIP
+			}
+		}
+	}
+	p.cachedCFIP = defaultSpeedtestFallbackIP
+	return p.cachedCFIP
+}
+
+// Speedtest runs a single-concurrency streaming HTTPS download test through the tunnel.
+func (p *GovpnProvider) Speedtest(ctx context.Context, session Session, bytes int) (SpeedtestResult, error) {
+	if session == nil {
+		return SpeedtestResult{}, errors.New("session is nil")
+	}
+	if bytes <= 0 {
+		bytes = defaultSpeedtestBytes
+	}
+	release, err := p.opts.Limiter.AcquireSpeedtest(ctx)
+	if err != nil {
+		return SpeedtestResult{}, err
+	}
+	defer release()
+
+	probe, err := p.VerifyExit(ctx, session)
+	if err != nil {
+		return SpeedtestResult{}, fmt.Errorf("pre-speedtest verify: %w", err)
+	}
+
+	sctx, cancel := context.WithTimeout(ctx, p.opts.SpeedtestTimeout)
+	defer cancel()
+
+	targetIP := p.resolveSpeedtestIP()
+	tr := &http.Transport{
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return session.DialContext(dctx, "tcp", net.JoinHostPort(targetIP, "443"))
+		},
+		TLSClientConfig:   &tls.Config{ServerName: defaultSpeedtestHost},
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+
+	hc := &http.Client{Transport: tr, Timeout: p.opts.SpeedtestTimeout}
+	u := fmt.Sprintf("https://%s/__down?bytes=%d", defaultSpeedtestHost, bytes)
+	req, err := http.NewRequestWithContext(sctx, http.MethodGet, u, nil)
+	if err != nil {
+		return SpeedtestResult{}, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; aimili-gateway/v2)")
+
+	start := time.Now()
+	resp, err := hc.Do(req)
+	if err != nil {
+		return SpeedtestResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return SpeedtestResult{}, fmt.Errorf("speedtest http %d", resp.StatusCode)
+	}
+	n, err := io.Copy(io.Discard, resp.Body)
+	dur := time.Since(start)
+	if dur <= 0 {
+		dur = time.Millisecond
+	}
+	if n < 64*1024 && err != nil {
+		return SpeedtestResult{}, err
+	}
+	mbps := (float64(n) * 8.0) / (dur.Seconds() * 1000.0 * 1000.0)
+	return SpeedtestResult{
+		ExitIP:       probe.ExitIP,
+		TTFB:         probe.TTFB,
+		DownloadMbps: mbps,
+		BytesRead:    n,
+		Duration:     dur,
+		CheckedAt:    time.Now().UTC(),
+	}, nil
+}
