@@ -57,6 +57,13 @@ type V2CooldownRecord struct {
 	UpdatedAt     time.Time
 }
 
+// V2CatalogCacheRecord persists the last good parsed upstream catalog snapshot.
+type V2CatalogCacheRecord struct {
+	Source      string
+	PayloadJSON string
+	FetchedAt   time.Time
+}
+
 // V2RouterSettings persists active slot count, standby mode, candidate pool capacity,
 // and advanced recovery / anti-aging timing parameters.
 type V2RouterSettings struct {
@@ -291,6 +298,39 @@ func (s *Store) DeleteV2Cooldown(ctx context.Context, nodeID string) error {
 func (s *Store) ClearAllV2Cooldowns(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM v2_node_cooldowns`)
 	return err
+}
+
+func (s *Store) SaveV2CatalogCache(ctx context.Context, rec V2CatalogCacheRecord) error {
+	if rec.FetchedAt.IsZero() {
+		rec.FetchedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO v2_catalog_cache (id, source, payload_json, fetched_at)
+		VALUES (1, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			source = excluded.source,
+			payload_json = excluded.payload_json,
+			fetched_at = excluded.fetched_at
+	`, rec.Source, rec.PayloadJSON, rec.FetchedAt.UTC().Format(time.RFC3339))
+	return err
+}
+
+func (s *Store) GetV2CatalogCache(ctx context.Context) (V2CatalogCacheRecord, bool, error) {
+	var rec V2CatalogCacheRecord
+	var ts string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT source, payload_json, fetched_at
+		FROM v2_catalog_cache
+		WHERE id = 1
+	`).Scan(&rec.Source, &rec.PayloadJSON, &ts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return V2CatalogCacheRecord{}, false, nil
+	}
+	if err != nil {
+		return V2CatalogCacheRecord{}, false, err
+	}
+	rec.FetchedAt = parseTimeRFC3339(ts)
+	return rec, true, nil
 }
 
 func (s *Store) GetV2RouterSettings(ctx context.Context) (V2RouterSettings, error) {

@@ -258,3 +258,215 @@ func TestFullFunnel48hHomeRecallFavoritesAndSQLitePersistence(t *testing.T) {
 		t.Fatalf("unexpected router settings round-trip: %+v err=%v", gotCfg, err)
 	}
 }
+
+func TestSelectL1ProbeTargetsInterleavesCountries(t *testing.T) {
+	var entries []CandidateEntry
+	// 50 KR nodes with lexicographically small IP strings ("112.10.0.X")
+	for i := 1; i <= 50; i++ {
+		ip := fmt.Sprintf("112.10.0.%d", i)
+		entries = append(entries, CandidateEntry{
+			NodeID:  ip,
+			IP:      ip,
+			Country: "KR",
+			IPClass: IPClassResidential,
+		})
+	}
+	// 25 JP nodes with lexicographically high IP strings ("58.87.0.X") that previously got cut off
+	for i := 1; i <= 25; i++ {
+		ip := fmt.Sprintf("58.87.0.%d", i)
+		entries = append(entries, CandidateEntry{
+			NodeID:  ip,
+			IP:      ip,
+			Country: "JP",
+			IPClass: IPClassResidential,
+		})
+	}
+
+	selected := SelectL1ProbeTargets(entries, 40)
+	if len(selected) != 40 {
+		t.Fatalf("expected 40 targets, got %d", len(selected))
+	}
+	jpCount := 0
+	for _, c := range selected {
+		if c.Country == "JP" {
+			jpCount++
+		}
+	}
+	if jpCount < 18 {
+		t.Fatalf("expected fair country interleaving for JP (>=18/40), got jpCount=%d", jpCount)
+	}
+}
+
+func TestCatalogCachePersistenceAndNonDestructiveUpstreamOutage(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v2_cache.db")
+	st, err := store.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("store.Open failed: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+	var upstreamDown atomic.Bool
+
+	csvBody := "*vpn_servers\n"
+	for i := 1; i <= 8; i++ {
+		csvBody += sampleCSVLine(fmt.Sprintf("home-jp-%d", i), fmt.Sprintf("126.34.160.%d", i), "JP", 1300+i) + "\n"
+	}
+	for i := 1; i <= 6; i++ {
+		csvBody += sampleCSVLine(fmt.Sprintf("home-kr-%d", i), fmt.Sprintf("14.46.190.%d", i), "KR", 1400+i) + "\n"
+	}
+
+	csvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if upstreamDown.Load() {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		_, _ = w.Write([]byte(csvBody))
+	}))
+	defer csvSrv.Close()
+
+	ipSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ips []string
+		_ = json.NewDecoder(r.Body).Decode(&ips)
+		var out []ipAPIBatchResponse
+		for _, ip := range ips {
+			cc := "KR"
+			if len(ip) >= 6 && ip[:6] == "126.34" {
+				cc = "JP"
+			}
+			out = append(out, ipAPIBatchResponse{
+				Status:      "success",
+				Query:       ip,
+				CountryCode: cc,
+				ISP:         "Residential-ISP",
+				Hosting:     false,
+			})
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer ipSrv.Close()
+
+	newMgr := func() *Manager {
+		return NewManager(ManagerOptions{
+			Capacity:    72,
+			Collector:   NewCollector([]string{csvSrv.URL}, nil),
+			Enricher:    NewEnricher(ipSrv.URL, nil, st),
+			Store:       st,
+			Limiter:     tunnel.NewConcurrencyLimiter(2, 1, 32),
+			MemoryGuard: tunnel.NewMemoryGuard(64),
+			NowFunc:     func() time.Time { return now },
+			l1ProbeFn: func(ctx context.Context, node tunnel.CandidateNode) (int, time.Duration, bool) {
+				return node.OVPNPort, 40 * time.Millisecond, true
+			},
+		})
+	}
+
+	mgr1 := newMgr()
+	list1, err := mgr1.Refresh(context.Background())
+	if err != nil || len(list1) != 14 {
+		t.Fatalf("initial Refresh expected 14 candidates, got len=%d err=%v", len(list1), err)
+	}
+
+	// Simulate total upstream CSV outage: existing L1-only candidates and OfficialCount MUST survive!
+	upstreamDown.Store(true)
+	now = now.Add(20 * time.Minute)
+	list2, err := mgr1.Refresh(context.Background())
+	if err != nil {
+		t.Fatalf("Refresh during upstream outage should fallback cleanly, got err=%v", err)
+	}
+	if len(list2) != 14 {
+		t.Fatalf("expected all 14 L1 candidates preserved during upstream outage, got %d", len(list2))
+	}
+
+	// Simulate full service restart while upstream is still down: SQLite catalog cache + L1 history MUST hydrate!
+	mgr2 := newMgr()
+	if err := mgr2.LoadState(context.Background()); err != nil {
+		t.Fatalf("LoadState failed: %v", err)
+	}
+	stats := mgr2.CountryStats()
+	jpOfficial := 0
+	for _, cs := range stats {
+		if cs.Code == "JP" {
+			jpOfficial = cs.OfficialCount
+		}
+	}
+	if jpOfficial != 8 {
+		t.Fatalf("expected persisted OfficialCount=8 for JP after restart during outage, got %d (stats=%+v)", jpOfficial, stats)
+	}
+	list3, err := mgr2.Refresh(context.Background())
+	if err != nil || len(list3) != 14 {
+		t.Fatalf("post-restart Refresh during outage expected 14 candidates from persisted cache, got len=%d err=%v", len(list3), err)
+	}
+}
+
+func TestCooldownVisibilityAutoExpiryResetAndLowWater(t *testing.T) {
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+
+	csvBody := "*vpn_servers\n" +
+		sampleCSVLine("home-jp-1", "126.34.160.1", "JP", 1301) + "\n" +
+		sampleCSVLine("home-jp-2", "126.34.160.2", "JP", 1302) + "\n" +
+		sampleCSVLine("home-jp-3", "126.34.160.3", "JP", 1303) + "\n" +
+		sampleCSVLine("home-jp-4", "126.34.160.4", "JP", 1304) + "\n"
+
+	csvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(csvBody))
+	}))
+	defer csvSrv.Close()
+
+	mgr := NewManager(ManagerOptions{
+		Capacity:    72,
+		Collector:   NewCollector([]string{csvSrv.URL}, nil),
+		Enricher:    NewEnricher("http://127.0.0.1:1", &http.Client{Timeout: 50 * time.Millisecond}, nil),
+		Limiter:     tunnel.NewConcurrencyLimiter(2, 1, 32),
+		MemoryGuard: tunnel.NewMemoryGuard(64),
+		NowFunc:     func() time.Time { return now },
+		l1ProbeFn: func(ctx context.Context, node tunnel.CandidateNode) (int, time.Duration, bool) {
+			// Only 2 JP nodes pass L1 initially so JP has 2 available out of 4 official
+			if node.IP == "126.34.160.1" || node.IP == "126.34.160.2" {
+				return node.OVPNPort, 30 * time.Millisecond, true
+			}
+			return 0, 0, false
+		},
+	})
+
+	if _, err := mgr.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Put 126.34.160.1 into 10m cooldown and re-refresh: it MUST remain visible in Candidates() with InCooldown=true!
+	mgr.RecordFailure(context.Background(), "126.34.160.1", "transient timeout")
+	list, err := mgr.Refresh(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundCooldown := false
+	for _, c := range list {
+		if c.NodeID == "126.34.160.1" && c.InCooldown {
+			foundCooldown = true
+		}
+	}
+	if !foundCooldown {
+		t.Fatalf("expected cooled-down node to remain visible in pool with InCooldown=true, got %+v", list)
+	}
+
+	// Advance clock by 11 minutes -> cooldown must auto-expire in Candidates() without waiting for Refresh!
+	now = now.Add(11 * time.Minute)
+	afterExpiry := mgr.Candidates()
+	for _, c := range afterExpiry {
+		if c.NodeID == "126.34.160.1" && c.InCooldown {
+			t.Fatalf("expected cooldown to auto-expire after 11m, still InCooldown: %+v", c)
+		}
+	}
+
+	// RecordSuccess must reset consecutive FailCount back to 0 (so next failure is 10m, not 1h).
+	mgr.RecordSuccess(context.Background(), "126.34.160.1", "126.34.160.1", 45*time.Millisecond)
+	cd := mgr.RecordFailure(context.Background(), "126.34.160.1", "second separate hiccup")
+	if cd.FailCount != 1 || cd.CooldownUntil.Sub(now) != 10*time.Minute {
+		t.Fatalf("expected RecordSuccess to reset FailCount to 0 -> next failure=1 (10m), got %+v", cd)
+	}
+
+	// Check NeedsReplenishment: total available < 12 triggers full replenishment.
+	needFull, _ := mgr.NeedsReplenishment([]string{"JP"})
+	if !needFull {
+		t.Fatal("expected needFull=true when total available candidates < 12")
+	}
+}

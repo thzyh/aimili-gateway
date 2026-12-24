@@ -321,10 +321,12 @@ type InboundPublic struct {
 
 // CandidateStats summarizes pool health for the header and dashboard cards.
 type CandidateStats struct {
-	Total       int `json:"total"`
-	Residential int `json:"residential"`
-	Favorites   int `json:"favorites"`
-	VerifiedL2  int `json:"verified_l2"`
+	Total       int    `json:"total"`
+	Residential int    `json:"residential"`
+	Favorites   int    `json:"favorites"`
+	VerifiedL2  int    `json:"verified_l2"`
+	Cooldown    int    `json:"cooldown"`
+	Revision    uint64 `json:"revision"`
 }
 
 func (s *Server) buildOverview(ctx context.Context) OverviewPayload {
@@ -352,6 +354,7 @@ func (s *Server) buildOverview(ctx context.Context) OverviewPayload {
 	if s.cfg.Pool != nil {
 		cands := s.cfg.Pool.Candidates()
 		stats.Total = len(cands)
+		stats.Revision = s.cfg.Pool.Revision()
 		for _, c := range cands {
 			if c.IPClass == pool.IPClassResidential {
 				stats.Residential++
@@ -361,6 +364,9 @@ func (s *Server) buildOverview(ctx context.Context) OverviewPayload {
 			}
 			if c.L2Verified {
 				stats.VerifiedL2++
+			}
+			if c.InCooldown {
+				stats.Cooldown++
 			}
 		}
 	}

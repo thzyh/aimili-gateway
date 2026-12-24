@@ -29,7 +29,7 @@ import (
 )
 
 var (
-	buildVersion = "v2.1.0"
+	buildVersion = "v2.3.2"
 	buildCommit  = "dev"
 	buildTime    = "unknown"
 )
@@ -117,8 +117,10 @@ func main() {
 		Limiter:         limiter,
 	})
 
+	collector := pool.NewCollector(nil, nil)
 	poolMgr := pool.NewManager(pool.ManagerOptions{
 		Capacity:    routerCfg.PoolCapacity,
+		Collector:   collector,
 		Provider:    provider,
 		Store:       st,
 		Limiter:     limiter,
@@ -147,6 +149,7 @@ func main() {
 		},
 	})
 	defer slotRouter.Close()
+	collector.FallbackDialContext = slotRouter.DialThroughAnyActive
 
 	inboundEng := inbound.NewEngine(slotRouter, inbound.EngineOptions{
 		ListenAddr:         "0.0.0.0",
@@ -212,9 +215,13 @@ func main() {
 			activeCnt, snap.ActiveSlotCount, len(snap.SharedStandbys), time.Since(t1).Round(time.Millisecond))
 
 		maintTicker := time.NewTicker(20 * time.Second)
+		replenishTicker := time.NewTicker(60 * time.Second)
 		refreshTicker := time.NewTicker(20 * time.Minute)
 		defer maintTicker.Stop()
+		defer replenishTicker.Stop()
 		defer refreshTicker.Stop()
+
+		lastAutoReplenish := make(map[string]time.Time)
 
 		for {
 			select {
@@ -222,9 +229,34 @@ func main() {
 				return
 			case <-maintTicker.C:
 				slotRouter.MaintainOnce(ctx)
+			case <-replenishTicker.C:
+				if memGuard.AllowLowPriority() != nil {
+					continue
+				}
+				needFull, starveCC := poolMgr.NeedsReplenishment(slotRouter.DesiredCountries())
+				now := time.Now()
+				if needFull {
+					if now.Sub(lastAutoReplenish["*"]) >= 3*time.Minute {
+						lastAutoReplenish["*"] = now
+						if cands, rerr := poolMgr.Refresh(ctx); rerr == nil {
+							log.Printf("[POOL] low-water auto-replenished full pool: candidates=%d", len(cands))
+							slotRouter.MaintainOnce(ctx)
+						}
+					}
+				} else if starveCC != "" {
+					if now.Sub(lastAutoReplenish[starveCC]) >= 3*time.Minute {
+						lastAutoReplenish[starveCC] = now
+						if cands, added, rerr := poolMgr.RefreshCountry(ctx, starveCC); rerr == nil {
+							log.Printf("[POOL] low-water auto-replenished country=%s: added=%d total=%d", starveCC, added, len(cands))
+							slotRouter.MaintainOnce(ctx)
+						}
+					}
+				}
 			case <-refreshTicker.C:
 				if memGuard.AllowLowPriority() == nil {
-					_, _ = poolMgr.Refresh(ctx)
+					if cands, rerr := poolMgr.Refresh(ctx); rerr == nil {
+						log.Printf("[POOL] scheduled refresh complete: candidates=%d", len(cands))
+					}
 				}
 			}
 		}

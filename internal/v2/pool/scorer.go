@@ -2,6 +2,7 @@ package pool
 
 import (
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/thzyh/aimili-gateway/internal/store"
@@ -50,6 +51,8 @@ type CandidateEntry struct {
 	OVPNProto      string     `json:"ovpn_proto,omitempty"`
 	OVPNPort       int        `json:"ovpn_port,omitempty"`
 	SEPort         int        `json:"se_port,omitempty"`
+	OfficialScore  int64      `json:"official_score,omitempty"`
+	OfficialPingMs int        `json:"official_ping_ms,omitempty"`
 	L1RTTMs        int64      `json:"l1_rtt_ms,omitempty"`
 	L2TTFBMs       int64      `json:"l2_ttfb_ms,omitempty"`
 	L2Verified     bool       `json:"l2_verified"`
@@ -167,10 +170,121 @@ func ComputeQualityScore(c CandidateEntry) int {
 	return score
 }
 
+func effectivePositiveLatency(c CandidateEntry) int64 {
+	if c.L2TTFBMs > 0 {
+		return c.L2TTFBMs
+	}
+	if c.L1RTTMs > 0 {
+		return c.L1RTTMs
+	}
+	if c.OfficialPingMs > 0 {
+		return int64(c.OfficialPingMs)
+	}
+	return 999999
+}
+
+func candidateBetter(a, b CandidateEntry) bool {
+	if a.InCooldown != b.InCooldown {
+		return !a.InCooldown
+	}
+	if a.QualityScore != b.QualityScore {
+		return a.QualityScore > b.QualityScore
+	}
+	if a.L2Verified != b.L2Verified {
+		return a.L2Verified
+	}
+	if (a.SEPort > 0) != (b.SEPort > 0) {
+		return a.SEPort > 0
+	}
+	la := effectivePositiveLatency(a)
+	lb := effectivePositiveLatency(b)
+	if la != lb {
+		return la < lb
+	}
+	if a.OfficialScore != b.OfficialScore {
+		return a.OfficialScore > b.OfficialScore
+	}
+	return a.NodeID < b.NodeID
+}
+
+// SelectL1ProbeTargets selects up to maxTargets candidates for lightweight L1 TCP port probing.
+// It guarantees all Favorites are included, then interleaves non-public-shared candidates
+// round-robin across countries so no country (e.g. JP) is ever starved before probing,
+// and only backfills public-vpn-* relays if remaining probe budget allows.
+func SelectL1ProbeTargets(entries []CandidateEntry, maxTargets int) []CandidateEntry {
+	if maxTargets <= 0 {
+		maxTargets = 160
+	}
+	var favs []CandidateEntry
+	byCountry := make(map[string][]CandidateEntry)
+	var publicRelays []CandidateEntry
+
+	for _, e := range entries {
+		e.QualityScore = ComputeQualityScore(e)
+		switch {
+		case e.Favorite:
+			favs = append(favs, e)
+		case e.IPClass == IPClassPublicShared:
+			publicRelays = append(publicRelays, e)
+		default:
+			cc := strings.ToUpper(strings.TrimSpace(e.Country))
+			if cc == "" {
+				cc = "ZZ"
+			}
+			byCountry[cc] = append(byCountry[cc], e)
+		}
+	}
+
+	sort.SliceStable(favs, func(i, j int) bool { return candidateBetter(favs[i], favs[j]) })
+	sort.SliceStable(publicRelays, func(i, j int) bool { return candidateBetter(publicRelays[i], publicRelays[j]) })
+
+	countries := make([]string, 0, len(byCountry))
+	for cc, bucket := range byCountry {
+		sort.SliceStable(bucket, func(i, j int) bool { return candidateBetter(bucket[i], bucket[j]) })
+		byCountry[cc] = bucket
+		countries = append(countries, cc)
+	}
+	sort.Slice(countries, func(i, j int) bool {
+		if len(byCountry[countries[i]]) != len(byCountry[countries[j]]) {
+			return len(byCountry[countries[i]]) > len(byCountry[countries[j]])
+		}
+		return countries[i] < countries[j]
+	})
+
+	out := make([]CandidateEntry, 0, maxTargets)
+	out = append(out, favs...)
+
+	for round := 0; len(out) < maxTargets; round++ {
+		added := false
+		for _, cc := range countries {
+			bucket := byCountry[cc]
+			if round < len(bucket) {
+				out = append(out, bucket[round])
+				added = true
+				if len(out) >= maxTargets {
+					break
+				}
+			}
+		}
+		if !added {
+			break
+		}
+	}
+
+	for _, p := range publicRelays {
+		if len(out) >= maxTargets {
+			break
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 // TrimAndRankCandidates enforces:
 // 1) Favorites always pinned at top and protected from eviction;
 // 2) Residential nodes prioritized ahead of datacenter/public-shared nodes;
-// 3) High-score datacenter nodes allowed to backfill remaining capacity and displaced by new residential nodes.
+// 3) Country diversity & non-cooldown active nodes ranked ahead of cooled-down nodes;
+// 4) High-score datacenter nodes allowed to backfill remaining capacity and displaced by new residential nodes.
 func TrimAndRankCandidates(entries []CandidateEntry, capacity int) []CandidateEntry {
 	if capacity <= 0 {
 		capacity = 72
@@ -188,23 +302,9 @@ func TrimAndRankCandidates(entries []CandidateEntry, capacity int) []CandidateEn
 		}
 	}
 
-	sortBucket := func(s []CandidateEntry) {
-		sort.SliceStable(s, func(i, j int) bool {
-			if s[i].InCooldown != s[j].InCooldown {
-				return !s[i].InCooldown
-			}
-			if s[i].QualityScore != s[j].QualityScore {
-				return s[i].QualityScore > s[j].QualityScore
-			}
-			if s[i].L2Verified != s[j].L2Verified {
-				return s[i].L2Verified
-			}
-			return s[i].NodeID < s[j].NodeID
-		})
-	}
-	sortBucket(favs)
-	sortBucket(homes)
-	sortBucket(others)
+	sort.SliceStable(favs, func(i, j int) bool { return candidateBetter(favs[i], favs[j]) })
+	sort.SliceStable(homes, func(i, j int) bool { return candidateBetter(homes[i], homes[j]) })
+	sort.SliceStable(others, func(i, j int) bool { return candidateBetter(others[i], others[j]) })
 
 	out := make([]CandidateEntry, 0, capacity)
 	// Favorites are never evicted even if they exceed nominal capacity.

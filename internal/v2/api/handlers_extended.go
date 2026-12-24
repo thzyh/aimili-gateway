@@ -176,6 +176,13 @@ func (s *Server) handleSlotCountry(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Store != nil {
 		_ = s.cfg.Store.UpdateV2SlotDesiredCountry(r.Context(), slotID, country)
 	}
+	if country != "" && s.cfg.Pool != nil && s.cfg.Pool.AvailableCount(country) < 3 {
+		go func(cc string) {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			_, _, _ = s.cfg.Pool.RefreshCountry(bgCtx, cc)
+		}(country)
+	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"slot_id":         slotID,
 		"desired_country": country,

@@ -597,6 +597,53 @@ func (r *SlotRouter) SetSlotDesiredCountry(slotID, country string) error {
 	return nil
 }
 
+// DesiredCountries returns all unique non-empty preferred country codes across active slots.
+func (r *SlotRouter) DesiredCountries() []string {
+	r.mu.RLock()
+	order := append([]string(nil), r.slotOrder...)
+	slots := make([]*exitSlot, 0, len(order))
+	for _, id := range order {
+		if sl, ok := r.slots[id]; ok {
+			slots = append(slots, sl)
+		}
+	}
+	r.mu.RUnlock()
+
+	seen := make(map[string]bool)
+	var out []string
+	for _, sl := range slots {
+		sl.mu.Lock()
+		cc := sl.desiredCountry
+		sl.mu.Unlock()
+		if cc != "" && !seen[cc] {
+			seen[cc] = true
+			out = append(out, cc)
+		}
+	}
+	return out
+}
+
+// DialThroughAnyActive dials a TCP/UDP connection through the first healthy active exit tunnel.
+// Used as an automatic residential fallback path if upstream catalog servers block datacenter IPs.
+func (r *SlotRouter) DialThroughAnyActive(ctx context.Context, network, address string) (net.Conn, error) {
+	r.mu.RLock()
+	order := append([]string(nil), r.slotOrder...)
+	r.mu.RUnlock()
+
+	var lastErr error
+	for _, id := range order {
+		conn, err := r.RouteDialContext(ctx, id, network, address)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, ErrSlotUnavailable
+}
+
 // UsedNodeIDs returns all node IDs currently occupying active slots or standby pools.
 func (r *SlotRouter) UsedNodeIDs() map[string]bool {
 	used := make(map[string]bool)
@@ -725,6 +772,9 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 		slot.lastError = ""
 		slot.lastCheckAt = now
 		slot.mu.Unlock()
+		if r.opts.OnNodeSucceeded != nil && active.node.ID != "" {
+			r.opts.OnNodeSucceeded(active.node.ID, probe.ExitIP, probe.TTFB)
+		}
 		return
 	}
 

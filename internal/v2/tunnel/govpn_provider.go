@@ -216,7 +216,7 @@ func SoftEtherCandidatePorts(node CandidateNode) []int {
 	if strings.HasPrefix(strings.ToLower(ovpnProto), "tcp") {
 		add(ovpnPort)
 	}
-	for _, p := range []int{443, 992, 5555, 1194} {
+	for _, p := range []int{443, 995, 992, 5555, 1194} {
 		add(p)
 	}
 	if !strings.HasPrefix(strings.ToLower(ovpnProto), "tcp") {

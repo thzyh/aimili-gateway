@@ -7,6 +7,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,80 +16,157 @@ import (
 	"github.com/thzyh/aimili-gateway/internal/v2/tunnel"
 )
 
-// DefaultSources lists the official VPN Gate CSV API plus a jsDelivr HTTPS mirror fallback.
+// DefaultSources lists official VPN Gate CSV endpoints (HTTP + HTTPS) followed by
+// verified hourly GitHub/jsDelivr CSV snapshot mirrors.
 var DefaultSources = []string{
+	"http://www.vpngate.net/api/iphone/",
 	"https://www.vpngate.net/api/iphone/",
-	"https://cdn.jsdelivr.net/gh/vpngate-mirror/vpngate-csv@main/iphone.csv",
+	"https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
+	"https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/data/vpngate.csv",
 }
 
 // RawVPNGateRow represents a parsed row from VPN Gate's CSV feed.
 type RawVPNGateRow struct {
-	NodeID       string
-	HostName     string
-	IP           string
-	Score        int64
-	PingMs       int
-	SpeedBps     int64
-	CountryLong  string
-	CountryShort string
-	Sessions     int
-	UptimeMs     int64
-	Operator     string
-	OVPNConfig   string
-	OVPNProto    string
-	OVPNPort     int
-	IsPublicVPN  bool
+	NodeID       string `json:"node_id"`
+	HostName     string `json:"host_name"`
+	IP           string `json:"ip"`
+	Score        int64  `json:"score"`
+	PingMs       int    `json:"ping_ms"`
+	SpeedBps     int64  `json:"speed_bps"`
+	CountryLong  string `json:"country_long"`
+	CountryShort string `json:"country_short"`
+	Sessions     int    `json:"sessions"`
+	UptimeMs     int64  `json:"uptime_ms"`
+	Operator     string `json:"operator,omitempty"`
+	OVPNConfig   string `json:"ovpn_config"`
+	OVPNProto    string `json:"ovpn_proto"`
+	OVPNPort     int    `json:"ovpn_port"`
+	IsPublicVPN  bool   `json:"is_public_vpn"`
 }
 
-// Collector fetches VPN Gate CSV feeds with multi-source fallback.
+// Collector fetches VPN Gate CSV feeds with multi-source fallback, partial-stream salvage,
+// and optional fallback dialing through an already-active residential tunnel.
 type Collector struct {
-	Sources []string
-	Client  *http.Client
+	Sources             []string
+	Client              *http.Client
+	PerSourceTimeout    time.Duration
+	FallbackDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // NewCollector creates a multi-source VPN Gate collector.
+// Note: official www.vpngate.net throttles uncompressed 1.3 MB CSV responses to ~50 KB/s (~25-27s),
+// so default client/per-source timeout must comfortably exceed 20s.
 func NewCollector(sources []string, client *http.Client) *Collector {
 	if len(sources) == 0 {
 		sources = append([]string(nil), DefaultSources...)
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = &http.Client{Timeout: 45 * time.Second}
 	}
-	return &Collector{Sources: sources, Client: client}
+	return &Collector{
+		Sources:          sources,
+		Client:           client,
+		PerSourceTimeout: 38 * time.Second,
+	}
 }
 
-// Fetch tries each source in order and returns the first non-empty parsed node list.
+// Fetch tries each configured source directly, salvaging partial CSV rows if later sources also fail,
+// and falls back to fetching through an active residential exit tunnel when direct datacenter access fails.
 func (c *Collector) Fetch(ctx context.Context) ([]RawVPNGateRow, string, error) {
-	var errs []string
+	rows, src, salvaged, salvageSrc, errs := c.trySources(ctx, c.Client)
+	if len(rows) > 0 {
+		return rows, src, nil
+	}
+
+	// If direct datacenter access failed or was blocked, retry via an active residential exit tunnel.
+	if c.FallbackDialContext != nil && ctx.Err() == nil {
+		tr := &http.Transport{
+			DialContext:       c.FallbackDialContext,
+			DisableKeepAlives: true,
+		}
+		defer tr.CloseIdleConnections()
+		tunClient := &http.Client{
+			Transport: tr,
+			Timeout:   35 * time.Second,
+		}
+		tRows, tSrc, tSalvaged, tSalvageSrc, tErrs := c.trySources(ctx, tunClient)
+		if len(tRows) > 0 {
+			return tRows, "tunnel:" + tSrc, nil
+		}
+		if len(tSalvaged) > len(salvaged) {
+			salvaged = tSalvaged
+			salvageSrc = "tunnel:" + tSalvageSrc
+		}
+		errs = append(errs, tErrs...)
+	}
+
+	if len(salvaged) >= 10 {
+		return salvaged, salvageSrc + "#partial", nil
+	}
+	return nil, "", fmt.Errorf("all vpngate sources failed: %s", strings.Join(errs, "; "))
+}
+
+func (c *Collector) trySources(ctx context.Context, client *http.Client) (
+	fullRows []RawVPNGateRow, fullSrc string,
+	bestSalvaged []RawVPNGateRow, salvageSrc string,
+	errs []string,
+) {
+	if client == nil {
+		client = &http.Client{Timeout: 45 * time.Second}
+	}
+	perTimeout := c.PerSourceTimeout
+	if perTimeout <= 0 {
+		perTimeout = 38 * time.Second
+	}
+
 	for _, src := range c.Sources {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err().Error())
+			break
+		}
+		sctx, cancel := context.WithTimeout(ctx, perTimeout)
+		req, err := http.NewRequestWithContext(sctx, http.MethodGet, src, nil)
 		if err != nil {
+			cancel()
 			errs = append(errs, fmt.Sprintf("%s: %v", src, err))
 			continue
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; aimili-gateway/v2)")
-		resp, err := c.Client.Do(req)
+
+		resp, err := client.Do(req)
 		if err != nil {
+			cancel()
 			errs = append(errs, fmt.Sprintf("%s: %v", src, err))
 			continue
 		}
 		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		_ = resp.Body.Close()
-		if rerr != nil {
-			errs = append(errs, fmt.Sprintf("%s: read: %v", src, rerr))
-			continue
-		}
+		cancel()
+
 		if resp.StatusCode != http.StatusOK {
 			errs = append(errs, fmt.Sprintf("%s: http %d", src, resp.StatusCode))
 			continue
 		}
+		if rerr != nil {
+			// Salvage complete newline-terminated CSV rows already downloaded before timeout/reset.
+			if idx := strings.LastIndexByte(string(body), '\n'); idx > 0 {
+				partial := ParseVPNGateCSV(string(body[:idx]))
+				if len(partial) > len(bestSalvaged) {
+					bestSalvaged = partial
+					salvageSrc = src
+				}
+			}
+			errs = append(errs, fmt.Sprintf("%s: read: %v (salvaged=%d)", src, rerr, len(bestSalvaged)))
+			continue
+		}
+
 		rows := ParseVPNGateCSV(string(body))
 		if len(rows) > 0 {
-			return rows, src, nil
+			return rows, src, bestSalvaged, salvageSrc, errs
 		}
 		errs = append(errs, fmt.Sprintf("%s: parsed 0 valid nodes", src))
 	}
-	return nil, "", fmt.Errorf("all vpngate sources failed: %s", strings.Join(errs, "; "))
+	return nil, "", bestSalvaged, salvageSrc, errs
 }
 
 // ParseVPNGateCSV parses the official VPN Gate iphone CSV format into deduplicated rows.

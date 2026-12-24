@@ -99,7 +99,27 @@ const state = reactive<GatewayState>({
 let eventSource: EventSource | null = null
 let noticeSeq = 1
 let visibilityBound = false
+let lastPoolRevision = 0
+let syncingPoolSilent = false
 const noticeTimers = new Map<number, ReturnType<typeof setTimeout>>()
+
+async function syncPoolSilent(nextRev: number): Promise<void> {
+  if (syncingPoolSilent || state.refreshingPool || !state.authed) return
+  syncingPoolSilent = true
+  try {
+    const [cands, countries] = await Promise.all([
+      v2Api.candidates(),
+      v2Api.candidateCountries().catch(() => null),
+    ])
+    if (Array.isArray(cands)) state.candidates = cands
+    if (Array.isArray(countries)) state.countries = countries
+    lastPoolRevision = nextRev
+  } catch {
+    // Ignore transient background sync error
+  } finally {
+    syncingPoolSilent = false
+  }
+}
 
 function dismissNotice(id: number) {
   const t = noticeTimers.get(id)
@@ -184,6 +204,10 @@ function recordOverview(ov: OverviewPayload) {
   }
   if (ov.candidate_speedtests) {
     Object.assign(state.candidateSpeedtests, ov.candidate_speedtests)
+  }
+  const rev = ov.candidate_stats?.revision ?? 0
+  if (rev > 0 && lastPoolRevision > 0 && rev !== lastPoolRevision) {
+    void syncPoolSilent(rev)
   }
 }
 
@@ -272,6 +296,7 @@ async function loadAll(): Promise<void> {
     state.candidates = Array.isArray(cands) ? cands : []
     state.countries = Array.isArray(countries) ? countries : []
     state.favorites = Array.isArray(favs) ? favs : []
+    lastPoolRevision = ov.candidate_stats?.revision ?? 1
     if (sub) state.subInfo = sub
     startSSE()
   } catch (err) {
@@ -300,7 +325,10 @@ async function refreshPool(country?: string): Promise<void> {
       pushNotice('success', `节点池刷新完成，当前入库 ${res.count} 条候选节点`)
     }
     const ov = await v2Api.overview().catch(() => null)
-    if (ov) recordOverview(ov)
+    if (ov) {
+      lastPoolRevision = ov.candidate_stats?.revision ?? lastPoolRevision
+      recordOverview(ov)
+    }
   } catch (err) {
     pushNotice('error', err instanceof Error ? err.message : '刷新候选节点池失败')
   } finally {

@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"sort"
@@ -30,27 +31,37 @@ type PoolStore interface {
 	ClearAllV2Cooldowns(ctx context.Context) error
 }
 
+// CatalogCacheStore is an optional SQLite persistence extension implemented by *store.Store
+// to preserve the last good upstream CSV catalog across restarts and upstream hiccups.
+type CatalogCacheStore interface {
+	SaveV2CatalogCache(ctx context.Context, rec store.V2CatalogCacheRecord) error
+	GetV2CatalogCache(ctx context.Context) (store.V2CatalogCacheRecord, bool, error)
+}
+
 // ManagerOptions configures the L0 -> L1 -> L2 candidate pool manager.
 type ManagerOptions struct {
-	Capacity        int
-	L1ProbeTimeout  time.Duration
-	L1Concurrency   int
-	L2MaxVerify     int
-	Collector       *Collector
-	Enricher        *Enricher
-	Provider        tunnel.Provider
-	Store           PoolStore
-	Limiter         *tunnel.ConcurrencyLimiter
-	MemoryGuard     *tunnel.MemoryGuard
-	NowFunc         func() time.Time
+	Capacity       int
+	L1MaxTargets   int
+	L1ProbeTimeout time.Duration
+	L1Concurrency  int
+	L2MaxVerify    int
+	Collector      *Collector
+	Enricher       *Enricher
+	Provider       tunnel.Provider
+	Store          PoolStore
+	Limiter        *tunnel.ConcurrencyLimiter
+	MemoryGuard    *tunnel.MemoryGuard
+	NowFunc        func() time.Time
 	// Optional hook for deterministic L1 TCP port probing in tests.
 	l1ProbeFn func(ctx context.Context, node tunnel.CandidateNode) (openPort int, rtt time.Duration, ok bool)
 }
 
 // Manager coordinates multi-source harvesting, L0/L1/L2 funnel probing, 48h residential recall,
-// favorites protection, and tiered cooldowns. Implements router.CandidateSupplier.
+// favorites protection, persisted catalog cache, and tiered cooldowns. Implements router.CandidateSupplier.
 type Manager struct {
 	opts ManagerOptions
+
+	refreshMu sync.Mutex
 
 	mu           sync.RWMutex
 	candidates   []CandidateEntry
@@ -61,18 +72,25 @@ type Manager struct {
 	history      map[string]store.V2HomeHistoryRecord
 	lastSource   string
 	lastSyncAt   time.Time
+	revision     uint64
 }
 
-// NewManager initializes a v2 candidate pool manager.
+// NewManager initializes a candidate pool manager.
 func NewManager(opts ManagerOptions) *Manager {
 	if opts.Capacity <= 0 {
 		opts.Capacity = 72
 	}
+	if opts.L1MaxTargets <= 0 {
+		opts.L1MaxTargets = 160
+		if opts.Capacity*2 > opts.L1MaxTargets {
+			opts.L1MaxTargets = opts.Capacity * 2
+		}
+	}
 	if opts.L1ProbeTimeout <= 0 {
-		opts.L1ProbeTimeout = 900 * time.Millisecond
+		opts.L1ProbeTimeout = 1200 * time.Millisecond
 	}
 	if opts.L1Concurrency <= 0 {
-		opts.L1Concurrency = 16
+		opts.L1Concurrency = 24
 	}
 	if opts.L2MaxVerify <= 0 {
 		opts.L2MaxVerify = 4
@@ -91,10 +109,25 @@ func NewManager(opts ManagerOptions) *Manager {
 		favorites: make(map[string]store.V2Favorite),
 		cooldowns: make(map[string]store.V2CooldownRecord),
 		history:   make(map[string]store.V2HomeHistoryRecord),
+		revision:  1,
 	}
 }
 
-// LoadState hydrates favorites, 48h residential history, 6h IP cache, and active cooldowns from SQLite.
+func (m *Manager) bumpRevisionLocked() {
+	m.revision++
+}
+
+// Revision returns a monotonically increasing version counter bumped whenever pool entries,
+// country availability stats, favorites, or cooldown states change.
+func (m *Manager) Revision() uint64 {
+	m.expireCooldownsIfNeeded(m.opts.NowFunc())
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.revision
+}
+
+// LoadState hydrates favorites, 48h residential history, 6h IP cache, persisted catalog cache,
+// and active cooldowns from SQLite.
 func (m *Manager) LoadState(ctx context.Context) error {
 	if m.opts.Store == nil {
 		return nil
@@ -115,6 +148,15 @@ func (m *Manager) LoadState(ctx context.Context) error {
 		return err
 	}
 
+	var cachedRows []RawVPNGateRow
+	var cachedSrc string
+	if cs, ok := m.opts.Store.(CatalogCacheStore); ok {
+		if rec, exists, cerr := cs.GetV2CatalogCache(ctx); cerr == nil && exists && now.Sub(rec.FetchedAt) <= 24*time.Hour {
+			_ = json.Unmarshal([]byte(rec.PayloadJSON), &cachedRows)
+			cachedSrc = rec.Source
+		}
+	}
+
 	m.mu.Lock()
 	for _, f := range favs {
 		m.favorites[f.NodeID] = f
@@ -125,61 +167,188 @@ func (m *Manager) LoadState(ctx context.Context) error {
 	for id, cd := range cds {
 		m.cooldowns[id] = cd
 	}
+	if len(cachedRows) > 0 {
+		m.lastRawRows = cachedRows
+		m.lastSource = cachedSrc
+	}
+
+	// Pre-hydrate warm candidates from persisted history so UI & Router have immediate fallback state on boot.
+	var warm []CandidateEntry
+	for id, h := range m.history {
+		if h.IP == "" || (h.OVPNConfig == "" && h.SEPort <= 0 && h.OVPNPort <= 0) {
+			continue
+		}
+		ipClass := IPClassUnknown
+		if h.IsHome {
+			ipClass = IPClassResidential
+		} else if IsPublicSharedHost(h.HostName) {
+			ipClass = IPClassPublicShared
+		}
+		c := CandidateEntry{
+			NodeID:       h.NodeID,
+			HostName:     h.HostName,
+			IP:           h.IP,
+			Country:      h.Country,
+			IPClass:      ipClass,
+			OVPNConfig:   h.OVPNConfig,
+			OVPNProto:    h.OVPNProto,
+			OVPNPort:     h.OVPNPort,
+			SEPort:       h.SEPort,
+			L2TTFBMs:     h.AvgTTFBMs,
+			RecentChecks: h.RecentChecks,
+			RecentOK:     h.RecentOK,
+			LastTwoOK:    h.LastTwoOK,
+			LastSeenAt:   h.LastSeenAt,
+		}
+		if fav, isFav := m.favorites[id]; isFav {
+			c.Favorite = true
+			c.FavoriteNote = fav.Note
+		}
+		if cd, hasCD := m.cooldowns[id]; hasCD && cd.CooldownUntil.After(now) {
+			c.InCooldown = true
+			until := cd.CooldownUntil
+			c.CooldownUntil = &until
+			c.CooldownReason = cd.LastReason
+			c.FailCount = cd.FailCount
+		}
+		warm = append(warm, c)
+	}
+	if len(warm) > 0 {
+		m.candidates = TrimAndRankCandidates(warm, m.opts.Capacity)
+	}
+	if len(m.lastRawRows) > 0 || len(m.candidates) > 0 {
+		m.countryStats = computeCountryStats(m.lastRawRows, m.candidates)
+	}
+	m.bumpRevisionLocked()
 	m.mu.Unlock()
 	return nil
 }
 
-// Refresh executes the full L0 -> L1 -> L2 funnel pipeline.
+func (m *Manager) persistCatalogCache(ctx context.Context, rows []RawVPNGateRow, src string, now time.Time) {
+	if len(rows) == 0 || m.opts.Store == nil {
+		return
+	}
+	cs, ok := m.opts.Store.(CatalogCacheStore)
+	if !ok {
+		return
+	}
+	toSave := rows
+	if len(toSave) > 250 {
+		toSave = toSave[:250]
+	}
+	data, err := json.Marshal(toSave)
+	if err != nil {
+		return
+	}
+	_ = cs.SaveV2CatalogCache(ctx, store.V2CatalogCacheRecord{
+		Source:      src,
+		PayloadJSON: string(data),
+		FetchedAt:   now,
+	})
+}
+
+// Refresh executes the full L0 -> L1 -> L2 funnel pipeline with non-destructive fallback.
 func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+
 	now := m.opts.NowFunc()
+	m.expireCooldownsIfNeeded(now)
 
-	// === L0: Multi-source CSV harvest + 48h residential recall + ip-api /batch 6h enrichment ===
-	rows, src, err := m.opts.Collector.Fetch(ctx)
-	if err != nil && len(m.history) == 0 {
-		return nil, err
+	// === L0: Multi-source CSV harvest + persisted catalog fallback + 48h recall + existing retention ===
+	rows, src, fetchErr := m.opts.Collector.Fetch(ctx)
+	if fetchErr == nil && len(rows) > 0 {
+		m.persistCatalogCache(ctx, rows, src, now)
 	}
 
-	rawByID := make(map[string]CandidateEntry, len(rows)+len(m.history))
-	var ips []string
-	for _, row := range rows {
-		rawByID[row.NodeID] = CandidateEntry{
-			NodeID:     row.NodeID,
-			HostName:   row.HostName,
-			IP:         row.IP,
-			Country:    row.CountryShort,
-			OVPNConfig: row.OVPNConfig,
-			OVPNProto:  row.OVPNProto,
-			OVPNPort:   row.OVPNPort,
-			LastSeenAt: now,
-		}
-		ips = append(ips, row.IP)
-	}
-
-	// Merge eligible 48h stable residential history records missing from current CSV.
 	m.mu.RLock()
+	fallbackRows := m.lastRawRows
+	hasHistory := len(m.history) > 0
+	hasExisting := len(m.candidates) > 0
+	m.mu.RUnlock()
+
+	usingCachedCatalog := false
+	if len(rows) == 0 && len(fallbackRows) > 0 {
+		rows = append([]RawVPNGateRow(nil), fallbackRows...)
+		usingCachedCatalog = true
+	}
+	if fetchErr != nil && len(rows) == 0 && !hasHistory && !hasExisting {
+		return nil, fetchErr
+	}
+
+	rawByID := make(map[string]CandidateEntry, len(rows)+64)
+	seenIPSet := make(map[string]bool, len(rows)+64)
+	var ips []string
+	addIP := func(ip string) {
+		if ip != "" && !seenIPSet[ip] {
+			seenIPSet[ip] = true
+			ips = append(ips, ip)
+		}
+	}
+
+	for _, row := range rows {
+		seenAt := now
+		if usingCachedCatalog {
+			seenAt = now.Add(-5 * time.Minute)
+		}
+		rawByID[row.NodeID] = CandidateEntry{
+			NodeID:         row.NodeID,
+			HostName:       row.HostName,
+			IP:             row.IP,
+			Country:        row.CountryShort,
+			OVPNConfig:     row.OVPNConfig,
+			OVPNProto:      row.OVPNProto,
+			OVPNPort:       row.OVPNPort,
+			OfficialScore:  row.Score,
+			OfficialPingMs: row.PingMs,
+			LastSeenAt:     seenAt,
+		}
+		addIP(row.IP)
+	}
+
+	m.mu.RLock()
+	prevByID := make(map[string]CandidateEntry, len(m.candidates))
+	for _, prev := range m.candidates {
+		prevByID[prev.NodeID] = prev
+		// Non-destructive retention: preserve recently active/supplemented candidates missing from a single CSV tick.
+		if _, exists := rawByID[prev.NodeID]; !exists {
+			if fetchErr != nil || (!prev.LastSeenAt.IsZero() && now.Sub(prev.LastSeenAt) <= 2*time.Hour) || prev.Favorite {
+				rawByID[prev.NodeID] = prev
+				addIP(prev.IP)
+			}
+		}
+	}
+
+	// Merge eligible 48h stable residential history records (and broader 48h history if live fetch failed).
 	for id, h := range m.history {
 		if _, exists := rawByID[id]; exists {
 			continue
 		}
-		if IsEligible48hHomeRecall(h, now) {
+		eligible48h := IsEligible48hHomeRecall(h, now)
+		emergencyRecall := fetchErr != nil && h.IP != "" && !h.LastSeenAt.IsZero() && now.Sub(h.LastSeenAt) <= 48*time.Hour && (h.OVPNConfig != "" || h.SEPort > 0)
+		if eligible48h || emergencyRecall {
+			ipClass := IPClassUnknown
+			if h.IsHome {
+				ipClass = IPClassResidential
+			}
 			rawByID[id] = CandidateEntry{
 				NodeID:       h.NodeID,
 				HostName:     h.HostName,
 				IP:           h.IP,
 				Country:      h.Country,
-				IPClass:      IPClassResidential,
+				IPClass:      ipClass,
 				OVPNConfig:   h.OVPNConfig,
 				OVPNProto:    h.OVPNProto,
 				OVPNPort:     h.OVPNPort,
 				SEPort:       h.SEPort,
 				L2TTFBMs:     h.AvgTTFBMs,
-				RecalledHome: true,
+				RecalledHome: eligible48h,
 				RecentChecks: h.RecentChecks,
 				RecentOK:     h.RecentOK,
 				LastTwoOK:    h.LastTwoOK,
 				LastSeenAt:   h.LastSeenAt,
 			}
-			ips = append(ips, h.IP)
+			addIP(h.IP)
 		}
 	}
 	m.mu.RUnlock()
@@ -189,13 +358,35 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 	m.mu.RLock()
 	l0List := make([]CandidateEntry, 0, len(rawByID))
 	for id, entry := range rawByID {
+		if prev, ok := prevByID[id]; ok {
+			if entry.SEPort == 0 && prev.SEPort > 0 {
+				entry.SEPort = prev.SEPort
+			}
+			if entry.L1RTTMs == 0 && prev.L1RTTMs > 0 {
+				entry.L1RTTMs = prev.L1RTTMs
+			}
+			if entry.L2TTFBMs == 0 && prev.L2TTFBMs > 0 {
+				entry.L2TTFBMs = prev.L2TTFBMs
+			}
+			if prev.L2Verified {
+				entry.L2Verified = true
+			}
+			if entry.ISP == "" && prev.ISP != "" {
+				entry.ISP = prev.ISP
+			}
+			if entry.OVPNConfig == "" && prev.OVPNConfig != "" {
+				entry.OVPNConfig = prev.OVPNConfig
+				entry.OVPNProto = prev.OVPNProto
+				entry.OVPNPort = prev.OVPNPort
+			}
+		}
 		if er, ok := enriched[entry.IP]; ok {
 			entry.ISP = er.ISP
 			if entry.Country == "" && er.CountryCode != "" {
 				entry.Country = er.CountryCode
 			}
 			entry.IPClass = ClassifyIP(entry.HostName, &er)
-		} else if entry.IPClass == "" {
+		} else if entry.IPClass == "" || entry.IPClass == IPClassUnknown {
 			entry.IPClass = ClassifyIP(entry.HostName, nil)
 		}
 		if fav, isFav := m.favorites[id]; isFav {
@@ -212,6 +403,9 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 			if entry.L2TTFBMs == 0 && h.AvgTTFBMs > 0 {
 				entry.L2TTFBMs = h.AvgTTFBMs
 			}
+			if entry.IPClass == IPClassUnknown && h.IsHome {
+				entry.IPClass = IPClassResidential
+			}
 		}
 		if cd, ok := m.cooldowns[id]; ok && cd.CooldownUntil.After(now) {
 			entry.InCooldown = true
@@ -219,24 +413,25 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 			entry.CooldownUntil = &until
 			entry.CooldownReason = cd.LastReason
 			entry.FailCount = cd.FailCount
+		} else {
+			entry.InCooldown = false
+			entry.CooldownUntil = nil
+			entry.CooldownReason = ""
 		}
 		l0List = append(l0List, entry)
 	}
 	m.mu.RUnlock()
 
-	l1Cap := m.opts.Capacity
-	if l1Cap > 48 {
-		l1Cap = 48
-	}
-	l0Ranked := TrimAndRankCandidates(l0List, l1Cap)
+	// Country-interleaved broad L1 target selection so JP and all countries get fair TCP probing.
+	l0Targets := SelectL1ProbeTargets(l0List, m.opts.L1MaxTargets)
 
-	// === L1: Lightweight TCP port & RTT probe (zero gVisor stack created, ~2-4s total) ===
-	l1Survived := m.runL1Probe(ctx, l0Ranked)
+	// === L1: Lightweight TCP port & RTT probe (zero gVisor stack created, ~2-3.5s total) ===
+	l1Survived := m.runL1Probe(ctx, l0Targets, fetchErr != nil, now)
 	finalList := TrimAndRankCandidates(l1Survived, m.opts.Capacity)
 
 	// Publish L1-verified candidates immediately so SlotRouter brings up active exits within seconds.
 	m.mu.Lock()
-	if len(rows) > 0 {
+	if fetchErr == nil && len(rows) > 0 {
 		m.lastRawRows = rows
 	}
 	m.candidates = finalList
@@ -245,9 +440,10 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 		m.lastSource = src
 	}
 	m.lastSyncAt = now
+	m.bumpRevisionLocked()
 	m.mu.Unlock()
 
-	// === L2: Bounded, memory-guarded live tunnel verification on Top candidates (capped attempts) ===
+	// === L2: Bounded, memory-guarded live tunnel verification on Top unverified candidates ===
 	if m.opts.Provider != nil && m.opts.MemoryGuard.AllowLowPriority() == nil {
 		updated := append([]CandidateEntry(nil), finalList...)
 		m.runL2Verify(ctx, updated, now)
@@ -255,6 +451,7 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 		m.mu.Lock()
 		m.candidates = finalList
 		m.countryStats = computeCountryStats(m.lastRawRows, finalList)
+		m.bumpRevisionLocked()
 		m.mu.Unlock()
 	}
 
@@ -269,10 +466,17 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 		list, err := m.Refresh(ctx)
 		return list, len(list), err
 	}
+
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+
 	now := m.opts.NowFunc()
+	m.expireCooldownsIfNeeded(now)
 
 	rows, src, err := m.opts.Collector.Fetch(ctx)
-	if err != nil {
+	if err == nil && len(rows) > 0 {
+		m.persistCatalogCache(ctx, rows, src, now)
+	} else {
 		m.mu.RLock()
 		rows = append([]RawVPNGateRow(nil), m.lastRawRows...)
 		m.mu.RUnlock()
@@ -288,14 +492,16 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 			continue
 		}
 		matched = append(matched, CandidateEntry{
-			NodeID:     row.NodeID,
-			HostName:   row.HostName,
-			IP:         row.IP,
-			Country:    want,
-			OVPNConfig: row.OVPNConfig,
-			OVPNProto:  row.OVPNProto,
-			OVPNPort:   row.OVPNPort,
-			LastSeenAt: now,
+			NodeID:         row.NodeID,
+			HostName:       row.HostName,
+			IP:             row.IP,
+			Country:        want,
+			OVPNConfig:     row.OVPNConfig,
+			OVPNProto:      row.OVPNProto,
+			OVPNPort:       row.OVPNPort,
+			OfficialScore:  row.Score,
+			OfficialPingMs: row.PingMs,
+			LastSeenAt:     now,
 		})
 		ips = append(ips, row.IP)
 	}
@@ -304,6 +510,7 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 		if len(rows) > 0 {
 			m.lastRawRows = rows
 			m.countryStats = computeCountryStats(m.lastRawRows, m.candidates)
+			m.bumpRevisionLocked()
 		}
 		out := append([]CandidateEntry(nil), m.candidates...)
 		m.mu.Unlock()
@@ -323,6 +530,17 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 			matched[i].Favorite = true
 			matched[i].FavoriteNote = fav.Note
 		}
+		if h, ok := m.history[matched[i].NodeID]; ok {
+			matched[i].RecentChecks = h.RecentChecks
+			matched[i].RecentOK = h.RecentOK
+			matched[i].LastTwoOK = h.LastTwoOK
+			if matched[i].SEPort == 0 && h.SEPort > 0 {
+				matched[i].SEPort = h.SEPort
+			}
+			if matched[i].L2TTFBMs == 0 && h.AvgTTFBMs > 0 {
+				matched[i].L2TTFBMs = h.AvgTTFBMs
+			}
+		}
 		if cd, ok := m.cooldowns[matched[i].NodeID]; ok && cd.CooldownUntil.After(now) {
 			matched[i].InCooldown = true
 			until := cd.CooldownUntil
@@ -333,16 +551,14 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 	}
 	m.mu.RUnlock()
 
-	if len(matched) > 36 {
-		matched = TrimAndRankCandidates(matched, 36)
-	}
-	probed := m.runL1Probe(ctx, matched)
+	targets := SelectL1ProbeTargets(matched, 64)
+	probed := m.runL1Probe(ctx, targets, false, now)
 	if m.opts.Provider != nil && m.opts.MemoryGuard.AllowLowPriority() == nil && len(probed) > 0 {
 		m.runL2Verify(ctx, probed, now)
 	}
 
 	m.mu.Lock()
-	if len(rows) > 0 {
+	if err == nil && len(rows) > 0 {
 		m.lastRawRows = rows
 	}
 	if src != "" {
@@ -353,21 +569,27 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 		mergedMap[c.NodeID] = c
 	}
 	for _, c := range probed {
+		if prev, exists := mergedMap[c.NodeID]; exists && prev.L2Verified && !c.L2Verified {
+			c.L2Verified = true
+			if c.L2TTFBMs == 0 {
+				c.L2TTFBMs = prev.L2TTFBMs
+			}
+		}
 		mergedMap[c.NodeID] = c
 	}
 	merged := make([]CandidateEntry, 0, len(mergedMap))
 	for _, c := range mergedMap {
 		merged = append(merged, c)
 	}
-	// Ensure pool capacity comfortably holds supplemented country nodes alongside existing pool.
 	capSize := m.opts.Capacity
-	if capSize < len(probed)+24 {
-		capSize = len(probed) + 24
+	if capSize < len(probed)+32 {
+		capSize = len(probed) + 32
 	}
 	finalList := TrimAndRankCandidates(merged, capSize)
 	m.candidates = finalList
 	m.countryStats = computeCountryStats(m.lastRawRows, finalList)
 	m.lastSyncAt = now
+	m.bumpRevisionLocked()
 	m.mu.Unlock()
 
 	return finalList, len(probed), nil
@@ -392,7 +614,7 @@ func computeCountryStats(rawRows []RawVPNGateRow, candidates []CandidateEntry) [
 	}
 	for _, c := range candidates {
 		st := ensure(c.Country)
-		if c.SEPort > 0 || c.OVPNPort > 0 {
+		if !c.InCooldown && (c.SEPort > 0 || c.OVPNPort > 0) {
 			st.DialableCount++
 		}
 		if c.IPClass == IPClassResidential {
@@ -422,6 +644,7 @@ func computeCountryStats(rawRows []RawVPNGateRow, candidates []CandidateEntry) [
 
 // CountryStats returns per-country official & local availability summaries.
 func (m *Manager) CountryStats() []CountryAvailability {
+	m.expireCooldownsIfNeeded(m.opts.NowFunc())
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]CountryAvailability, len(m.countryStats))
@@ -429,7 +652,7 @@ func (m *Manager) CountryStats() []CountryAvailability {
 	return out
 }
 
-func (m *Manager) runL1Probe(ctx context.Context, list []CandidateEntry) []CandidateEntry {
+func (m *Manager) runL1Probe(ctx context.Context, list []CandidateEntry, preserveFallback bool, now time.Time) []CandidateEntry {
 	probeFn := m.opts.l1ProbeFn
 	if probeFn == nil {
 		probeFn = m.defaultL1Probe
@@ -440,10 +663,6 @@ func (m *Manager) runL1Probe(ctx context.Context, list []CandidateEntry) []Candi
 
 	var wg sync.WaitGroup
 	for i, item := range list {
-		// Favorites always survive L1 even if temporarily unreachable, so they remain visible.
-		if item.InCooldown && !item.Favorite {
-			continue
-		}
 		wg.Add(1)
 		go func(idx int, c CandidateEntry) {
 			defer wg.Done()
@@ -462,8 +681,9 @@ func (m *Manager) runL1Probe(ctx context.Context, list []CandidateEntry) []Candi
 				}
 				results[idx] = c
 				kept[idx] = true
-			} else if c.Favorite || c.OVPNProto == "udp" {
-				// Keep favorites and UDP-only OVPN nodes as fallback candidates.
+			} else if c.Favorite || c.OVPNProto == "udp" || (c.InCooldown && (c.SEPort > 0 || c.OVPNPort > 0)) || (preserveFallback && (c.SEPort > 0 || c.OVPNPort > 0)) {
+				// Keep favorites, UDP-only OVPN nodes, active cooldown entries (for UI visibility & auto-recovery),
+				// and previously verified nodes during upstream hiccups.
 				results[idx] = c
 				kept[idx] = true
 			}
@@ -475,16 +695,50 @@ func (m *Manager) runL1Probe(ctx context.Context, list []CandidateEntry) []Candi
 	for i, ok := range kept {
 		if ok {
 			out = append(out, results[i])
+			if results[i].IPClass == IPClassResidential && results[i].SEPort > 0 {
+				m.persistL1Metadata(ctx, results[i], now)
+			}
 		}
 	}
 	return TrimAndRankCandidates(out, m.opts.Capacity)
 }
 
+// persistL1Metadata saves L1-discovered residential node descriptors in history without inflating L2 RecentOK,
+// ensuring L1-verified residential nodes survive restarts and upstream CSV outages.
+func (m *Manager) persistL1Metadata(ctx context.Context, entry CandidateEntry, now time.Time) {
+	m.mu.Lock()
+	h := m.history[entry.NodeID]
+	h.NodeID = entry.NodeID
+	h.IP = entry.IP
+	h.HostName = entry.HostName
+	h.Country = entry.Country
+	if entry.OVPNConfig != "" {
+		h.OVPNConfig = entry.OVPNConfig
+	}
+	if entry.OVPNProto != "" {
+		h.OVPNProto = entry.OVPNProto
+	}
+	if entry.OVPNPort > 0 {
+		h.OVPNPort = entry.OVPNPort
+	}
+	if entry.SEPort > 0 {
+		h.SEPort = entry.SEPort
+	}
+	h.IsHome = entry.IPClass == IPClassResidential
+	h.LastSeenAt = now
+	m.history[entry.NodeID] = h
+	m.mu.Unlock()
+
+	if m.opts.Store != nil {
+		_ = m.opts.Store.UpsertV2HomeHistory(ctx, h)
+	}
+}
+
 func (m *Manager) defaultL1Probe(ctx context.Context, node tunnel.CandidateNode) (int, time.Duration, bool) {
 	ports := tunnel.SoftEtherCandidatePorts(node)
-	// Probe at most the top 2 highest-probability TCP ports concurrently to keep L1 under ~1s/node.
-	if len(ports) > 2 {
-		ports = ports[:2]
+	// Probe up to the top 4 highest-probability SoftEther TCP ports concurrently (~1.2s cap).
+	if len(ports) > 4 {
+		ports = ports[:4]
 	}
 	if len(ports) == 0 {
 		return 0, 0, false
@@ -495,13 +749,13 @@ func (m *Manager) defaultL1Probe(ctx context.Context, node tunnel.CandidateNode)
 		ok   bool
 	}
 	ch := make(chan res, len(ports))
-	pctx, cancel := context.WithTimeout(ctx, m.opts.L1ProbeTimeout+100*time.Millisecond)
+	pctx, cancel := context.WithTimeout(ctx, m.opts.L1ProbeTimeout+120*time.Millisecond)
 	defer cancel()
 	for _, port := range ports {
 		go func(tp int) {
 			d := net.Dialer{Timeout: m.opts.L1ProbeTimeout}
 			start := time.Now()
-			c, err := d.DialContext(pctx, "tcp", net.JoinHostPort(node.IP, strconv.Itoa(tp)))
+			c, err := d.DialContext(pctx, "tcp4", net.JoinHostPort(node.IP, strconv.Itoa(tp)))
 			if err == nil {
 				rtt := time.Since(start)
 				_ = c.Close()
@@ -539,6 +793,10 @@ func (m *Manager) runL2Verify(ctx context.Context, list []CandidateEntry, now ti
 		if list[i].InCooldown {
 			continue
 		}
+		if list[i].L2Verified {
+			verified++
+			continue
+		}
 		if err := m.opts.MemoryGuard.AllowLowPriority(); err != nil {
 			return
 		}
@@ -546,7 +804,7 @@ func (m *Manager) runL2Verify(ctx context.Context, list []CandidateEntry, now ti
 			return
 		}
 		attempts++
-		dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		dialCtx, cancel := context.WithTimeout(ctx, 9*time.Second)
 		sess, derr := m.opts.Provider.Dial(dialCtx, list[i].ToTunnelCandidate())
 		if derr == nil {
 			probe, perr := m.opts.Provider.VerifyExit(dialCtx, sess)
@@ -558,25 +816,32 @@ func (m *Manager) runL2Verify(ctx context.Context, list []CandidateEntry, now ti
 				if list[i].L2TTFBMs <= 0 {
 					list[i].L2TTFBMs = 1
 				}
-				m.recordProbeOutcome(ctx, list[i], true, probe.TTFB, "", now)
+				m.recordProbeOutcome(ctx, list[i], true, probe.TTFB, "", now, false)
 				verified++
 				continue
 			}
-			m.recordProbeOutcome(ctx, list[i], false, 0, perr.Error(), now)
+			// Speculative background L2 miss leaves L2Verified=false (10-point score gap)
+			// without slapping a cross-slot ban on an L1-reachable candidate.
 			continue
 		}
 		cancel()
-		m.recordProbeOutcome(ctx, list[i], false, 0, derr.Error(), now)
 	}
 }
 
-func (m *Manager) recordProbeOutcome(ctx context.Context, entry CandidateEntry, ok bool, ttfb time.Duration, reason string, now time.Time) {
+func (m *Manager) recordProbeOutcome(ctx context.Context, entry CandidateEntry, ok bool, ttfb time.Duration, reason string, now time.Time, applyCooldown bool) {
+	var clearedCooldown bool
 	m.mu.Lock()
 	h := m.history[entry.NodeID]
 	h.NodeID = entry.NodeID
-	h.IP = entry.IP
-	h.HostName = entry.HostName
-	h.Country = entry.Country
+	if entry.IP != "" {
+		h.IP = entry.IP
+	}
+	if entry.HostName != "" {
+		h.HostName = entry.HostName
+	}
+	if entry.Country != "" {
+		h.Country = entry.Country
+	}
 	if entry.OVPNConfig != "" {
 		h.OVPNConfig = entry.OVPNConfig
 	}
@@ -589,12 +854,14 @@ func (m *Manager) recordProbeOutcome(ctx context.Context, entry CandidateEntry, 
 	if entry.SEPort > 0 {
 		h.SEPort = entry.SEPort
 	}
-	h.IsHome = entry.IPClass == IPClassResidential
+	if entry.IPClass == IPClassResidential {
+		h.IsHome = true
+	}
 	h.RecentChecks++
 	h.LastSeenAt = now
 	if ok {
 		h.RecentOK++
-		h.LastTwoOK = h.RecentOK >= 2 && (h.RecentChecks == h.RecentOK || h.LastTwoOK)
+		h.LastTwoOK = h.RecentOK >= 2 && (h.RecentChecks == h.RecentOK || h.LastTwoOK || h.RecentChecks >= 2)
 		if h.RecentChecks == 1 {
 			h.LastTwoOK = false
 		}
@@ -608,6 +875,29 @@ func (m *Manager) recordProbeOutcome(ctx context.Context, entry CandidateEntry, 
 			h.AvgTTFBMs = (h.AvgTTFBMs*3 + ms) / 4
 		}
 		h.LastOKAt = now
+		// Reset consecutive failure escalation whenever a tunnel genuinely succeeds.
+		if _, hadCD := m.cooldowns[entry.NodeID]; hadCD {
+			delete(m.cooldowns, entry.NodeID)
+			clearedCooldown = true
+		}
+		for i := range m.candidates {
+			if m.candidates[i].NodeID == entry.NodeID {
+				m.candidates[i].L2Verified = true
+				m.candidates[i].L2TTFBMs = ms
+				m.candidates[i].RecentChecks = h.RecentChecks
+				m.candidates[i].RecentOK = h.RecentOK
+				m.candidates[i].LastTwoOK = h.LastTwoOK
+				m.candidates[i].InCooldown = false
+				m.candidates[i].CooldownUntil = nil
+				m.candidates[i].CooldownReason = ""
+				m.candidates[i].FailCount = 0
+				m.candidates[i].QualityScore = ComputeQualityScore(m.candidates[i])
+			}
+		}
+		if clearedCooldown {
+			m.countryStats = computeCountryStats(m.lastRawRows, m.candidates)
+			m.bumpRevisionLocked()
+		}
 	} else {
 		h.LastTwoOK = false
 	}
@@ -616,10 +906,54 @@ func (m *Manager) recordProbeOutcome(ctx context.Context, entry CandidateEntry, 
 
 	if m.opts.Store != nil {
 		_ = m.opts.Store.UpsertV2HomeHistory(ctx, h)
+		if clearedCooldown {
+			_ = m.opts.Store.DeleteV2Cooldown(ctx, entry.NodeID)
+		}
 	}
-	if !ok {
+	if !ok && applyCooldown {
 		m.RecordFailure(ctx, entry.NodeID, reason)
 	}
+}
+
+// expireCooldownsIfNeeded lifts InCooldown flags on candidates whose CooldownUntil timestamp has passed,
+// restoring their score and availability immediately without waiting for the next 20m CSV refresh.
+func (m *Manager) expireCooldownsIfNeeded(now time.Time) {
+	m.mu.RLock()
+	needUpgrade := false
+	for i := range m.candidates {
+		if m.candidates[i].InCooldown {
+			cd, ok := m.cooldowns[m.candidates[i].NodeID]
+			if !ok || !cd.CooldownUntil.After(now) {
+				needUpgrade = true
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+	if !needUpgrade {
+		return
+	}
+
+	m.mu.Lock()
+	changed := false
+	for i := range m.candidates {
+		if m.candidates[i].InCooldown {
+			cd, ok := m.cooldowns[m.candidates[i].NodeID]
+			if !ok || !cd.CooldownUntil.After(now) {
+				m.candidates[i].InCooldown = false
+				m.candidates[i].CooldownUntil = nil
+				m.candidates[i].CooldownReason = ""
+				m.candidates[i].QualityScore = ComputeQualityScore(m.candidates[i])
+				changed = true
+			}
+		}
+	}
+	if changed {
+		m.candidates = TrimAndRankCandidates(m.candidates, len(m.candidates))
+		m.countryStats = computeCountryStats(m.lastRawRows, m.candidates)
+		m.bumpRevisionLocked()
+	}
+	m.mu.Unlock()
 }
 
 // RecordFailure applies cross-slot tiered cooldown (10m -> 1h -> 6h -> 24h) and persists it.
@@ -633,6 +967,10 @@ func (m *Manager) RecordFailure(ctx context.Context, nodeID, reason string) stor
 	rec.LastReason = reason
 	rec.UpdatedAt = now
 	m.cooldowns[nodeID] = rec
+	if h, ok := m.history[nodeID]; ok {
+		h.LastTwoOK = false
+		m.history[nodeID] = h
+	}
 	for i := range m.candidates {
 		if m.candidates[i].NodeID == nodeID {
 			m.candidates[i].InCooldown = true
@@ -643,6 +981,11 @@ func (m *Manager) RecordFailure(ctx context.Context, nodeID, reason string) stor
 			m.candidates[i].QualityScore = ComputeQualityScore(m.candidates[i])
 		}
 	}
+	if len(m.candidates) > 0 {
+		m.candidates = TrimAndRankCandidates(m.candidates, len(m.candidates))
+	}
+	m.countryStats = computeCountryStats(m.lastRawRows, m.candidates)
+	m.bumpRevisionLocked()
 	m.mu.Unlock()
 
 	if m.opts.Store != nil {
@@ -673,7 +1016,13 @@ func (m *Manager) ClearCooldown(ctx context.Context, nodeID string) error {
 			}
 		}
 	}
-	m.candidates = TrimAndRankCandidates(m.candidates, m.opts.Capacity)
+	capSize := m.opts.Capacity
+	if len(m.candidates) > capSize {
+		capSize = len(m.candidates)
+	}
+	m.candidates = TrimAndRankCandidates(m.candidates, capSize)
+	m.countryStats = computeCountryStats(m.lastRawRows, m.candidates)
+	m.bumpRevisionLocked()
 	m.mu.Unlock()
 
 	if m.opts.Store != nil {
@@ -712,6 +1061,7 @@ func (m *Manager) UpdateFavoriteNote(ctx context.Context, nodeID, note string) e
 			m.candidates[i].FavoriteNote = note
 		}
 	}
+	m.bumpRevisionLocked()
 	m.mu.Unlock()
 	if m.opts.Store != nil {
 		return m.opts.Store.UpdateV2FavoriteNote(ctx, nodeID, note)
@@ -719,7 +1069,8 @@ func (m *Manager) UpdateFavoriteNote(ctx context.Context, nodeID, note string) e
 	return nil
 }
 
-// RecordSuccess updates rolling residential history after a runtime slot verification passes.
+// RecordSuccess updates rolling residential history and clears any prior failure cooldown
+// after a runtime slot verification passes.
 func (m *Manager) RecordSuccess(ctx context.Context, nodeID string, exitIP string, ttfb time.Duration) {
 	now := m.opts.NowFunc()
 	m.mu.RLock()
@@ -731,9 +1082,36 @@ func (m *Manager) RecordSuccess(ctx context.Context, nodeID string, exitIP strin
 			break
 		}
 	}
+	if found == nil {
+		if h, ok := m.history[nodeID]; ok {
+			ipClass := IPClassUnknown
+			if h.IsHome {
+				ipClass = IPClassResidential
+			}
+			c := CandidateEntry{
+				NodeID:     h.NodeID,
+				HostName:   h.HostName,
+				IP:         h.IP,
+				Country:    h.Country,
+				IPClass:    ipClass,
+				OVPNConfig: h.OVPNConfig,
+				OVPNProto:  h.OVPNProto,
+				OVPNPort:   h.OVPNPort,
+				SEPort:     h.SEPort,
+			}
+			found = &c
+		} else if nodeID != "" {
+			ip := exitIP
+			if ip == "" {
+				ip = nodeID
+			}
+			c := CandidateEntry{NodeID: nodeID, IP: ip}
+			found = &c
+		}
+	}
 	m.mu.RUnlock()
 	if found != nil {
-		m.recordProbeOutcome(ctx, *found, true, ttfb, "", now)
+		m.recordProbeOutcome(ctx, *found, true, ttfb, "", now, false)
 	}
 }
 
@@ -751,9 +1129,19 @@ func (m *Manager) SetFavorite(ctx context.Context, fav store.V2Favorite, enabled
 	for i := range m.candidates {
 		if m.candidates[i].NodeID == fav.NodeID {
 			m.candidates[i].Favorite = enabled
+			if enabled {
+				m.candidates[i].FavoriteNote = fav.Note
+			} else {
+				m.candidates[i].FavoriteNote = ""
+			}
 		}
 	}
-	m.candidates = TrimAndRankCandidates(m.candidates, m.opts.Capacity)
+	capSize := m.opts.Capacity
+	if len(m.candidates) > capSize {
+		capSize = len(m.candidates)
+	}
+	m.candidates = TrimAndRankCandidates(m.candidates, capSize)
+	m.bumpRevisionLocked()
 	m.mu.Unlock()
 
 	if m.opts.Store != nil {
@@ -765,8 +1153,9 @@ func (m *Manager) SetFavorite(ctx context.Context, fav store.V2Favorite, enabled
 	return nil
 }
 
-// Candidates returns a copy of the currently ranked candidate pool.
+// Candidates returns a copy of the currently ranked candidate pool (auto-expiring elapsed cooldowns).
 func (m *Manager) Candidates() []CandidateEntry {
+	m.expireCooldownsIfNeeded(m.opts.NowFunc())
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]CandidateEntry, len(m.candidates))
@@ -774,10 +1163,76 @@ func (m *Manager) Candidates() []CandidateEntry {
 	return out
 }
 
+// AvailableCount returns the number of non-cooldown candidates currently in pool
+// (optionally filtered by country code when country != "").
+func (m *Manager) AvailableCount(country string) int {
+	m.expireCooldownsIfNeeded(m.opts.NowFunc())
+	want := strings.ToUpper(strings.TrimSpace(country))
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := 0
+	for i := range m.candidates {
+		c := &m.candidates[i]
+		if c.InCooldown {
+			continue
+		}
+		if want == "" || strings.EqualFold(c.Country, want) {
+			n++
+		}
+	}
+	return n
+}
+
+// NeedsReplenishment inspects current pool health against overall low-water mark (<12)
+// and per-slot locked desired countries (<3 available when upstream has more candidates).
+func (m *Manager) NeedsReplenishment(desiredCountries []string) (needFull bool, country string) {
+	m.expireCooldownsIfNeeded(m.opts.NowFunc())
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if len(m.lastRawRows) == 0 {
+		return true, ""
+	}
+	availTotal := 0
+	availByCountry := make(map[string]int)
+	for i := range m.candidates {
+		if m.candidates[i].InCooldown {
+			continue
+		}
+		availTotal++
+		cc := strings.ToUpper(strings.TrimSpace(m.candidates[i].Country))
+		availByCountry[cc]++
+	}
+	if availTotal < 12 {
+		return true, ""
+	}
+
+	officialByCountry := make(map[string]int, len(m.countryStats))
+	for _, st := range m.countryStats {
+		officialByCountry[strings.ToUpper(strings.TrimSpace(st.Code))] = st.OfficialCount
+	}
+
+	seen := make(map[string]bool)
+	for _, raw := range desiredCountries {
+		cc := strings.ToUpper(strings.TrimSpace(raw))
+		if cc == "" || seen[cc] {
+			continue
+		}
+		seen[cc] = true
+		avail := availByCountry[cc]
+		off := officialByCountry[cc]
+		if avail < 3 && (off == 0 || off > avail) {
+			return false, cc
+		}
+	}
+	return false, ""
+}
+
 // PickCandidate implements router.CandidateSupplier: picks the highest-ranked non-cooldown
 // candidate not in excludeIDs, matching preferredCountry when possible.
 func (m *Manager) PickCandidate(ctx context.Context, preferredCountry string, excludeIDs map[string]bool) (tunnel.CandidateNode, error) {
 	now := m.opts.NowFunc()
+	m.expireCooldownsIfNeeded(now)
 	wantCountry := strings.ToUpper(strings.TrimSpace(preferredCountry))
 
 	m.mu.RLock()
@@ -787,6 +1242,9 @@ func (m *Manager) PickCandidate(ctx context.Context, preferredCountry string, ex
 	for i := range m.candidates {
 		c := &m.candidates[i]
 		if excludeIDs != nil && excludeIDs[c.NodeID] {
+			continue
+		}
+		if c.InCooldown {
 			continue
 		}
 		if cd, ok := m.cooldowns[c.NodeID]; ok && cd.CooldownUntil.After(now) {

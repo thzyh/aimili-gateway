@@ -65,6 +65,8 @@ export interface CandidateStats {
   residential: number
   favorites: number
   verified_l2: number
+  cooldown?: number
+  revision?: number
 }
 
 export interface SpeedtestResult {
