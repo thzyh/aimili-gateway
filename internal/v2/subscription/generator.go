@@ -70,6 +70,10 @@ func GenerateUUIDv4() (string, error) {
 type NodeDescriptor struct {
 	Slot        store.V2InboundSlot
 	Host        string
+	CFDomain    string // When non-empty and Slot.Protocol == "vless_ws_cf", sets SNI & WS Host header.
+	WSPath      string
+	Hy2UpMbps   int
+	Hy2DownMbps int
 	HasValidTLS bool // True when using ACME domain certificate (Hysteria2 skips insecure=1).
 	Country     string
 	EgressProto string
@@ -78,6 +82,7 @@ type NodeDescriptor struct {
 }
 
 // BuildNodeDescriptors merges persisted inbound slot identities with live SlotRouter status.
+// When Cloudflare CDN acceleration is enabled, it appends VLESS+WS+TLS preferred-IP nodes alongside direct nodes.
 func BuildNodeDescriptors(slots []store.V2InboundSlot, subCfg store.V2SubscriptionConfig, snap router.RouterSnapshot, hasACME bool) []NodeDescriptor {
 	host := strings.TrimSpace(subCfg.Domain)
 	if host == "" {
@@ -86,13 +91,21 @@ func BuildNodeDescriptors(slots []store.V2InboundSlot, subCfg store.V2Subscripti
 	if host == "" {
 		host = "127.0.0.1"
 	}
+	hy2Up := subCfg.Hy2UpMbps
+	if hy2Up <= 0 {
+		hy2Up = 100
+	}
+	hy2Down := subCfg.Hy2DownMbps
+	if hy2Down <= 0 {
+		hy2Down = 100
+	}
 
 	bySlot := make(map[string]router.SlotSnapshot, len(snap.Slots))
 	for _, ss := range snap.Slots {
 		bySlot[ss.SlotID] = ss
 	}
 
-	out := make([]NodeDescriptor, 0, len(slots))
+	out := make([]NodeDescriptor, 0, len(slots)*2)
 	for _, sl := range slots {
 		if !sl.Enabled {
 			continue
@@ -100,6 +113,8 @@ func BuildNodeDescriptors(slots []store.V2InboundSlot, subCfg store.V2Subscripti
 		d := NodeDescriptor{
 			Slot:        sl,
 			Host:        host,
+			Hy2UpMbps:   hy2Up,
+			Hy2DownMbps: hy2Down,
 			HasValidTLS: hasACME && subCfg.Domain != "",
 			SocksUser:   subCfg.SocksUser,
 			SocksPass:   subCfg.SocksPass,
@@ -109,6 +124,26 @@ func BuildNodeDescriptors(slots []store.V2InboundSlot, subCfg store.V2Subscripti
 			d.EgressProto = string(ss.Active.Protocol)
 		}
 		out = append(out, d)
+
+		if subCfg.CFEnabled && strings.TrimSpace(subCfg.CFDomain) != "" && sl.UUID != "" {
+			cfDom := strings.TrimSpace(subCfg.CFDomain)
+			cfServer := strings.TrimSpace(subCfg.CFCleanIP)
+			if cfServer == "" {
+				cfServer = cfDom
+			}
+			cfSlot := sl
+			cfSlot.Protocol = "vless_ws_cf"
+			cfSlot.PublicPort = 443
+			out = append(out, NodeDescriptor{
+				Slot:        cfSlot,
+				Host:        cfServer,
+				CFDomain:    cfDom,
+				WSPath:      "/ws/" + sl.SlotID,
+				HasValidTLS: true,
+				Country:     d.Country,
+				EgressProto: d.EgressProto,
+			})
+		}
 	}
 	return out
 }
@@ -129,6 +164,8 @@ func displayName(d NodeDescriptor) string {
 		parts = append(parts, "Hy2")
 	case "socks5":
 		parts = append(parts, "SOCKS5H")
+	case "vless_ws_cf":
+		parts = append(parts, "CF优选")
 	default:
 		parts = append(parts, "Vision")
 	}
@@ -256,11 +293,40 @@ func formatURI(n NodeDescriptor, shadowrocket bool) string {
 		q := url.Values{}
 		q.Set("sni", sni)
 		q.Set("insecure", insecure)
+		if n.Hy2UpMbps > 0 {
+			q.Set("upmbps", fmt.Sprintf("%d", n.Hy2UpMbps))
+		}
+		if n.Hy2DownMbps > 0 {
+			q.Set("downmbps", fmt.Sprintf("%d", n.Hy2DownMbps))
+		}
 		if shadowrocket {
 			q.Set("peer", sni)
 		}
 		return fmt.Sprintf("hysteria2://%s@%s:%d?%s#%s",
 			url.User(n.Slot.Hy2Password).String(), n.Host, n.Slot.PublicPort, q.Encode(), name)
+
+	case "vless_ws_cf":
+		wsPath := n.WSPath
+		if wsPath == "" {
+			wsPath = "/ws/" + n.Slot.SlotID
+		}
+		sni := n.CFDomain
+		if sni == "" {
+			sni = n.Host
+		}
+		q := url.Values{}
+		q.Set("encryption", "none")
+		q.Set("security", "tls")
+		q.Set("sni", sni)
+		q.Set("fp", "chrome")
+		q.Set("type", "ws")
+		q.Set("host", sni)
+		q.Set("path", wsPath+"?ed=2048")
+		if shadowrocket {
+			q.Set("peer", sni)
+		}
+		return fmt.Sprintf("vless://%s@%s:%d?%s#%s",
+			n.Slot.UUID, n.Host, n.Slot.PublicPort, q.Encode(), name)
 
 	case "socks5":
 		auth := ""
@@ -320,7 +386,39 @@ func renderClashYAML(nodes []NodeDescriptor) string {
 			fmt.Fprintf(&b, "    password: %q\n", n.Slot.Hy2Password)
 			fmt.Fprintf(&b, "    sni: %q\n", sni)
 			fmt.Fprintf(&b, "    skip-cert-verify: %t\n", skipVerify)
+			if n.Hy2UpMbps > 0 {
+				fmt.Fprintf(&b, "    up: \"%d Mbps\"\n", n.Hy2UpMbps)
+			}
+			if n.Hy2DownMbps > 0 {
+				fmt.Fprintf(&b, "    down: \"%d Mbps\"\n", n.Hy2DownMbps)
+			}
 			b.WriteString("    udp: true\n")
+
+		case "vless_ws_cf":
+			wsPath := n.WSPath
+			if wsPath == "" {
+				wsPath = "/ws/" + n.Slot.SlotID
+			}
+			sni := n.CFDomain
+			if sni == "" {
+				sni = n.Host
+			}
+			fmt.Fprintf(&b, "  - name: %q\n", name)
+			b.WriteString("    type: vless\n")
+			fmt.Fprintf(&b, "    server: %q\n", n.Host)
+			fmt.Fprintf(&b, "    port: %d\n", n.Slot.PublicPort)
+			fmt.Fprintf(&b, "    uuid: %q\n", n.Slot.UUID)
+			b.WriteString("    network: ws\n")
+			b.WriteString("    tls: true\n")
+			b.WriteString("    udp: false\n")
+			fmt.Fprintf(&b, "    servername: %q\n", sni)
+			b.WriteString("    client-fingerprint: chrome\n")
+			b.WriteString("    ws-opts:\n")
+			fmt.Fprintf(&b, "      path: %q\n", wsPath)
+			b.WriteString("      headers:\n")
+			fmt.Fprintf(&b, "        Host: %q\n", sni)
+			b.WriteString("      max-early-data: 2048\n")
+			b.WriteString("      early-data-header-name: Sec-WebSocket-Protocol\n")
 
 		case "socks5":
 			fmt.Fprintf(&b, "  - name: %q\n", name)

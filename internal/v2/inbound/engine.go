@@ -38,6 +38,8 @@ type EngineOptions struct {
 	SocksPass          string
 	SocksPublicEnabled bool
 	SocksAllowlist     string
+	Hy2UpMbps          int
+	Hy2DownMbps        int
 	CertMgr            *tlsutil.CertManager
 }
 
@@ -45,21 +47,29 @@ type EngineOptions struct {
 // 1) Exit node swaps happen inside SlotRouter (<1us) with zero listener restarts;
 // 2) Per-slot protocol switches (VLESS+REALITY <-> Hysteria2) only reload that single slot,
 //    leaving all other active exit slots completely untouched;
-// 3) Dedicated SOCKS5H ports run behind SocksGateManager for zero-downtime credential & IP allowlist updates.
+// 3) Dedicated SOCKS5H ports run behind SocksGateManager for zero-downtime credential & IP allowlist updates;
+// 4) Loopback VLESS+WS ports (26001..2600N) accept reverse-proxied Cloudflare CDN WebSocket traffic from :443.
 type Engine struct {
 	slotRouter *v2router.SlotRouter
 	opts       EngineOptions
 	socksGate  *SocksGateManager
 
-	mu    sync.Mutex
-	boxes map[string]*box.Box
-	specs map[string]store.V2InboundSlot
+	mu      sync.Mutex
+	boxes   map[string]*box.Box
+	specs   map[string]store.V2InboundSlot
+	wsPorts map[string]int
 }
 
 // NewEngine creates an isolated thin sing-box inbound engine backed by SlotRouter.
 func NewEngine(sr *v2router.SlotRouter, opts EngineOptions) *Engine {
 	if strings.TrimSpace(opts.ListenAddr) == "" {
 		opts.ListenAddr = "0.0.0.0"
+	}
+	if opts.Hy2UpMbps <= 0 {
+		opts.Hy2UpMbps = 100
+	}
+	if opts.Hy2DownMbps <= 0 {
+		opts.Hy2DownMbps = 100
 	}
 	gate := NewSocksGateManager(sr, opts.ListenAddr, SocksPolicy{
 		Username:      opts.SocksUser,
@@ -73,7 +83,39 @@ func NewEngine(sr *v2router.SlotRouter, opts EngineOptions) *Engine {
 		socksGate:  gate,
 		boxes:      make(map[string]*box.Box),
 		specs:      make(map[string]store.V2InboundSlot),
+		wsPorts:    make(map[string]int),
 	}
+}
+
+// UpdateHy2Bandwidth updates Hysteria2 Brutal/BBR bandwidth targets and reloads active Hysteria2 slots.
+func (e *Engine) UpdateHy2Bandwidth(ctx context.Context, upMbps, downMbps int) {
+	if upMbps <= 0 {
+		upMbps = 100
+	}
+	if downMbps <= 0 {
+		downMbps = 100
+	}
+	e.mu.Lock()
+	e.opts.Hy2UpMbps = upMbps
+	e.opts.Hy2DownMbps = downMbps
+	var hy2Specs []store.V2InboundSlot
+	for _, sp := range e.specs {
+		if strings.EqualFold(sp.Protocol, "hysteria2") && sp.Enabled {
+			hy2Specs = append(hy2Specs, sp)
+		}
+	}
+	e.mu.Unlock()
+	for _, sp := range hy2Specs {
+		_ = e.ReloadSlot(ctx, sp)
+	}
+}
+
+// WSPortForSlot returns the loopback VLESS+WebSocket port serving Cloudflare CDN traffic for slotID.
+func (e *Engine) WSPortForSlot(slotID string) (int, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p, ok := e.wsPorts[slotID]
+	return p, ok && p > 0
 }
 
 // UpdateSocksPolicy hot-updates SOCKS5H credentials, public exposure, and source IP allowlist.
@@ -151,6 +193,7 @@ func (e *Engine) ReloadSlot(ctx context.Context, spec store.V2InboundSlot) error
 		_ = prev.Close()
 		delete(e.boxes, spec.SlotID)
 		delete(e.specs, spec.SlotID)
+		delete(e.wsPorts, spec.SlotID)
 	}
 
 	if !spec.Enabled {
@@ -158,7 +201,7 @@ func (e *Engine) ReloadSlot(ctx context.Context, spec store.V2InboundSlot) error
 		return nil
 	}
 
-	inst, err := e.buildAndStartSlotBox(ctx, spec)
+	inst, wsPort, err := e.buildAndStartSlotBox(ctx, spec)
 	if err != nil {
 		return err
 	}
@@ -170,6 +213,9 @@ func (e *Engine) ReloadSlot(ctx context.Context, spec store.V2InboundSlot) error
 	}
 	e.boxes[spec.SlotID] = inst
 	e.specs[spec.SlotID] = spec
+	if wsPort > 0 {
+		e.wsPorts[spec.SlotID] = wsPort
+	}
 	return nil
 }
 
@@ -182,6 +228,7 @@ func (e *Engine) StopSlot(slotID string) {
 		_ = b.Close()
 		delete(e.boxes, slotID)
 		delete(e.specs, slotID)
+		delete(e.wsPorts, slotID)
 	}
 }
 
@@ -232,20 +279,55 @@ func (e *Engine) newThinBoxContext(ctx context.Context) context.Context {
 	return box.Context(ctx, inReg, outReg, epReg, dnsReg, svcReg, certReg)
 }
 
-func (e *Engine) buildAndStartSlotBox(ctx context.Context, spec store.V2InboundSlot) (*box.Box, error) {
+func (e *Engine) buildAndStartSlotBox(ctx context.Context, spec store.V2InboundSlot) (*box.Box, int, error) {
 	parsedAddr, err := netip.ParseAddr(e.opts.ListenAddr)
 	if err != nil {
-		return nil, fmt.Errorf("invalid listen addr %q: %w", e.opts.ListenAddr, err)
+		return nil, 0, fmt.Errorf("invalid listen addr %q: %w", e.opts.ListenAddr, err)
 	}
 	listenAddr := badoption.Addr(parsedAddr)
 	outboundTag := "agw-out-" + spec.SlotID
 
-	inbounds := make([]option.Inbound, 0, 1)
+	inbounds := make([]option.Inbound, 0, 2)
 	pubInbound, err := e.buildPublicInbound(spec, &listenAddr)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	inbounds = append(inbounds, pubInbound)
+
+	// Add loopback VLESS+WS inbound for Cloudflare CDN reverse-proxy via :443 (/ws/slot-N).
+	wsPort := 0
+	var slotNum int
+	if _, serr := fmt.Sscanf(spec.SlotID, "slot-%d", &slotNum); serr == nil && slotNum >= 1 && slotNum <= 64 && spec.UUID != "" {
+		wsPort = 26000 + slotNum
+		if wsPort == spec.PublicPort || wsPort == spec.SocksPort {
+			wsPort = 0
+		}
+	}
+	if wsPort > 0 {
+		loAddr := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+		inbounds = append(inbounds, option.Inbound{
+			Type: C.TypeVLESS,
+			Tag:  "agw-ws-" + spec.SlotID,
+			Options: &option.VLESSInboundOptions{
+				ListenOptions: option.ListenOptions{
+					Listen:     &loAddr,
+					ListenPort: uint16(wsPort),
+					ReuseAddr:  true,
+				},
+				Users: []option.VLESSUser{
+					{Name: spec.SlotID, UUID: spec.UUID},
+				},
+				Transport: &option.V2RayTransportOptions{
+					Type: C.V2RayTransportTypeWebsocket,
+					WebsocketOptions: option.V2RayWebsocketOptions{
+						Path:                "/ws/" + spec.SlotID,
+						MaxEarlyData:        2048,
+						EarlyDataHeaderName: "Sec-WebSocket-Protocol",
+					},
+				},
+			},
+		})
+	}
 
 	opts := option.Options{
 		Log: &option.LogOptions{
@@ -270,13 +352,13 @@ func (e *Engine) buildAndStartSlotBox(ctx context.Context, spec store.V2InboundS
 		Options: opts,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create sing-box for %s: %w", spec.SlotID, err)
+		return nil, 0, fmt.Errorf("create sing-box for %s: %w", spec.SlotID, err)
 	}
 	if err := instance.Start(); err != nil {
 		_ = instance.Close()
-		return nil, fmt.Errorf("start sing-box for %s (port %d): %w", spec.SlotID, spec.PublicPort, err)
+		return nil, 0, fmt.Errorf("start sing-box for %s (port %d): %w", spec.SlotID, spec.PublicPort, err)
 	}
-	return instance, nil
+	return instance, wsPort, nil
 }
 
 func (e *Engine) buildPublicInbound(spec store.V2InboundSlot, listenAddr *badoption.Addr) (option.Inbound, error) {
@@ -287,6 +369,14 @@ func (e *Engine) buildPublicInbound(spec store.V2InboundSlot, listenAddr *badopt
 			return option.Inbound{}, errors.New("hysteria2 requires CertManager")
 		}
 		certPath, keyPath := e.opts.CertMgr.CertFiles()
+		upMbps := e.opts.Hy2UpMbps
+		downMbps := e.opts.Hy2DownMbps
+		if upMbps <= 0 {
+			upMbps = 100
+		}
+		if downMbps <= 0 {
+			downMbps = 100
+		}
 		return option.Inbound{
 			Type: C.TypeHysteria2,
 			Tag:  tag,
@@ -296,6 +386,10 @@ func (e *Engine) buildPublicInbound(spec store.V2InboundSlot, listenAddr *badopt
 					ListenPort: uint16(spec.PublicPort),
 					ReuseAddr:  true,
 				},
+				UpMbps:                upMbps,
+				DownMbps:              downMbps,
+				BBRProfile:            "aggressive",
+				IgnoreClientBandwidth: false,
 				Users: []option.Hysteria2User{
 					{Name: spec.SlotID, Password: spec.Hy2Password},
 				},

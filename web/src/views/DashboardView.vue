@@ -9,6 +9,7 @@ import CountryFlag from '../components/CountryFlag.vue'
 import ReplaceNodeModal from '../components/ReplaceNodeModal.vue'
 import FavoritesModal from '../components/FavoritesModal.vue'
 import QrCodeModal from '../components/QrCodeModal.vue'
+import ClientSpeedDiagCard from '../components/ClientSpeedDiagCard.vue'
 import { useGateway } from '../composables/useGateway'
 import {
   countryLabel,
@@ -573,6 +574,12 @@ async function handleCandidateSpeedtest(nodeId: string) {
           />
         </aside>
       </div>
+
+      <!-- 本机真实链路与瓶颈诊断（测本机↔VPS + 测当前代理实得速度） -->
+      <ClientSpeedDiagCard
+        :slot-speedtests="state.slotSpeedtests"
+        @notice="(kind, text) => pushNotice(kind, text)"
+      />
 
       <!-- 合并自原运行监控页：4 格等高 VPS 与网关实时运行遥测条（已移除事件时间线） -->
       <section aria-label="宿主机与网关运行状态" class="grid auto-rows-fr grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">

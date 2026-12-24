@@ -147,6 +147,11 @@ export interface SubscriptionInfo {
   public_host: string
   domain: string
   has_acme: boolean
+  cf_enabled?: boolean
+  cf_domain?: string
+  cf_clean_ip?: string
+  hy2_up_mbps?: number
+  hy2_down_mbps?: number
   urls: {
     v2ray: string
     clash: string
@@ -458,8 +463,21 @@ export const v2Api = {
     public_host?: string
     domain?: string
     rotate_token?: boolean
+    cf_enabled?: boolean
+    cf_domain?: string
+    cf_clean_ip?: string
+    hy2_up_mbps?: number
+    hy2_down_mbps?: number
   }) =>
-    request<{ public_host: string; domain: string }>('/api/v2/subscriptions/settings', {
+    request<{
+      public_host: string
+      domain: string
+      cf_enabled?: boolean
+      cf_domain?: string
+      cf_clean_ip?: string
+      hy2_up_mbps?: number
+      hy2_down_mbps?: number
+    }>('/api/v2/subscriptions/settings', {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),

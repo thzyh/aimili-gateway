@@ -30,6 +30,14 @@ const domain = ref('')
 const publicHost = ref('')
 const savingSub = ref(false)
 
+// Cloudflare CDN 优选 IP 加速与 Hysteria2 带宽调优
+const cfEnabled = ref(false)
+const cfDomain = ref('')
+const cfCleanIP = ref('')
+const hy2UpMbps = ref(100)
+const hy2DownMbps = ref(100)
+const savingAccel = ref(false)
+
 // 修改管理员密码
 const curPass = ref('')
 const newPass = ref('')
@@ -67,6 +75,11 @@ function syncFromState() {
   if (state.subInfo) {
     domain.value = state.subInfo.domain || ''
     publicHost.value = state.subInfo.public_host || ''
+    cfEnabled.value = Boolean(state.subInfo.cf_enabled)
+    cfDomain.value = state.subInfo.cf_domain || ''
+    cfCleanIP.value = state.subInfo.cf_clean_ip || ''
+    hy2UpMbps.value = state.subInfo.hy2_up_mbps || 100
+    hy2DownMbps.value = state.subInfo.hy2_down_mbps || 100
   }
 }
 
@@ -121,6 +134,34 @@ async function saveSubSettings(rotateToken = false) {
     pushNotice('error', err instanceof Error ? err.message : '保存订阅配置失败')
   } finally {
     savingSub.value = false
+  }
+}
+
+async function saveAccelSettings() {
+  if (cfEnabled.value && !cfDomain.value.trim()) {
+    pushNotice('error', '启用 Cloudflare CDN 加速时，请填写已开启橙云的域名')
+    return
+  }
+  savingAccel.value = true
+  try {
+    await v2Api.updateSubscriptionSettings({
+      cf_enabled: cfEnabled.value,
+      cf_domain: cfDomain.value.trim(),
+      cf_clean_ip: cfCleanIP.value.trim(),
+      hy2_up_mbps: hy2UpMbps.value,
+      hy2_down_mbps: hy2DownMbps.value,
+    })
+    state.subInfo = await v2Api.subscriptionInfo()
+    pushNotice(
+      'success',
+      cfEnabled.value
+        ? 'Cloudflare 优选 IP 与 Hysteria2 加速参数已生效，请更新客户端订阅获取「CF优选」节点'
+        : '加速参数已保存并即时生效',
+    )
+  } catch (err) {
+    pushNotice('error', err instanceof Error ? err.message : '保存加速配置失败')
+  } finally {
+    savingAccel.value = false
   }
 }
 
@@ -349,6 +390,83 @@ async function saveRecoveryPolicy() {
               @click="saveSubSettings(true)"
             >
               轮换订阅密钥
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <!-- 2.5. 高速加速：Cloudflare CDN 优选 IP（VLESS+WS 复用 443）与 Hysteria2 带宽调优 -->
+      <section class="hud-card p-5">
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <Server class="h-4 w-4 text-[#00FF9D]" />
+            <h2 class="text-sm font-semibold text-[#EAF6FF]">Cloudflare CDN 优选 IP 与 Hysteria2 提速</h2>
+          </div>
+          <label class="inline-flex cursor-pointer items-center gap-2 text-xs">
+            <input v-model="cfEnabled" type="checkbox" class="h-4 w-4 accent-[#00FF9D]" />
+            <span :class="cfEnabled ? 'font-medium text-[#00FF9D]' : 'text-[#8EA9C9]'">
+              {{ cfEnabled ? '已启用 CF 优选节点' : '启用 CF 优选 CDN 节点' }}
+            </span>
+          </label>
+        </div>
+
+        <p class="mb-4 rounded-lg border border-[#00F0FF]/15 bg-[#040814]/60 px-3 py-2 text-[11px] leading-relaxed text-[#8EA9C9]">
+          推荐在 Cloudflare 为 VPS IP 单独解析一个橙云子域名（例如 <code class="text-[#EAF6FF]">cdn.你的域名</code>，SSL 模式选「完全 / Full」），并在本地电脑用
+          <strong class="text-[#00F0FF]">CloudflareST</strong> 测出延迟最低的优选 IP 填入下方。开启后，订阅将自动为每条出口新增一条
+          <strong class="text-[#00FF9D]">VLESS+WS (CF优选)</strong> 高速节点（复用 443 端口、不冲突直连 REALITY / Hysteria2）。
+        </p>
+
+        <form class="grid grid-cols-1 gap-4 sm:grid-cols-2" @submit.prevent="saveAccelSettings">
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">Cloudflare 橙云域名（写入 SNI 与 Host）</span>
+            <input
+              v-model="cfDomain"
+              type="text"
+              placeholder="例如 cdn.zyhzyh.ccwu.cc"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">Cloudflare 优选 IP 或优选域名（留空则直连橙云域名）</span>
+            <input
+              v-model="cfCleanIP"
+              type="text"
+              placeholder="例如 104.16.x.x 或 优选域名"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">Hysteria2 上行目标带宽（Mbps，10～1000）</span>
+            <input
+              v-model.number="hy2UpMbps"
+              type="number"
+              min="10"
+              max="1000"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">Hysteria2 下行目标带宽（Mbps，10～1000）</span>
+            <input
+              v-model.number="hy2DownMbps"
+              type="number"
+              min="10"
+              max="1000"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+
+          <div class="sm:col-span-2">
+            <button
+              type="submit"
+              :disabled="savingAccel"
+              class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00FF9D]/45 bg-[#00FF9D]/15 px-4 text-xs font-semibold text-[#00FF9D] transition hover:bg-[#00FF9D]/25 disabled:opacity-50"
+            >
+              <Save class="h-3.5 w-3.5" />
+              {{ savingAccel ? '应用中…' : '保存加速配置并更新订阅' }}
             </button>
           </div>
         </form>

@@ -154,6 +154,8 @@ func main() {
 		SocksPass:          subCfg.SocksPass,
 		SocksPublicEnabled: subCfg.SocksPublicEnabled,
 		SocksAllowlist:     subCfg.SocksAllowlist,
+		Hy2UpMbps:          subCfg.Hy2UpMbps,
+		Hy2DownMbps:        subCfg.Hy2DownMbps,
 		CertMgr:            certMgr,
 	})
 	defer inboundEng.Close()

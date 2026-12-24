@@ -99,11 +99,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /sub/{token}", s.handleSubscriptionDownload)
+	s.mux.HandleFunc("GET /ws/{id}", s.handleWSProxy)
 
 	s.mux.HandleFunc("POST /api/v2/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/v2/auth/logout", s.requireAuth(s.handleLogout))
 	s.mux.HandleFunc("GET /api/v2/auth/me", s.requireAuth(s.handleMe))
 	s.mux.HandleFunc("POST /api/v2/auth/password", s.requireAuth(s.handleChangePassword))
+
+	s.mux.HandleFunc("GET /api/v2/nettest/ping", s.requireAuth(s.handleNettestPing))
+	s.mux.HandleFunc("GET /api/v2/nettest/down", s.requireAuth(s.handleNettestDown))
+	s.mux.HandleFunc("POST /api/v2/nettest/up", s.requireAuth(s.handleNettestUp))
 
 	s.mux.HandleFunc("GET /api/v2/overview", s.requireAuth(s.handleOverview))
 	s.mux.HandleFunc("GET /api/v2/events", s.requireAuth(s.handleSSE))
@@ -726,9 +731,14 @@ func (s *Server) handleSubscriptionInfo(w http.ResponseWriter, r *http.Request) 
 	nodes := subscription.BuildNodeDescriptors(slots, subCfg, snap, hasACME)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"public_host": subCfg.PublicHost,
-		"domain":      subCfg.Domain,
-		"has_acme":    hasACME,
+		"public_host":   subCfg.PublicHost,
+		"domain":        subCfg.Domain,
+		"has_acme":      hasACME,
+		"cf_enabled":    subCfg.CFEnabled,
+		"cf_domain":     subCfg.CFDomain,
+		"cf_clean_ip":   subCfg.CFCleanIP,
+		"hy2_up_mbps":   subCfg.Hy2UpMbps,
+		"hy2_down_mbps": subCfg.Hy2DownMbps,
 		"urls": map[string]string{
 			"v2ray":        baseURL + "?format=v2ray",
 			"clash":        baseURL + "?format=clash",
@@ -740,9 +750,14 @@ func (s *Server) handleSubscriptionInfo(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleSubscriptionSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		PublicHost  string `json:"public_host"`
-		Domain      string `json:"domain"`
-		RotateToken bool   `json:"rotate_token"`
+		PublicHost  *string `json:"public_host"`
+		Domain      *string `json:"domain"`
+		RotateToken bool    `json:"rotate_token"`
+		CFEnabled   *bool   `json:"cf_enabled"`
+		CFDomain    *string `json:"cf_domain"`
+		CFCleanIP   *string `json:"cf_clean_ip"`
+		Hy2UpMbps   *int    `json:"hy2_up_mbps"`
+		Hy2DownMbps *int    `json:"hy2_down_mbps"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式无效")
@@ -753,10 +768,30 @@ func (s *Server) handleSubscriptionSettings(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if req.PublicHost != "" {
-		cur.PublicHost = strings.TrimSpace(req.PublicHost)
+	if req.PublicHost != nil {
+		cur.PublicHost = strings.TrimSpace(*req.PublicHost)
 	}
-	cur.Domain = strings.TrimSpace(strings.ToLower(req.Domain))
+	if req.Domain != nil {
+		cur.Domain = strings.TrimSpace(strings.ToLower(*req.Domain))
+	}
+	if req.CFEnabled != nil {
+		cur.CFEnabled = *req.CFEnabled
+	}
+	if req.CFDomain != nil {
+		cur.CFDomain = strings.TrimSpace(strings.ToLower(*req.CFDomain))
+	}
+	if req.CFCleanIP != nil {
+		cur.CFCleanIP = strings.TrimSpace(*req.CFCleanIP)
+	}
+	hy2Changed := false
+	if req.Hy2UpMbps != nil && *req.Hy2UpMbps >= 10 && *req.Hy2UpMbps <= 1000 {
+		cur.Hy2UpMbps = *req.Hy2UpMbps
+		hy2Changed = true
+	}
+	if req.Hy2DownMbps != nil && *req.Hy2DownMbps >= 10 && *req.Hy2DownMbps <= 1000 {
+		cur.Hy2DownMbps = *req.Hy2DownMbps
+		hy2Changed = true
+	}
 	if req.RotateToken || cur.Token == "" {
 		tok, err := subscription.GenerateRandomHex(16)
 		if err != nil {
@@ -770,9 +805,17 @@ func (s *Server) handleSubscriptionSettings(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if hy2Changed && s.cfg.Inbound != nil {
+		s.cfg.Inbound.UpdateHy2Bandwidth(r.Context(), cur.Hy2UpMbps, cur.Hy2DownMbps)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"public_host": cur.PublicHost,
-		"domain":      cur.Domain,
+		"public_host":   cur.PublicHost,
+		"domain":        cur.Domain,
+		"cf_enabled":    cur.CFEnabled,
+		"cf_domain":     cur.CFDomain,
+		"cf_clean_ip":   cur.CFCleanIP,
+		"hy2_up_mbps":   cur.Hy2UpMbps,
+		"hy2_down_mbps": cur.Hy2DownMbps,
 	})
 }
 

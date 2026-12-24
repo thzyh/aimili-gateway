@@ -25,7 +25,7 @@ type V2InboundSlot struct {
 }
 
 // V2SubscriptionConfig persists gateway-native subscription token, host/domain, SOCKS5H settings,
-// and GitHub release updater settings.
+// Cloudflare CDN preferred-IP acceleration, Hysteria2 bandwidth tuning, and updater settings.
 type V2SubscriptionConfig struct {
 	Token              string
 	PublicHost         string
@@ -34,6 +34,11 @@ type V2SubscriptionConfig struct {
 	SocksPass          string
 	SocksPublicEnabled bool
 	SocksAllowlist     string
+	CFEnabled          bool
+	CFDomain           string
+	CFCleanIP          string
+	Hy2UpMbps          int
+	Hy2DownMbps        int
 	GitHubRepo         string
 	GitHubToken        string
 	UpdatedAt          time.Time
@@ -103,14 +108,18 @@ func (s *Store) ListV2InboundSlots(ctx context.Context) ([]V2InboundSlot, error)
 
 func (s *Store) GetV2SubscriptionConfig(ctx context.Context) (V2SubscriptionConfig, bool, error) {
 	var r V2SubscriptionConfig
-	var socksPub int
+	var socksPub, cfEnabled int
 	var ts string
 	err := s.db.QueryRowContext(ctx, `
 		SELECT token, public_host, domain, socks_user, socks_pass,
-		       socks_public_enabled, socks_allowlist, github_repo, github_token, updated_at
+		       socks_public_enabled, socks_allowlist,
+		       cf_enabled, cf_domain, cf_clean_ip, hy2_up_mbps, hy2_down_mbps,
+		       github_repo, github_token, updated_at
 		FROM v2_subscription_config WHERE id = 1
 	`).Scan(&r.Token, &r.PublicHost, &r.Domain, &r.SocksUser, &r.SocksPass,
-		&socksPub, &r.SocksAllowlist, &r.GitHubRepo, &r.GitHubToken, &ts)
+		&socksPub, &r.SocksAllowlist,
+		&cfEnabled, &r.CFDomain, &r.CFCleanIP, &r.Hy2UpMbps, &r.Hy2DownMbps,
+		&r.GitHubRepo, &r.GitHubToken, &ts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return V2SubscriptionConfig{}, false, nil
 	}
@@ -118,6 +127,13 @@ func (s *Store) GetV2SubscriptionConfig(ctx context.Context) (V2SubscriptionConf
 		return V2SubscriptionConfig{}, false, err
 	}
 	r.SocksPublicEnabled = socksPub != 0
+	r.CFEnabled = cfEnabled != 0
+	if r.Hy2UpMbps <= 0 {
+		r.Hy2UpMbps = 100
+	}
+	if r.Hy2DownMbps <= 0 {
+		r.Hy2DownMbps = 100
+	}
 	if r.GitHubRepo == "" {
 		r.GitHubRepo = "thzyh/aimili-gateway"
 	}
@@ -129,14 +145,22 @@ func (s *Store) SaveV2SubscriptionConfig(ctx context.Context, cfg V2Subscription
 	if cfg.UpdatedAt.IsZero() {
 		cfg.UpdatedAt = time.Now().UTC()
 	}
+	if cfg.Hy2UpMbps <= 0 {
+		cfg.Hy2UpMbps = 100
+	}
+	if cfg.Hy2DownMbps <= 0 {
+		cfg.Hy2DownMbps = 100
+	}
 	if cfg.GitHubRepo == "" {
 		cfg.GitHubRepo = "thzyh/aimili-gateway"
 	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO v2_subscription_config (
 			id, token, public_host, domain, socks_user, socks_pass,
-			socks_public_enabled, socks_allowlist, github_repo, github_token, updated_at
-		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			socks_public_enabled, socks_allowlist,
+			cf_enabled, cf_domain, cf_clean_ip, hy2_up_mbps, hy2_down_mbps,
+			github_repo, github_token, updated_at
+		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			token = excluded.token,
 			public_host = excluded.public_host,
@@ -145,11 +169,18 @@ func (s *Store) SaveV2SubscriptionConfig(ctx context.Context, cfg V2Subscription
 			socks_pass = excluded.socks_pass,
 			socks_public_enabled = excluded.socks_public_enabled,
 			socks_allowlist = excluded.socks_allowlist,
+			cf_enabled = excluded.cf_enabled,
+			cf_domain = excluded.cf_domain,
+			cf_clean_ip = excluded.cf_clean_ip,
+			hy2_up_mbps = excluded.hy2_up_mbps,
+			hy2_down_mbps = excluded.hy2_down_mbps,
 			github_repo = excluded.github_repo,
 			github_token = excluded.github_token,
 			updated_at = excluded.updated_at
 	`, cfg.Token, cfg.PublicHost, cfg.Domain, cfg.SocksUser, cfg.SocksPass,
-		boolToInt(cfg.SocksPublicEnabled), cfg.SocksAllowlist, cfg.GitHubRepo, cfg.GitHubToken,
+		boolToInt(cfg.SocksPublicEnabled), cfg.SocksAllowlist,
+		boolToInt(cfg.CFEnabled), cfg.CFDomain, cfg.CFCleanIP, cfg.Hy2UpMbps, cfg.Hy2DownMbps,
+		cfg.GitHubRepo, cfg.GitHubToken,
 		cfg.UpdatedAt.UTC().Format(time.RFC3339))
 	return err
 }
