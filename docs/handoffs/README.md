@@ -4,10 +4,11 @@
 
 ## 当前入口
 
-- `2026-09-05-current-state-handoff.md`：当前本地路径、Git、生产摘要、最新修复和未完成事项的权威入口。
+- `2026-12-24-v2-refactor-handoff.md`：当前本地仓库基线、`xjp` 512 MiB 实机内存诊断、生产保护红线、v2 完全重构调研结论、待决策点及新对话接续入口（正式架构方案见 [`docs/superpowers/specs/2026-12-24-v2-512mb-refactor-architecture.md`](../superpowers/specs/2026-12-24-v2-512mb-refactor-architecture.md)）。
 
 ## 历史交接
 
+- `2026-09-05-current-state-handoff.md`：v1 迭代阶段（2026-09 至 2026-11）的历史交接记录，保留备查，不再作为当前最新入口。
 - `2026-08-29-main-switch-protocol-modes-handoff.md`：主连接安全切换与每出口独立协议模式的历史交接；其后续实现已经完成，不再作为当前状态入口。
 
 ## 使用方法
