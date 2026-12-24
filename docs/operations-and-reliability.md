@@ -1,6 +1,8 @@
-# 运维、稳定性与高可靠架构说明
+# 运维、稳定性与高可靠架构说明（v1 基线）
 
-本文档说明 Aimili Gateway 在低配 VPS（512 MiB 内存起）上实现长期无人值守运行的核心机制、监控模型、24–72 小时稳定性长测方法以及新节点灰度部署与回滚清单。
+> **说明**：本文档记录当前 `main` 分支（v1 多进程形态）的稳定性与运维机制；v2（方案 A++，纯 Go 单二进制）架构与实机压测结论请直接查阅 [`docs/superpowers/specs/2026-12-24-v2-512mb-refactor-architecture.md`](./superpowers/specs/2026-12-24-v2-512mb-refactor-architecture.md)。
+
+本文档说明 Aimili Gateway v1 在低配 VPS（512 MiB 内存起）上实现长期无人值守运行的核心机制、监控模型、24–72 小时稳定性长测方法以及灰度部署与回滚清单。
 
 ## 一、核心稳定性与先建后拆（Make-Before-Break）
 
@@ -65,12 +67,12 @@ python3 scripts/soak-test.py --hours 24 --interval 60 --output ./soak-24h.jsonl
 - `http_error_samples == 0` 且无持续上升的 `fd_max` 或单调下降的 `memory_avail_mib`。
 - 模拟单出口进程终止、热备失效、手动替换后，固定公网端口不变、热备及时补齐、无孤儿 OpenVPN 进程或重复 `ip rule`。
 
-## 四、测试节点（如新 `ny1`）灰度部署与回滚清单
+## 四、测试节点灰度部署与回滚清单
 
-> **注意**：执行任何远程 VPS 部署前，必须先人工核对当前域名 DNS 解析与 `~/.ssh/config` 主机映射一致（避免误连已销毁旧 IP），并获得明确部署授权。
+> **注意**：执行任何远程 VPS 部署前，必须先人工核对当前域名 DNS 解析与 `~/.ssh/config` 主机映射一致（避免误连旧 IP），并获得明确部署授权。
 
 ### 部署前核对
-1. 核对目标主机 DNS 与 SSH 目标 IP 一致（例如确认 `ny1` 目标 IP 与当前活跃 VPS 一致）。
+1. 核对目标主机 DNS 与 SSH 目标 IP 一致（例如确认当前活跃验证主机 `xjp` 的公网 IP 与配置一致）。
 2. 在目标 VPS 备份：
    - `/var/lib/aimili-gateway/`（SQLite 数据库及配置）
    - `/opt/aimili-gateway/` 当前二进制与 Python 出口引擎目录
