@@ -21,14 +21,13 @@ import (
 )
 
 const (
-	defaultSoftEtherHub       = "VPNGATE"
-	defaultVPNGateUser        = "vpn"
-	defaultVPNGatePass        = "vpn"
-	defaultTraceTargetIP      = "1.1.1.1:80"
-	defaultTraceURL           = "http://1.1.1.1/cdn-cgi/trace"
-	defaultSpeedtestHost      = "speed.cloudflare.com"
+	defaultSoftEtherHub        = "VPNGATE"
+	defaultVPNGateUser         = "vpn"
+	defaultVPNGatePass         = "vpn"
+	defaultTraceURL            = "https://1.1.1.1/cdn-cgi/trace"
+	defaultSpeedtestHost       = "speed.cloudflare.com"
 	defaultSpeedtestFallbackIP = "104.16.132.229"
-	defaultSpeedtestBytes     = 1500000
+	defaultSpeedtestBytes      = 1500000
 )
 
 // GovpnOptions configures the dual-protocol userspace tunnel provider.
@@ -45,6 +44,7 @@ type GovpnOptions struct {
 	dialSoftEtherFn func(ctx context.Context, node CandidateNode) (Session, error)
 	dialOpenVPNFn   func(ctx context.Context, node CandidateNode) (Session, error)
 	speedtestIPFn   func() string
+	traceURL        string
 }
 
 // GovpnProvider dials VPN Gate nodes using SoftEther native TLS first, falling back to OpenVPN.
@@ -351,7 +351,7 @@ func (p *GovpnProvider) dialOpenVPN(ctx context.Context, node CandidateNode) (Se
 	}, nil
 }
 
-// VerifyExit issues an IP-literal HTTP probe strictly inside the tunnel (fail-closed, zero host DNS leak).
+// VerifyExit issues an IP-literal HTTPS probe strictly inside the tunnel (fail-closed, zero host DNS leak).
 func (p *GovpnProvider) VerifyExit(ctx context.Context, session Session) (ProbeResult, error) {
 	if session == nil {
 		return ProbeResult{}, errors.New("session is nil")
@@ -359,16 +359,21 @@ func (p *GovpnProvider) VerifyExit(ctx context.Context, session Session) (ProbeR
 	pctx, cancel := context.WithTimeout(ctx, p.opts.ProbeTimeout)
 	defer cancel()
 
+	traceURL := p.opts.traceURL
+	if traceURL == "" {
+		traceURL = defaultTraceURL
+	}
+
 	tr := &http.Transport{
 		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-			return session.DialContext(dctx, "tcp", defaultTraceTargetIP)
+			return session.DialContext(dctx, "tcp", addr)
 		},
 		DisableKeepAlives: true,
 	}
 	defer tr.CloseIdleConnections()
 
 	hc := &http.Client{Transport: tr, Timeout: p.opts.ProbeTimeout}
-	req, err := http.NewRequestWithContext(pctx, http.MethodGet, defaultTraceURL, nil)
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, traceURL, nil)
 	if err != nil {
 		return ProbeResult{}, err
 	}

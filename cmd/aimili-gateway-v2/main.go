@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -31,7 +32,7 @@ func main() {
 	httpAddr := flag.String("http-addr", ":80", "HTTP ACME challenge & redirect listen address (empty to disable)")
 	domain := flag.String("domain", "", "public domain for automatic ACME HTTPS + Hysteria2 cert")
 	publicHost := flag.String("public-host", "", "public IPv4/host for client subscriptions")
-	memLimitMiB := flag.Int64("mem-limit-mib", 200, "Go soft memory limit in MiB")
+	memLimitMiB := flag.Int64("mem-limit-mib", 95, "Go soft memory limit in MiB")
 	flag.Parse()
 
 	if *memLimitMiB > 0 {
@@ -149,10 +150,24 @@ func main() {
 
 	// Background pool refresh + 45m anti-aging & adaptive maintenance loop.
 	go func() {
-		if _, err := poolMgr.Refresh(ctx); err != nil {
+		t0 := time.Now()
+		list, err := poolMgr.Refresh(ctx)
+		if err != nil {
 			log.Printf("[WARN] initial pool refresh: %v", err)
+		} else {
+			log.Printf("[POOL] initial refresh ready: candidates=%d elapsed=%s", len(list), time.Since(t0).Round(time.Millisecond))
 		}
+		t1 := time.Now()
 		slotRouter.MaintainOnce(ctx)
+		snap := slotRouter.Snapshot()
+		activeCnt := 0
+		for _, sl := range snap.Slots {
+			if sl.Active != nil {
+				activeCnt++
+			}
+		}
+		log.Printf("[ROUTER] initial slots ready: active=%d/%d shared_standbys=%d elapsed=%s",
+			activeCnt, snap.ActiveSlotCount, len(snap.SharedStandbys), time.Since(t1).Round(time.Millisecond))
 
 		maintTicker := time.NewTicker(20 * time.Second)
 		refreshTicker := time.NewTicker(20 * time.Minute)
@@ -191,6 +206,7 @@ func main() {
 		Addr:              *httpsAddr,
 		Handler:           apiSrv,
 		TLSConfig:         certMgr.TLSConfig(),
+		ErrorLog:          log.New(io.Discard, "", 0),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -165,6 +167,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ok, err := auth.VerifyPassword(string(admin.PasswordHash), []byte(body.Password))
+	// Argon2id temporarily allocates 64 MiB; release it promptly on 512 MiB VPS.
+	go func() {
+		runtime.GC()
+		debug.FreeOSMemory()
+	}()
 	if err != nil || !ok {
 		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 		return

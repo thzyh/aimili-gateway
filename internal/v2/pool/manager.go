@@ -63,13 +63,13 @@ func NewManager(opts ManagerOptions) *Manager {
 		opts.Capacity = 72
 	}
 	if opts.L1ProbeTimeout <= 0 {
-		opts.L1ProbeTimeout = 1500 * time.Millisecond
+		opts.L1ProbeTimeout = 900 * time.Millisecond
 	}
 	if opts.L1Concurrency <= 0 {
-		opts.L1Concurrency = 12
+		opts.L1Concurrency = 16
 	}
 	if opts.L2MaxVerify <= 0 {
-		opts.L2MaxVerify = 6
+		opts.L2MaxVerify = 4
 	}
 	if opts.NowFunc == nil {
 		opts.NowFunc = func() time.Time { return time.Now().UTC() }
@@ -213,18 +213,17 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 	}
 	m.mu.RUnlock()
 
-	l0Ranked := TrimAndRankCandidates(l0List, m.opts.Capacity*2)
-
-	// === L1: Lightweight TCP port & RTT probe (zero gVisor stack created) ===
-	l1Survived := m.runL1Probe(ctx, l0Ranked)
-
-	// === L2: Bounded, memory-guarded live tunnel verification on Top candidates ===
-	if m.opts.Provider != nil && m.opts.MemoryGuard.AllowLowPriority() == nil {
-		m.runL2Verify(ctx, l1Survived, now)
+	l1Cap := m.opts.Capacity
+	if l1Cap > 48 {
+		l1Cap = 48
 	}
+	l0Ranked := TrimAndRankCandidates(l0List, l1Cap)
 
+	// === L1: Lightweight TCP port & RTT probe (zero gVisor stack created, ~2-4s total) ===
+	l1Survived := m.runL1Probe(ctx, l0Ranked)
 	finalList := TrimAndRankCandidates(l1Survived, m.opts.Capacity)
 
+	// Publish L1-verified candidates immediately so SlotRouter brings up active exits within seconds.
 	m.mu.Lock()
 	m.candidates = finalList
 	if src != "" {
@@ -232,6 +231,17 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 	}
 	m.lastSyncAt = now
 	m.mu.Unlock()
+
+	// === L2: Bounded, memory-guarded live tunnel verification on Top candidates (capped attempts) ===
+	if m.opts.Provider != nil && m.opts.MemoryGuard.AllowLowPriority() == nil {
+		updated := append([]CandidateEntry(nil), finalList...)
+		m.runL2Verify(ctx, updated, now)
+		finalList = TrimAndRankCandidates(updated, m.opts.Capacity)
+		m.mu.Lock()
+		m.candidates = finalList
+		m.mu.Unlock()
+	}
+
 	return finalList, nil
 }
 
@@ -288,17 +298,44 @@ func (m *Manager) runL1Probe(ctx context.Context, list []CandidateEntry) []Candi
 
 func (m *Manager) defaultL1Probe(ctx context.Context, node tunnel.CandidateNode) (int, time.Duration, bool) {
 	ports := tunnel.SoftEtherCandidatePorts(node)
+	// Probe at most the top 2 highest-probability TCP ports concurrently to keep L1 under ~1s/node.
+	if len(ports) > 2 {
+		ports = ports[:2]
+	}
+	if len(ports) == 0 {
+		return 0, 0, false
+	}
+	type res struct {
+		port int
+		rtt  time.Duration
+		ok   bool
+	}
+	ch := make(chan res, len(ports))
+	pctx, cancel := context.WithTimeout(ctx, m.opts.L1ProbeTimeout+100*time.Millisecond)
+	defer cancel()
 	for _, port := range ports {
-		if ctx.Err() != nil {
+		go func(tp int) {
+			d := net.Dialer{Timeout: m.opts.L1ProbeTimeout}
+			start := time.Now()
+			c, err := d.DialContext(pctx, "tcp", net.JoinHostPort(node.IP, strconv.Itoa(tp)))
+			if err == nil {
+				rtt := time.Since(start)
+				_ = c.Close()
+				ch <- res{port: tp, rtt: rtt, ok: true}
+				return
+			}
+			ch <- res{ok: false}
+		}(port)
+	}
+	for i := 0; i < len(ports); i++ {
+		select {
+		case r := <-ch:
+			if r.ok {
+				cancel()
+				return r.port, r.rtt, true
+			}
+		case <-pctx.Done():
 			return 0, 0, false
-		}
-		d := net.Dialer{Timeout: m.opts.L1ProbeTimeout}
-		start := time.Now()
-		c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(node.IP, strconv.Itoa(port)))
-		if err == nil {
-			rtt := time.Since(start)
-			_ = c.Close()
-			return port, rtt, true
 		}
 	}
 	return 0, 0, false
@@ -306,8 +343,13 @@ func (m *Manager) defaultL1Probe(ctx context.Context, node tunnel.CandidateNode)
 
 func (m *Manager) runL2Verify(ctx context.Context, list []CandidateEntry, now time.Time) {
 	verified := 0
+	attempts := 0
+	maxAttempts := m.opts.L2MaxVerify * 2
+	if maxAttempts < 6 {
+		maxAttempts = 6
+	}
 	for i := range list {
-		if ctx.Err() != nil || verified >= m.opts.L2MaxVerify {
+		if ctx.Err() != nil || verified >= m.opts.L2MaxVerify || attempts >= maxAttempts {
 			return
 		}
 		if list[i].InCooldown {
@@ -316,17 +358,16 @@ func (m *Manager) runL2Verify(ctx context.Context, list []CandidateEntry, now ti
 		if err := m.opts.MemoryGuard.AllowLowPriority(); err != nil {
 			return
 		}
-		release, err := m.opts.Limiter.AcquireDial(ctx, true)
-		if err != nil {
+		if m.opts.Limiter != nil && m.opts.Limiter.ActiveFlows() >= 16 {
 			return
 		}
-		dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		attempts++
+		dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		sess, derr := m.opts.Provider.Dial(dialCtx, list[i].ToTunnelCandidate())
 		if derr == nil {
 			probe, perr := m.opts.Provider.VerifyExit(dialCtx, sess)
 			_ = sess.Close()
 			cancel()
-			release()
 			if perr == nil {
 				list[i].L2Verified = true
 				list[i].L2TTFBMs = probe.TTFB.Milliseconds()
@@ -341,7 +382,6 @@ func (m *Manager) runL2Verify(ctx context.Context, list []CandidateEntry, now ti
 			continue
 		}
 		cancel()
-		release()
 		m.recordProbeOutcome(ctx, list[i], false, 0, derr.Error(), now)
 	}
 }

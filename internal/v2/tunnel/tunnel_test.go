@@ -118,7 +118,7 @@ func TestVerifyExitFailClosedThroughTunnel(t *testing.T) {
 	srvAddr := strings.TrimPrefix(srv.URL, "http://")
 	sess := &stubSession{
 		dialFn: func(ctx context.Context, network, address string) (net.Conn, error) {
-			if address != defaultTraceTargetIP {
+			if address != "1.1.1.1:80" {
 				return nil, errors.New("unexpected probe target: " + address)
 			}
 			var d net.Dialer
@@ -126,7 +126,10 @@ func TestVerifyExitFailClosedThroughTunnel(t *testing.T) {
 		},
 	}
 
-	provider := NewGovpnProvider(GovpnOptions{ProbeTimeout: 3 * time.Second})
+	provider := NewGovpnProvider(GovpnOptions{
+		ProbeTimeout: 3 * time.Second,
+		traceURL:     "http://1.1.1.1/cdn-cgi/trace",
+	})
 	res, err := provider.VerifyExit(context.Background(), sess)
 	if err != nil {
 		t.Fatalf("VerifyExit failed: %v", err)
