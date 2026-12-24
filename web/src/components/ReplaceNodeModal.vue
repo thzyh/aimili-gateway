@@ -99,7 +99,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
         <div>
           <h3 class="text-sm font-semibold text-[#EAF6FF]">{{ modalTitle }}</h3>
           <p class="mt-0.5 text-xs text-[#8EA9C9]">
-            可先点击任意候选节点的「测速」核实下载/上传速度，再先建后拆无感替换（失败自动保留原隧道）
+            可先点击「测速」核实服务端出口段（VPS→住宅出口）速率，再先建后拆无感替换（失败自动保留原隧道）
           </p>
         </div>
         <div class="flex items-center gap-2">

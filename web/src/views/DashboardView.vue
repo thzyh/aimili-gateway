@@ -161,11 +161,11 @@ async function handleModalSelect(nodeId?: string, country?: string) {
 async function handleSharedStandbySpeedtest(nodeId: string) {
   if (testingSharedIds[nodeId]) return
   testingSharedIds[nodeId] = true
-  pushNotice('info', `正在对共享热备节点 ${nodeId} 执行双向下载/上传测速…`)
+  pushNotice('info', `正在对共享热备 ${nodeId} 执行服务端出口段测速（VPS→住宅出口）…`)
   try {
     const res = await v2Api.speedtestSharedStandby(nodeId)
     state.sharedStandbySpeedtests[nodeId] = res
-    pushNotice('success', `共享热备 ${nodeId} 测速完成：${formatSpeedDetail(res)}`)
+    pushNotice('success', `共享热备 ${nodeId} 出口段测速：${formatSpeedDetail(res)}`)
   } catch (err) {
     pushNotice('error', err instanceof Error ? err.message : '共享热备测速失败')
   } finally {
@@ -248,11 +248,11 @@ async function handleSlotShowQr(slotId: string) {
 }
 
 async function handleSlotSpeedtest(slotId: string) {
-  pushNotice('info', `正在对 ${slotDisplayLabel(slotId)} 执行双向下载/上传测速…`)
+  pushNotice('info', `正在对 ${slotDisplayLabel(slotId)} 现役隧道执行出口段测速（VPS→住宅出口）…`)
   try {
     const res = await v2Api.speedtestSlot(slotId)
     state.slotSpeedtests[slotId] = res
-    pushNotice('success', `${slotDisplayLabel(slotId)} 测速完成：${formatSpeedDetail(res)}`)
+    pushNotice('success', `${slotDisplayLabel(slotId)} 出口段测速（VPS→住宅）：${formatSpeedDetail(res)}`)
   } catch (err) {
     pushNotice('error', err instanceof Error ? err.message : '测速失败')
   }
@@ -364,11 +364,11 @@ async function handleClearCooldown(nodeId = '') {
 async function handleCandidateSpeedtest(nodeId: string) {
   if (testingCandidateIds[nodeId]) return
   testingCandidateIds[nodeId] = true
-  pushNotice('info', `正在为候选节点 ${nodeId} 拉起临时隧道执行双向测速…`)
+  pushNotice('info', `正在为候选节点 ${nodeId} 执行出口段测速（VPS→住宅出口）…`)
   try {
     const res = await v2Api.speedtestCandidate(nodeId)
     state.candidateSpeedtests[nodeId] = res
-    pushNotice('success', `节点 ${nodeId} 测速完成：${formatSpeedDetail(res)}（临时隧道已回收）`)
+    pushNotice('success', `节点 ${nodeId} 出口段测速：${formatSpeedDetail(res)}（临时隧道已回收）`)
   } catch (err) {
     pushNotice('error', err instanceof Error ? err.message : '单节点测速失败')
   } finally {

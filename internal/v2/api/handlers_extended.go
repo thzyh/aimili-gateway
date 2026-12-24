@@ -48,29 +48,9 @@ func buildSpeedtestRecord(res tunnel.SpeedtestResult) SpeedtestRecord {
 }
 
 func (s *Server) runSlotSpeedtest(ctx context.Context, slotID string) (SpeedtestRecord, error) {
-	snap := s.cfg.Router.Snapshot()
-	var target *router.TunnelSnapshot
-	for _, sl := range snap.Slots {
-		if sl.SlotID == slotID && sl.Active != nil {
-			target = sl.Active
-			break
-		}
-	}
-	if target == nil {
-		return SpeedtestRecord{}, fmt.Errorf("该出口当前离线")
-	}
-	cand, err := s.resolveCandidate(ctx, target.NodeID, target.Country)
+	res, err := s.cfg.Router.SpeedtestSlot(ctx, slotID)
 	if err != nil {
-		cand = tunnel.CandidateNode{ID: target.NodeID, IP: target.IP, Country: target.Country, SEPort: target.RemotePort}
-	}
-	sess, err := s.cfg.Provider.Dial(ctx, cand)
-	if err != nil {
-		return SpeedtestRecord{}, fmt.Errorf("测速连接失败: %w", err)
-	}
-	defer sess.Close()
-	res, err := s.cfg.Provider.Speedtest(ctx, sess, 1500000)
-	if err != nil {
-		return SpeedtestRecord{}, fmt.Errorf("下载测速失败: %w", err)
+		return SpeedtestRecord{}, fmt.Errorf("现役出口测速失败: %w", err)
 	}
 	rec := buildSpeedtestRecord(res)
 	s.speedMu.Lock()

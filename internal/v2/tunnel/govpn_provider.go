@@ -27,7 +27,7 @@ const (
 	defaultTraceURL            = "https://1.1.1.1/cdn-cgi/trace"
 	defaultSpeedtestHost       = "speed.cloudflare.com"
 	defaultSpeedtestFallbackIP = "104.16.132.229"
-	defaultSpeedtestBytes      = 1500000
+	defaultSpeedtestBytes      = 2500000
 )
 
 // GovpnOptions configures the dual-protocol userspace tunnel provider.

@@ -32,6 +32,7 @@ type liveTunnel struct {
 	ttfb          time.Duration
 	establishedAt time.Time
 	lastCheckedAt time.Time
+	dnsCache      *tunnelDNSCache
 
 	activeConns atomic.Int64
 	draining    atomic.Bool
@@ -55,6 +56,7 @@ func newLiveTunnel(gen uint64, node tunnel.CandidateNode, sess tunnel.Session, p
 		ttfb:          probe.TTFB,
 		establishedAt: now,
 		lastCheckedAt: probe.CheckedAt,
+		dnsCache:      newTunnelDNSCache(),
 		drainedCh:     make(chan struct{}),
 	}
 }
@@ -246,7 +248,9 @@ func (r *SlotRouter) RouteDialContext(ctx context.Context, slotID, network, addr
 		return nil, fmt.Errorf("%w: %s", ErrSlotUnavailable, slotID)
 	}
 	releaseFlow := r.opts.Limiter.TrackFlow()
-	conn, err := lt.session.DialContext(ctx, network, address)
+	net4 := forceIPv4Network(network)
+	resolvedAddr := resolveAddressThroughTunnel(ctx, lt, address, r.now())
+	conn, err := lt.session.DialContext(ctx, net4, resolvedAddr)
 	if err != nil {
 		lt.releaseConn()
 		releaseFlow()
@@ -268,7 +272,7 @@ func (r *SlotRouter) RouteListenPacket(ctx context.Context, slotID string) (net.
 		return nil, fmt.Errorf("%w: %s", ErrSlotUnavailable, slotID)
 	}
 	releaseFlow := r.opts.Limiter.TrackFlow()
-	pc, err := lt.session.ListenPacket("udp", "")
+	pc, err := lt.session.ListenPacket("udp4", "")
 	if err != nil {
 		lt.releaseConn()
 		releaseFlow()
@@ -949,6 +953,35 @@ func (r *SlotRouter) ReplaceSharedStandby(ctx context.Context, targetNodeID stri
 
 	r.retireTunnel(oldLT)
 	return newLT.snapshot(r.now()), nil
+}
+
+// SpeedtestSlot runs a live download+upload speedtest directly over the slot's active tunnel
+// (no extra re-dialing, reflecting the real throughput of the running tunnel).
+func (r *SlotRouter) SpeedtestSlot(ctx context.Context, slotID string) (tunnel.SpeedtestResult, error) {
+	r.mu.RLock()
+	slot, ok := r.slots[slotID]
+	r.mu.RUnlock()
+	if !ok {
+		return tunnel.SpeedtestResult{}, fmt.Errorf("%w: %s", ErrSlotNotFound, slotID)
+	}
+	active := slot.active.Load()
+	if active == nil {
+		return tunnel.SpeedtestResult{}, fmt.Errorf("%w: %s", ErrSlotUnavailable, slotID)
+	}
+	res, err := r.provider.Speedtest(ctx, active.session, 2500000)
+	if err != nil {
+		return tunnel.SpeedtestResult{}, err
+	}
+	slot.mu.Lock()
+	active.exitIP = res.ExitIP
+	active.ttfb = res.TTFB
+	active.lastCheckedAt = res.CheckedAt
+	slot.health = HealthHealthy
+	slot.consecFailures = 0
+	slot.lastError = ""
+	slot.lastCheckAt = r.now()
+	slot.mu.Unlock()
+	return res, nil
 }
 
 // SpeedtestSharedStandby runs a live download+upload speedtest over a specific shared standby tunnel.

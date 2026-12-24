@@ -237,14 +237,15 @@ function onCountryChange(evt: Event) {
         </div>
       </div>
 
-      <!-- 测速结果内联条（显示下载 + 上传 + 首包 + 评级，支持手动关闭 × 且刷新不复现） -->
+      <!-- 测速结果内联条（服务端出口段：VPS → 住宅出口，不含本地跨境段） -->
       <div
         v-if="speedtest && showSpeedtest"
+        title="服务端出口段测速（VPS → 住宅出口），实际体验还取决于本地宽带到 VPS 的跨境质量"
         class="mb-3 flex items-center justify-between gap-2 rounded-lg border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2.5 py-1.5 text-[11px] text-[#00FF9D]"
       >
         <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
           <span class="rounded bg-[#00FF9D]/20 px-1.5 py-0.5 text-[10px] font-semibold">
-            {{ speedtest.diagnosis || '测速' }}
+            出口段 · {{ speedtest.diagnosis || '测速' }}
           </span>
           <span class="tabular-nums font-semibold">↓ {{ formatMbps(speedtest.download_mbps) }}</span>
           <span class="tabular-nums font-medium text-[#00F0FF]">
