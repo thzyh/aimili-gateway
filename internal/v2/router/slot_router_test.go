@@ -326,3 +326,75 @@ func TestStandbyModeSwitchAndChurnZeroGoroutineLeak(t *testing.T) {
 		t.Fatalf("possible goroutine leak after 100 replacements: before=%d after=%d", baseGR, afterGR)
 	}
 }
+
+func TestSameNodeSelfHealStandbyHealthCheckAndStrictDesiredCountry(t *testing.T) {
+	prov := newFakeProvider()
+	sup := &fakeSupplier{nodes: []tunnel.CandidateNode{
+		{ID: "jp-1", IP: "10.9.0.1", Country: "JP"},
+		{ID: "jp-2", IP: "10.9.0.2", Country: "JP"},
+		{ID: "kr-1", IP: "10.9.0.3", Country: "KR"},
+	}}
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 24, 16, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	r := NewSlotRouter(prov, Options{
+		DefaultSlotCount:  1,
+		StandbyMode:       StandbyModeShared,
+		SharedStandbySize: 1,
+		HealthyInterval:   90 * time.Second,
+		DegradedInterval:  20 * time.Second,
+		FailThreshold:     2,
+		Supplier:          sup,
+		NowFunc:           nowFn,
+	})
+	defer r.Close()
+
+	_ = r.SetSlotDesiredCountry("slot-1", "JP")
+	if _, err := r.ReplaceSlot(context.Background(), "slot-1", sup.nodes[0]); err != nil {
+		t.Fatal(err)
+	}
+	// MaintainOnce must pre-warm a JP standby (matching slot-1's locked JP country) rather than KR.
+	r.MaintainOnce(context.Background())
+	snap := r.Snapshot()
+	if len(snap.SharedStandbys) != 1 || snap.SharedStandbys[0].Country != "JP" {
+		t.Fatalf("expected shared standby to pre-warm locked country JP, got %+v", snap.SharedStandbys)
+	}
+
+	// 1) Simulate transient timeout on jp-1's active session while jp-1 node itself can still be re-dialed:
+	//    slot-1 must self-heal onto a fresh session of jp-1 WITHOUT changing the user's IP!
+	oldSess := prov.sessions["jp-1"][len(prov.sessions["jp-1"])-1]
+	timeoutErr := errors.New("context deadline exceeded")
+	oldSess.probeErr.Store(&timeoutErr)
+	genBefore := snap.Slots[0].Active.Generation
+
+	clockMu.Lock()
+	curTime = curTime.Add(95 * time.Second)
+	clockMu.Unlock()
+	r.MaintainOnce(context.Background()) // 1st failure -> degraded
+
+	clockMu.Lock()
+	curTime = curTime.Add(25 * time.Second)
+	clockMu.Unlock()
+	r.MaintainOnce(context.Background()) // 2nd failure -> same-node self-heal!
+
+	snap = r.Snapshot()
+	if snap.Slots[0].Active == nil || snap.Slots[0].Active.NodeID != "jp-1" || snap.Slots[0].Active.Generation <= genBefore {
+		t.Fatalf("expected same-node Make-Before-Break self-heal preserving jp-1 IP, got %+v (old gen=%d)", snap.Slots[0].Active, genBefore)
+	}
+
+	// 2) Simulate the shared standby (jp-2) silently dying while idle -> MaintainOnce must evict and replace it!
+	deadSB := prov.sessions["jp-2"][len(prov.sessions["jp-2"])-1]
+	deadSB.probeErr.Store(&timeoutErr)
+	clockMu.Lock()
+	curTime = curTime.Add(95 * time.Second)
+	clockMu.Unlock()
+	r.MaintainOnce(context.Background())
+	if !deadSB.closed.Load() {
+		t.Fatal("expected MaintainOnce to detect and close dead zombie shared standby proactively")
+	}
+}

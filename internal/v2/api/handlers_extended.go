@@ -50,7 +50,7 @@ func buildSpeedtestRecord(res tunnel.SpeedtestResult) SpeedtestRecord {
 func (s *Server) runSlotSpeedtest(ctx context.Context, slotID string) (SpeedtestRecord, error) {
 	res, err := s.cfg.Router.SpeedtestSlot(ctx, slotID)
 	if err != nil {
-		return SpeedtestRecord{}, fmt.Errorf("现役出口测速失败: %w", err)
+		return SpeedtestRecord{}, fmt.Errorf("现役出口测速失败：%s", humanizeTunnelError(err))
 	}
 	rec := buildSpeedtestRecord(res)
 	s.speedMu.Lock()
@@ -143,7 +143,7 @@ func (s *Server) handleSlotCheck(w http.ResponseWriter, r *http.Request) {
 	slotID := r.PathValue("id")
 	snap, err := s.cfg.Router.CheckSlot(r.Context(), slotID)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "连通性检测失败: "+err.Error())
+		writeErr(w, http.StatusBadGateway, "连通性检测失败："+humanizeTunnelError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
@@ -153,7 +153,7 @@ func (s *Server) handleSlotForceRefresh(w http.ResponseWriter, r *http.Request) 
 	slotID := r.PathValue("id")
 	snap, err := s.cfg.Router.ForceRefreshSlot(r.Context(), slotID)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "主动防老化刷新失败: "+err.Error())
+		writeErr(w, http.StatusBadGateway, "主动防老化刷新失败："+humanizeTunnelError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
@@ -257,12 +257,12 @@ func (s *Server) handleStandbyAssign(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	cand, err := s.resolveCandidate(r.Context(), req.NodeID, req.Country)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "未找到可用候选节点: "+err.Error())
+		writeErr(w, http.StatusBadRequest, "未找到可用候选节点："+humanizeTunnelError(err))
 		return
 	}
 	snap, err := s.cfg.Router.SetDedicatedStandby(r.Context(), slotID, cand)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "设置专属热备失败: "+err.Error())
+		writeErr(w, http.StatusBadGateway, "设置专属热备失败："+humanizeTunnelError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
@@ -272,7 +272,7 @@ func (s *Server) handleStandbySpeedtest(w http.ResponseWriter, r *http.Request) 
 	slotID := r.PathValue("id")
 	res, err := s.cfg.Router.SpeedtestDedicatedStandby(r.Context(), slotID)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "专属热备测速失败: "+err.Error())
+		writeErr(w, http.StatusBadGateway, "专属热备测速失败："+humanizeTunnelError(err))
 		return
 	}
 	rec := buildSpeedtestRecord(res)
@@ -286,7 +286,7 @@ func (s *Server) handleStandbyRetry(w http.ResponseWriter, r *http.Request) {
 	slotID := r.PathValue("id")
 	snap, err := s.cfg.Router.RetryDedicatedStandby(r.Context(), slotID)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "重补专属热备失败: "+err.Error())
+		writeErr(w, http.StatusBadGateway, "重补专属热备失败："+humanizeTunnelError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
@@ -301,12 +301,12 @@ func (s *Server) handleSharedStandbyReplace(w http.ResponseWriter, r *http.Reque
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	cand, err := s.resolveCandidate(r.Context(), req.NodeID, req.Country)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "未找到可用候选节点: "+err.Error())
+		writeErr(w, http.StatusBadRequest, "未找到可用候选节点："+humanizeTunnelError(err))
 		return
 	}
 	snap, err := s.cfg.Router.ReplaceSharedStandby(r.Context(), targetNodeID, cand)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "替换共享热备失败（原热备已保留）: "+err.Error())
+		writeErr(w, http.StatusBadGateway, "替换共享热备失败（原热备已保留）："+humanizeTunnelError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
@@ -316,7 +316,7 @@ func (s *Server) handleSharedStandbySpeedtest(w http.ResponseWriter, r *http.Req
 	nodeID := r.PathValue("id")
 	res, err := s.cfg.Router.SpeedtestSharedStandby(r.Context(), nodeID)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "共享热备测速失败: "+err.Error())
+		writeErr(w, http.StatusBadGateway, "共享热备测速失败："+humanizeTunnelError(err))
 		return
 	}
 	rec := buildSpeedtestRecord(res)

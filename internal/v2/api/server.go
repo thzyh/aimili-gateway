@@ -470,12 +470,12 @@ func (s *Server) handleSlotReplace(w http.ResponseWriter, r *http.Request) {
 
 	cand, err := s.resolveCandidate(r.Context(), req.NodeID, req.Country)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "未找到可用候选节点: "+err.Error())
+		writeErr(w, http.StatusBadRequest, "未找到可用候选节点："+humanizeTunnelError(err))
 		return
 	}
 	snap, err := s.cfg.Router.ReplaceSlot(r.Context(), slotID, cand)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "替换节点失败（原健康出口已保留）: "+err.Error())
+		writeErr(w, http.StatusBadGateway, "替换节点失败（原健康出口已保留）："+humanizeTunnelError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
@@ -485,7 +485,7 @@ func (s *Server) handleSlotSwap(w http.ResponseWriter, r *http.Request) {
 	slotID := r.PathValue("id")
 	snap, err := s.cfg.Router.SwapWithStandby(slotID)
 	if err != nil {
-		writeErr(w, http.StatusConflict, "热备互换失败: "+err.Error())
+		writeErr(w, http.StatusConflict, "热备互换失败："+humanizeTunnelError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
@@ -695,13 +695,13 @@ func (s *Server) handleCandidateSpeedtest(w http.ResponseWriter, r *http.Request
 	}
 	sess, err := s.cfg.Provider.Dial(r.Context(), cand)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "临时隧道拨号失败: "+err.Error())
+		writeErr(w, http.StatusBadGateway, "临时隧道拨号失败："+humanizeTunnelError(err))
 		return
 	}
 	defer sess.Close()
 	res, err := s.cfg.Provider.Speedtest(r.Context(), sess, 1500000)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "单节点测速失败: "+err.Error())
+		writeErr(w, http.StatusBadGateway, "单节点测速失败："+humanizeTunnelError(err))
 		return
 	}
 	rec := buildSpeedtestRecord(res)

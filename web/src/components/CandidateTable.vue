@@ -331,6 +331,7 @@ function cooldownRemaining(until?: string | null): string {
             v-for="node in filtered"
             :key="node.node_id"
             class="transition-colors hover:bg-[#00F0FF]/[0.05]"
+            :class="{ 'opacity-60': node.in_cooldown }"
           >
             <td class="px-4 py-2.5">
               <button

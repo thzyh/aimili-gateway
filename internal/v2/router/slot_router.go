@@ -55,7 +55,7 @@ func newLiveTunnel(gen uint64, node tunnel.CandidateNode, sess tunnel.Session, p
 		exitIP:        probe.ExitIP,
 		ttfb:          probe.TTFB,
 		establishedAt: now,
-		lastCheckedAt: probe.CheckedAt,
+		lastCheckedAt: now,
 		dnsCache:      newTunnelDNSCache(),
 		drainedCh:     make(chan struct{}),
 	}
@@ -152,17 +152,18 @@ func (c *trackedConn) Close() error {
 }
 
 type exitSlot struct {
-	id             string
-	mu             sync.Mutex
-	desiredCountry string
-	active         atomic.Pointer[liveTunnel]
-	standby        atomic.Pointer[liveTunnel]
-	health         SlotHealthState
-	consecFailures int
-	lastError      string
-	lastCheckAt    time.Time
-	txBytes        atomic.Int64
-	rxBytes        atomic.Int64
+	id               string
+	mu               sync.Mutex
+	desiredCountry   string
+	active           atomic.Pointer[liveTunnel]
+	standby          atomic.Pointer[liveTunnel]
+	health           SlotHealthState
+	consecFailures   int
+	lastError        string
+	lastCheckAt      time.Time
+	lastTrafficBytes int64
+	txBytes          atomic.Int64
+	rxBytes          atomic.Int64
 }
 
 // SlotRouter manages active exit slots, hot-standby pools, atomic pointer swaps,
@@ -462,7 +463,7 @@ func (r *SlotRouter) SwapWithStandby(slotID string) (TunnelSnapshot, error) {
 	}
 
 	// Fallback to shared standby pool.
-	promoted := r.popSharedStandby(slot.desiredCountry)
+	promoted := r.popSharedStandby(slot.desiredCountry, false)
 	if promoted == nil {
 		return TunnelSnapshot{}, ErrNoStandbyAvailable
 	}
@@ -475,13 +476,13 @@ func (r *SlotRouter) SwapWithStandby(slotID string) (TunnelSnapshot, error) {
 	return promoted.snapshot(r.now()), nil
 }
 
-func (r *SlotRouter) popSharedStandby(preferredCountry string) *liveTunnel {
+func (r *SlotRouter) popSharedStandby(preferredCountry string, strictCountry bool) *liveTunnel {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.sharedStandbys) == 0 {
 		return nil
 	}
-	pickIdx := 0
+	pickIdx := -1
 	if preferredCountry != "" {
 		for i, st := range r.sharedStandbys {
 			if strings.EqualFold(st.node.Country, preferredCountry) {
@@ -489,10 +490,60 @@ func (r *SlotRouter) popSharedStandby(preferredCountry string) *liveTunnel {
 				break
 			}
 		}
+		if pickIdx < 0 && strictCountry {
+			return nil
+		}
+	}
+	if pickIdx < 0 {
+		pickIdx = 0
 	}
 	picked := r.sharedStandbys[pickIdx]
 	r.sharedStandbys = append(r.sharedStandbys[:pickIdx], r.sharedStandbys[pickIdx+1:]...)
 	return picked
+}
+
+// promoteStrictCountryStandby promotes a ready standby ONLY if it matches the slot's locked desired_country
+// (or any standby when desired_country is empty), preventing failover from overwriting a JP-locked slot with KR.
+func (r *SlotRouter) promoteStrictCountryStandby(slotID, desiredCountry string) (TunnelSnapshot, error) {
+	r.mu.RLock()
+	slot, ok := r.slots[slotID]
+	mode := r.standbyMode
+	r.mu.RUnlock()
+	if !ok {
+		return TunnelSnapshot{}, fmt.Errorf("%w: %s", ErrSlotNotFound, slotID)
+	}
+
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+
+	if st := slot.standby.Load(); st != nil {
+		if desiredCountry == "" || strings.EqualFold(st.node.Country, desiredCountry) {
+			oldActive := slot.active.Swap(st)
+			if mode == StandbyModeDedicated && oldActive != nil && slot.health == HealthHealthy {
+				slot.standby.Store(oldActive)
+			} else {
+				slot.standby.Store(nil)
+				r.retireTunnel(oldActive)
+			}
+			slot.health = HealthHealthy
+			slot.consecFailures = 0
+			slot.lastError = ""
+			slot.lastCheckAt = r.now()
+			return st.snapshot(r.now()), nil
+		}
+	}
+
+	promoted := r.popSharedStandby(desiredCountry, desiredCountry != "")
+	if promoted == nil {
+		return TunnelSnapshot{}, ErrNoStandbyAvailable
+	}
+	oldActive := slot.active.Swap(promoted)
+	slot.health = HealthHealthy
+	slot.consecFailures = 0
+	slot.lastError = ""
+	slot.lastCheckAt = r.now()
+	r.retireTunnel(oldActive)
+	return promoted.snapshot(r.now()), nil
 }
 
 // SetStandbyMode switches between shared hot-standby pool and 1:1 dedicated standby mode live,
@@ -703,18 +754,21 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 
 	active := slot.active.Load()
 	if active == nil {
-		// Try instant standby promotion first, then supplier dial.
-		if _, err := r.SwapWithStandby(slotID); err == nil {
+		slot.mu.Lock()
+		desired := slot.desiredCountry
+		slot.mu.Unlock()
+		// Try instant matching-country standby promotion first, then supplier dial.
+		if _, err := r.promoteStrictCountryStandby(slotID, desired); err == nil {
 			return
 		}
 		if r.opts.Supplier != nil {
-			slot.mu.Lock()
-			desired := slot.desiredCountry
-			slot.mu.Unlock()
 			if cand, err := r.opts.Supplier.PickCandidate(ctx, desired, r.UsedNodeIDs()); err == nil {
 				_, _ = r.ReplaceSlot(ctx, slotID, cand)
+				return
 			}
 		}
+		// Final fallback if desired country has zero candidates anywhere.
+		_, _ = r.SwapWithStandby(slotID)
 		return
 	}
 
@@ -763,6 +817,7 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 
 	probe, err := r.provider.VerifyExit(ctx, active.session)
 	if err == nil {
+		curTraffic := slot.txBytes.Load() + slot.rxBytes.Load()
 		slot.mu.Lock()
 		active.exitIP = probe.ExitIP
 		active.ttfb = probe.TTFB
@@ -771,6 +826,7 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 		slot.consecFailures = 0
 		slot.lastError = ""
 		slot.lastCheckAt = now
+		slot.lastTrafficBytes = curTraffic
 		slot.mu.Unlock()
 		if r.opts.OnNodeSucceeded != nil && active.node.ID != "" {
 			r.opts.OnNodeSucceeded(active.node.ID, probe.ExitIP, probe.TTFB)
@@ -778,36 +834,62 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 		return
 	}
 
-	// Probe failed: fast-failover immediately on "no route to host" or once FailThreshold is reached.
+	// Probe failed: check whether real user traffic is still actively flowing through this tunnel
+	// (preventing false-positive failover while a heavy download/stream temporarily saturates the link).
 	isHardDead := strings.Contains(strings.ToLower(err.Error()), "no route to host")
+	curTraffic := slot.txBytes.Load() + slot.rxBytes.Load()
 	slot.mu.Lock()
+	trafficDelta := curTraffic - slot.lastTrafficBytes
+	slot.lastTrafficBytes = curTraffic
+	if !isHardDead && active.activeConns.Load() > 0 && trafficDelta >= 16*1024 {
+		// Real user payload is moving smoothly; do not tear down a live residential exit.
+		slot.lastCheckAt = now
+		slot.mu.Unlock()
+		return
+	}
 	slot.consecFailures++
 	slot.lastError = err.Error()
 	slot.lastCheckAt = now
 	slot.health = HealthDegraded
 	needFailover := isHardDead || slot.consecFailures >= failThresh
 	desired := slot.desiredCountry
-	failedNodeID := active.node.ID
+	failedNode := active.node
 	slot.mu.Unlock()
 
 	if !needFailover {
 		return
 	}
-	if r.opts.OnNodeFailed != nil && failedNodeID != "" {
-		r.opts.OnNodeFailed(failedNodeID, "healthcheck: "+err.Error())
+
+	// 1) Same-node Make-Before-Break self-heal FIRST when not hard-dead and country still matches:
+	// residential home routers often reset idle/long TCP sessions even though the node itself is healthy.
+	if !isHardDead && (desired == "" || strings.EqualFold(failedNode.Country, desired)) {
+		healCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		_, healErr := r.ReplaceSlot(healCtx, slotID, failedNode)
+		cancel()
+		if healErr == nil {
+			return
+		}
 	}
 
-	// 1) Try instant standby promotion.
-	if _, serr := r.SwapWithStandby(slotID); serr == nil {
+	if r.opts.OnNodeFailed != nil && failedNode.ID != "" {
+		r.opts.OnNodeFailed(failedNode.ID, "healthcheck: "+err.Error())
+	}
+
+	// 2) Try instant standby promotion strictly respecting desiredCountry.
+	if _, serr := r.promoteStrictCountryStandby(slotID, desired); serr == nil {
 		return
 	}
-	// 2) Try fresh candidate from supplier.
+	// 3) Try fresh candidate from supplier matching desiredCountry.
 	if r.opts.Supplier != nil {
 		if cand, perr := r.opts.Supplier.PickCandidate(ctx, desired, r.UsedNodeIDs()); perr == nil {
 			if _, rerr := r.ReplaceSlot(ctx, slotID, cand); rerr == nil {
 				return
 			}
 		}
+	}
+	// 4) Last resort: any ready standby if no country-matched candidate succeeded.
+	if _, serr := r.SwapWithStandby(slotID); serr == nil {
+		return
 	}
 	// If still unrecoverable and hard dead, clear broken pointer (fail-closed).
 	if isHardDead {
@@ -821,17 +903,35 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 }
 
 func (r *SlotRouter) maintainSharedStandbys(ctx context.Context, target int, now time.Time) {
-	// Evict aged or unhealthy standbys first.
+	// Evict aged OR dead zombie standbys first, and send lightweight L3 keepalive probes
+	// on healthyInterval cadence so idle standbys never silently rot before promotion!
 	r.mu.Lock()
 	current := append([]*liveTunnel(nil), r.sharedStandbys...)
+	healthyInt := r.opts.HealthyInterval
+	maxAge := r.opts.MaxSessionAge
 	r.mu.Unlock()
 
 	var kept []*liveTunnel
 	var expired []*liveTunnel
 	for _, st := range current {
-		if now.Sub(st.establishedAt) >= r.opts.MaxSessionAge {
+		if now.Sub(st.establishedAt) >= maxAge {
 			expired = append(expired, st)
 			continue
+		}
+		if r.provider != nil && (st.lastCheckedAt.IsZero() || now.Sub(st.lastCheckedAt) >= healthyInt) {
+			probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			probe, perr := r.provider.VerifyExit(probeCtx, st.session)
+			cancel()
+			if perr != nil {
+				expired = append(expired, st)
+				if r.opts.OnNodeFailed != nil && st.node.ID != "" {
+					r.opts.OnNodeFailed(st.node.ID, "standby_healthcheck: "+perr.Error())
+				}
+				continue
+			}
+			st.exitIP = probe.ExitIP
+			st.ttfb = probe.TTFB
+			st.lastCheckedAt = now
 		}
 		kept = append(kept, st)
 	}
@@ -847,17 +947,30 @@ func (r *SlotRouter) maintainSharedStandbys(ctx context.Context, target int, now
 	if r.opts.Supplier == nil || r.opts.MemoryGuard.AllowLowPriority() != nil {
 		return
 	}
+	desiredList := r.DesiredCountries()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		r.mu.RLock()
 		curLen := len(r.sharedStandbys)
+		hasCountry := make(map[string]bool, curLen)
+		for _, st := range r.sharedStandbys {
+			hasCountry[strings.ToUpper(st.node.Country)] = true
+		}
 		r.mu.RUnlock()
 		if curLen >= target {
 			return
 		}
-		cand, err := r.opts.Supplier.PickCandidate(ctx, "", r.UsedNodeIDs())
+		// Prefer pre-warming a country that at least one active slot is locked to (e.g. JP).
+		wantCountry := ""
+		for _, cc := range desiredList {
+			if !hasCountry[cc] {
+				wantCountry = cc
+				break
+			}
+		}
+		cand, err := r.opts.Supplier.PickCandidate(ctx, wantCountry, r.UsedNodeIDs())
 		if err != nil {
 			return
 		}
@@ -868,6 +981,11 @@ func (r *SlotRouter) maintainSharedStandbys(ctx context.Context, target int, now
 }
 
 func (r *SlotRouter) refillDedicatedStandbys(ctx context.Context, order []string, now time.Time) {
+	r.mu.RLock()
+	healthyInt := r.opts.HealthyInterval
+	maxAge := r.opts.MaxSessionAge
+	r.mu.RUnlock()
+
 	for _, id := range order {
 		if ctx.Err() != nil {
 			return
@@ -879,10 +997,30 @@ func (r *SlotRouter) refillDedicatedStandbys(ctx context.Context, order []string
 			continue
 		}
 		st := slot.standby.Load()
-		if st != nil && now.Sub(st.establishedAt) >= r.opts.MaxSessionAge {
+		if st != nil && now.Sub(st.establishedAt) >= maxAge {
 			// Refresh aged standby Make-Before-Break.
 			if _, err := r.SetDedicatedStandby(ctx, id, st.node); err == nil {
 				continue
+			}
+		}
+		if st != nil && r.provider != nil && (st.lastCheckedAt.IsZero() || now.Sub(st.lastCheckedAt) >= healthyInt) {
+			probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			probe, perr := r.provider.VerifyExit(probeCtx, st.session)
+			cancel()
+			if perr == nil {
+				st.exitIP = probe.ExitIP
+				st.ttfb = probe.TTFB
+				st.lastCheckedAt = now
+				continue
+			}
+			// Retire dead dedicated standby and refill cleanly below.
+			deadID := st.node.ID
+			if slot.standby.CompareAndSwap(st, nil) {
+				r.retireTunnel(st)
+				st = nil
+			}
+			if r.opts.OnNodeFailed != nil && deadID != "" {
+				r.opts.OnNodeFailed(deadID, "standby_healthcheck: "+perr.Error())
 			}
 		}
 		if st != nil || r.opts.Supplier == nil || r.opts.MemoryGuard.AllowLowPriority() != nil {

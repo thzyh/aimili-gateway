@@ -2,6 +2,7 @@ package router_test
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -85,21 +86,32 @@ func TestPhase1EndToEndStorePoolRouterLoop(t *testing.T) {
 	}
 	defer st.Close()
 
-	lnAll, err := net.Listen("tcp", "0.0.0.0:0")
+	tlsMock := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tlsMock.Close()
+
+	rawLn, err := net.Listen("tcp", "0.0.0.0:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lnAll.Close()
+	tlsLn := tls.NewListener(rawLn, tlsMock.TLS)
+	defer tlsLn.Close()
 	go func() {
 		for {
-			c, err := lnAll.Accept()
+			c, err := tlsLn.Accept()
 			if err != nil {
 				return
 			}
-			_ = c.Close()
+			go func(conn net.Conn) {
+				defer conn.Close()
+				if tc, ok := conn.(*tls.Conn); ok {
+					_ = tc.Handshake()
+				}
+			}(c)
 		}
 	}()
-	localPort := lnAll.Addr().(*net.TCPAddr).Port
+	localPort := rawLn.Addr().(*net.TCPAddr).Port
 
 	csvBodyLocal := "*vpn_servers\n"
 	for i := 1; i <= 8; i++ {

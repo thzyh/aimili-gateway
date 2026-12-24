@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net"
@@ -749,16 +750,31 @@ func (m *Manager) defaultL1Probe(ctx context.Context, node tunnel.CandidateNode)
 		ok   bool
 	}
 	ch := make(chan res, len(ports))
-	pctx, cancel := context.WithTimeout(ctx, m.opts.L1ProbeTimeout+120*time.Millisecond)
+	tlsTimeout := m.opts.L1ProbeTimeout + 800*time.Millisecond
+	if tlsTimeout < 2000*time.Millisecond {
+		tlsTimeout = 2000 * time.Millisecond
+	}
+	pctx, cancel := context.WithTimeout(ctx, m.opts.L1ProbeTimeout+tlsTimeout)
 	defer cancel()
 	for _, port := range ports {
 		go func(tp int) {
 			d := net.Dialer{Timeout: m.opts.L1ProbeTimeout}
 			start := time.Now()
-			c, err := d.DialContext(pctx, "tcp4", net.JoinHostPort(node.IP, strconv.Itoa(tp)))
-			if err == nil {
+			rawConn, err := d.DialContext(pctx, "tcp4", net.JoinHostPort(node.IP, strconv.Itoa(tp)))
+			if err != nil {
+				ch <- res{ok: false}
+				return
+			}
+			// Verify SoftEther TLS handshake responds (rejects ghost TCP-open/TLS-hung nodes like 222.9.70.155:1588).
+			_ = rawConn.SetDeadline(time.Now().Add(tlsTimeout))
+			tlsConn := tls.Client(rawConn, &tls.Config{
+				InsecureSkipVerify: true,
+				MinVersion:         tls.VersionTLS10,
+			})
+			herr := tlsConn.HandshakeContext(pctx)
+			_ = tlsConn.Close()
+			if herr == nil {
 				rtt := time.Since(start)
-				_ = c.Close()
 				ch <- res{port: tp, rtt: rtt, ok: true}
 				return
 			}
@@ -963,6 +979,7 @@ func (m *Manager) expireCooldownsIfNeeded(now time.Time) {
 // RecordFailure applies cross-slot tiered cooldown (10m -> 1h -> 6h -> 24h) and persists it.
 func (m *Manager) RecordFailure(ctx context.Context, nodeID, reason string) store.V2CooldownRecord {
 	now := m.opts.NowFunc()
+	var updatedHist *store.V2HomeHistoryRecord
 	m.mu.Lock()
 	rec := m.cooldowns[nodeID]
 	rec.NodeID = nodeID
@@ -972,12 +989,21 @@ func (m *Manager) RecordFailure(ctx context.Context, nodeID, reason string) stor
 	rec.UpdatedAt = now
 	m.cooldowns[nodeID] = rec
 	if h, ok := m.history[nodeID]; ok {
+		h.RecentChecks++
 		h.LastTwoOK = false
+		h.LastSeenAt = now
 		m.history[nodeID] = h
+		hCopy := h
+		updatedHist = &hCopy
 	}
 	for i := range m.candidates {
 		if m.candidates[i].NodeID == nodeID {
 			m.candidates[i].InCooldown = true
+			m.candidates[i].L2Verified = false
+			m.candidates[i].LastTwoOK = false
+			if updatedHist != nil {
+				m.candidates[i].RecentChecks = updatedHist.RecentChecks
+			}
 			until := rec.CooldownUntil
 			m.candidates[i].CooldownUntil = &until
 			m.candidates[i].CooldownReason = reason
@@ -994,6 +1020,9 @@ func (m *Manager) RecordFailure(ctx context.Context, nodeID, reason string) stor
 
 	if m.opts.Store != nil {
 		_ = m.opts.Store.UpsertV2Cooldown(ctx, rec)
+		if updatedHist != nil {
+			_ = m.opts.Store.UpsertV2HomeHistory(ctx, *updatedHist)
+		}
 	}
 	return rec
 }

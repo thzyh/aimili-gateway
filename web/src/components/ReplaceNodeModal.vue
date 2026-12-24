@@ -42,6 +42,9 @@ const emit = defineEmits<{
 const keyword = ref('')
 const filterCountry = ref(props.desiredCountry || 'ALL')
 const filterClass = ref<'all' | 'residential' | 'favorite'>('all')
+const showCooldown = ref(false)
+
+const cooldownCount = computed(() => props.candidates.filter((c) => c.in_cooldown).length)
 
 const countries = computed(() => {
   const set = new Set<string>()
@@ -54,6 +57,7 @@ const countries = computed(() => {
 const filtered = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
   return props.candidates.filter((c) => {
+    if (!showCooldown.value && c.in_cooldown) return false
     if (filterClass.value === 'residential' && c.ip_class !== 'residential') return false
     if (filterClass.value === 'favorite' && !c.favorite) return false
     if (filterCountry.value !== 'ALL' && c.country.toUpperCase() !== filterCountry.value) return false
@@ -167,6 +171,20 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
             {{ countryLabel(code) }}
           </option>
         </select>
+
+        <button
+          v-if="cooldownCount > 0"
+          type="button"
+          class="inline-flex h-8 cursor-pointer items-center rounded-lg border px-2.5 text-xs transition"
+          :class="
+            showCooldown
+              ? 'border-[#FF4D7D]/45 bg-[#FF4D7D]/15 text-[#FF4D7D]'
+              : 'border-[#00F0FF]/18 bg-[#040814]/85 text-[#8EA9C9] hover:text-[#EAF6FF]'
+          "
+          @click="showCooldown = !showCooldown"
+        >
+          {{ showCooldown ? `隐藏冷却 (${cooldownCount})` : `显示冷却 (${cooldownCount})` }}
+        </button>
       </div>
 
       <!-- 候选列表 -->
@@ -264,11 +282,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
               </button>
               <button
                 type="button"
-                :disabled="busy"
-                class="inline-flex h-8 cursor-pointer items-center rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-3 text-xs font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/28 disabled:opacity-50"
+                :disabled="busy || node.in_cooldown"
+                :title="node.in_cooldown ? '该节点近期拨号或探测失败，正在冷却暂避中' : ''"
+                class="inline-flex h-8 cursor-pointer items-center rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-3 text-xs font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/28 disabled:cursor-not-allowed disabled:opacity-40"
                 @click="emit('select', node.node_id)"
               >
-                {{ actionLabel }}
+                {{ node.in_cooldown ? '冷却暂避' : actionLabel }}
               </button>
             </div>
           </div>

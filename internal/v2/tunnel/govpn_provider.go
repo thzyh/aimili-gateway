@@ -24,7 +24,9 @@ const (
 	defaultSoftEtherHub        = "VPNGATE"
 	defaultVPNGateUser         = "vpn"
 	defaultVPNGatePass         = "vpn"
-	defaultTraceURL            = "https://1.1.1.1/cdn-cgi/trace"
+	defaultTraceURL            = "http://1.1.1.1/cdn-cgi/trace"
+	fallbackTraceURL           = "http://1.0.0.1/cdn-cgi/trace"
+	httpsFallbackTraceURL      = "https://1.1.1.1/cdn-cgi/trace"
 	defaultSpeedtestHost       = "speed.cloudflare.com"
 	defaultSpeedtestFallbackIP = "104.16.132.229"
 	defaultSpeedtestBytes      = 2500000
@@ -351,28 +353,62 @@ func (p *GovpnProvider) dialOpenVPN(ctx context.Context, node CandidateNode) (Se
 	}, nil
 }
 
-// VerifyExit issues an IP-literal HTTPS probe strictly inside the tunnel (fail-closed, zero host DNS leak).
+// VerifyExit issues IP-literal probes strictly inside the tunnel (fail-closed, zero host DNS leak).
+// Uses fast HTTP trace endpoints across two Anycast IPs (1.1.1.1 -> 1.0.0.1 -> HTTPS fallback) so
+// transient single-endpoint packet loss or TLS jitter does not falsely kill a healthy residential tunnel.
 func (p *GovpnProvider) VerifyExit(ctx context.Context, session Session) (ProbeResult, error) {
 	if session == nil {
 		return ProbeResult{}, errors.New("session is nil")
 	}
-	pctx, cancel := context.WithTimeout(ctx, p.opts.ProbeTimeout)
-	defer cancel()
 
-	traceURL := p.opts.traceURL
-	if traceURL == "" {
-		traceURL = defaultTraceURL
+	urls := []string{defaultTraceURL, fallbackTraceURL, httpsFallbackTraceURL}
+	if p.opts.traceURL != "" {
+		urls = []string{p.opts.traceURL}
 	}
+
+	perAttempt := p.opts.ProbeTimeout
+	if len(urls) > 1 {
+		perAttempt = p.opts.ProbeTimeout / 2
+		if perAttempt < 4*time.Second {
+			perAttempt = 4 * time.Second
+		}
+		if perAttempt > 6*time.Second {
+			perAttempt = 6 * time.Second
+		}
+	}
+
+	var lastErr error
+	for _, targetURL := range urls {
+		if ctx.Err() != nil {
+			return ProbeResult{}, ctx.Err()
+		}
+		res, err := p.probeTraceURL(ctx, session, targetURL, perAttempt)
+		if err == nil {
+			return res, nil
+		}
+		lastErr = err
+		// Fast-abort immediately if the tunnel stack itself is hard dead (no route to host / closed).
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "no route to host") || strings.Contains(low, "closed") {
+			return ProbeResult{}, err
+		}
+	}
+	return ProbeResult{}, lastErr
+}
+
+func (p *GovpnProvider) probeTraceURL(ctx context.Context, session Session, traceURL string, timeout time.Duration) (ProbeResult, error) {
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	tr := &http.Transport{
 		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-			return session.DialContext(dctx, "tcp", addr)
+			return session.DialContext(dctx, "tcp4", addr)
 		},
 		DisableKeepAlives: true,
 	}
 	defer tr.CloseIdleConnections()
 
-	hc := &http.Client{Transport: tr, Timeout: p.opts.ProbeTimeout}
+	hc := &http.Client{Transport: tr, Timeout: timeout}
 	req, err := http.NewRequestWithContext(pctx, http.MethodGet, traceURL, nil)
 	if err != nil {
 		return ProbeResult{}, err
