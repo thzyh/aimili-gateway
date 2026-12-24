@@ -1,260 +1,92 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { ref } from 'vue'
 import { useRouter } from 'vue-router'
-
-import { APIError, apiFetch, type AuthOptionsPayload } from '../api/client'
-import AppIcon, { type IconName } from '../components/AppIcon.vue'
-import { useTheme } from '../composables/useTheme'
+import { Lock, Radio } from 'lucide-vue-next'
+import { v2Api } from '../api/v2'
+import { useGateway } from '../composables/useGateway'
 
 const router = useRouter()
-const { preference, cycleTheme } = useTheme()
+const { state, loadAll } = useGateway()
 
-const username = ref('')
+const username = ref('admin')
 const password = ref('')
-const totp = ref('')
-const errorMessage = ref('')
 const submitting = ref(false)
-const optionsLoaded = ref(false)
-const totpRequired = ref(false)
+const errorMsg = ref('')
 
-const themeIcon = computed<IconName>(() => {
-  if (preference.value === 'light') return 'sun'
-  if (preference.value === 'dark') return 'moon'
-  return 'monitor'
-})
-
-function safeRedirectTarget(): string {
-  const queryRedirect = router?.currentRoute?.value?.query?.redirect
-  const searchRedirect = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('redirect') : null
-  const raw = queryRedirect ?? searchRedirect
-  const candidate = Array.isArray(raw) ? raw[0] : raw
-  if (typeof candidate !== 'string') return '/'
-  if (!candidate.startsWith('/') || candidate.startsWith('//') || candidate.startsWith('/login')) {
-    return '/'
-  }
-  return candidate
-}
-
-onMounted(async () => {
-  try {
-    const options = await apiFetch<AuthOptionsPayload>('/api/v1/auth/options')
-    totpRequired.value = options.totpRequired
-    optionsLoaded.value = true
-  } catch {
-    errorMessage.value = '暂时无法获取登录方式，请检查网关连接后稍后重试。'
-  }
-})
-
-async function submit(): Promise<void> {
-  if (!optionsLoaded.value) return
-  errorMessage.value = ''
-  if (totpRequired.value && !/^\d{6}$/.test(totp.value)) {
-    errorMessage.value = '请输入 6 位动态验证码。'
+async function onSubmit() {
+  if (!username.value.trim() || !password.value) {
+    errorMsg.value = '请输入管理员账号和密码'
     return
   }
   submitting.value = true
+  errorMsg.value = ''
   try {
-    const credentials: Record<string, string> = {
-      username: username.value,
-      password: password.value,
-    }
-    if (totpRequired.value) credentials.totp = totp.value
-    await apiFetch('/api/v1/auth/login', {
-      method: 'POST',
-      body: JSON.stringify(credentials),
-    })
-    await router.push(safeRedirectTarget())
-  } catch (error) {
-    if (error instanceof APIError) {
-      if (error.status === 429) {
-        errorMessage.value = '登录尝试过于频繁，已被临时限流，请稍后再试。'
-      } else if (error.status >= 500) {
-        errorMessage.value = '后端认证服务暂时异常，请稍后重试。'
-      } else {
-        errorMessage.value = totpRequired.value
-          ? '登录失败，请检查账户、密码或动态验证码。'
-          : '登录失败，请检查账户或密码。'
-      }
-    } else {
-      errorMessage.value = '网络连接失败，无法访问 Aimili Gateway 控制面。'
-    }
+    const res = await v2Api.login(username.value.trim(), password.value)
+    state.authed = true
+    state.authChecked = true
+    state.username = res.username
+    await loadAll()
+    await router.replace('/')
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '登录失败，请检查账号密码'
   } finally {
-    password.value = ''
-    totp.value = ''
     submitting.value = false
   }
 }
 </script>
 
 <template>
-  <main class="login-shell">
-    <section class="login-panel" aria-labelledby="login-title">
-      <div class="login-brand">
-        <span class="brand-mark">A</span>
-        <div>
-          <p class="eyebrow">AIMILI GATEWAY</p>
-          <h1 id="login-title">统一控制台</h1>
+  <div class="cyber-canvas flex min-h-screen items-center justify-center px-4 py-12">
+    <div class="hud-card w-full max-w-sm p-7">
+      <div class="mb-6 flex flex-col items-center text-center">
+        <div class="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[#00F0FF]/45 bg-[#00F0FF]/12 text-[#00F0FF]">
+          <Radio class="h-6 w-6" />
         </div>
+        <h1 class="text-lg font-bold tracking-wide text-[#EAF6FF]">Aimili 网关 v2</h1>
+        <p class="mt-1 text-xs text-[#8EA9C9]">单二进制住宅多出口控制中心</p>
       </div>
-      <p class="intro">使用 Gateway 管理员账户登录。认证凭据仅通过安全会话提交，绝不保存在浏览器本地存储中。</p>
-      <form @submit.prevent="submit">
-        <label>
-          用户名
-          <input v-model="username" name="username" autocomplete="username" required />
-        </label>
-        <label>
-          密码
-          <input v-model="password" name="password" type="password" autocomplete="current-password" required />
-        </label>
-        <label v-if="totpRequired">
-          动态验证码
+
+      <form class="flex flex-col gap-4" @submit.prevent="onSubmit">
+        <label class="flex flex-col gap-1.5 text-xs">
+          <span class="text-[#8EA9C9]">管理员账号</span>
           <input
-            v-model="totp"
-            name="totp"
-            inputmode="numeric"
-            autocomplete="one-time-code"
-            maxlength="6"
-            pattern="[0-9]{6}"
+            v-model="username"
+            type="text"
+            autocomplete="username"
             required
+            class="rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3.5 py-2.5 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
           />
         </label>
-        <p v-if="errorMessage" class="form-error" role="alert">{{ errorMessage }}</p>
-        <button type="submit" class="submit-btn" :disabled="submitting || !optionsLoaded">
-          {{ submitting ? '正在登录…' : '登录' }}
+
+        <label class="flex flex-col gap-1.5 text-xs">
+          <span class="text-[#8EA9C9]">管理员密码</span>
+          <input
+            v-model="password"
+            type="password"
+            autocomplete="current-password"
+            required
+            placeholder="请输入登录密码"
+            class="rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3.5 py-2.5 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+          />
+        </label>
+
+        <div
+          v-if="errorMsg"
+          role="alert"
+          class="rounded-lg border border-[#FF4D7D]/45 bg-[#FF4D7D]/12 px-3 py-2 text-xs text-[#FFD6E1]"
+        >
+          {{ errorMsg }}
+        </div>
+
+        <button
+          type="submit"
+          :disabled="submitting"
+          class="mt-1 inline-flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-[#00F0FF]/50 bg-[#00F0FF]/18 px-4 py-2.5 text-sm font-semibold text-[#00F0FF] transition hover:bg-[#00F0FF]/28 disabled:opacity-50"
+        >
+          <Lock class="h-4 w-4" />
+          {{ submitting ? '正在验证…' : '安全登录控制台' }}
         </button>
       </form>
-    </section>
-
-    <button
-      data-theme-toggle
-      type="button"
-      class="ghost-button login-theme"
-      aria-label="切换明暗主题"
-      @click="cycleTheme"
-    >
-      <AppIcon :name="themeIcon" :size="16" />
-    </button>
-  </main>
+    </div>
+  </div>
 </template>
-
-<style scoped>
-.login-shell {
-  position: relative;
-  min-height: 100vh;
-  display: grid;
-  place-items: center;
-  padding: 20px;
-}
-
-.login-theme {
-  position: fixed;
-  top: 14px;
-  right: 14px;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-}
-
-.login-panel {
-  position: relative;
-  width: min(100%, 380px);
-  padding: 24px 26px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--panel);
-  box-shadow: var(--shadow), var(--tech-glow);
-  overflow: hidden;
-}
-
-.login-panel::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: linear-gradient(90deg, var(--accent), var(--accent-2), var(--healthy));
-}
-
-.login-brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 10px;
-}
-
-.brand-mark {
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  border-radius: 8px;
-  background: linear-gradient(135deg, var(--accent), var(--accent-2));
-  color: #ffffff;
-  font-size: 16px;
-  font-weight: 850;
-  box-shadow: var(--tech-glow);
-}
-
-.eyebrow {
-  margin: 0 0 3px;
-  color: var(--accent);
-  font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 0.14em;
-}
-
-h1 {
-  margin: 0;
-  font-size: 22px;
-  letter-spacing: -0.02em;
-}
-
-.intro {
-  margin: 0;
-  color: var(--muted-text);
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-form {
-  display: grid;
-  gap: 14px;
-  margin-top: 22px;
-}
-
-label {
-  display: grid;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 650;
-}
-
-input {
-  width: 100%;
-  height: 42px;
-  padding: 0 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--input);
-  color: var(--text);
-  font: inherit;
-}
-
-.submit-btn {
-  width: 100%;
-  min-height: 42px;
-  margin-top: 4px;
-  font-size: 14px;
-}
-
-.form-error {
-  margin: 0;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--danger-soft);
-  color: var(--danger);
-  font-size: 12px;
-  font-weight: 600;
-}
-</style>

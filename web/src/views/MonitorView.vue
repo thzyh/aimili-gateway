@@ -1,561 +1,148 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { apiFetch, type SystemMonitorPayload } from '../api/client'
-import AppIcon from '../components/AppIcon.vue'
-import AppShell from '../components/AppShell.vue'
-import UiNotice from '../components/UiNotice.vue'
-import type { UiNoticeData } from '../components/errorMessages'
+import { computed, onMounted } from 'vue'
+import { Activity, Cpu, HardDrive, Radio } from 'lucide-vue-next'
+import CyberShell from '../components/CyberShell.vue'
+import { useGateway } from '../composables/useGateway'
+import { countryLabel, formatDurationCN, formatMiB, formatMs, protocolLabel } from '../api/v2'
 
-const monitor = ref<SystemMonitorPayload | null>(null)
-const loading = ref(true)
-const refreshing = ref(false)
-const notice = ref<UiNoticeData | null>(null)
-let timer: ReturnType<typeof setTimeout> | undefined
-let alive = true
+const { state, loadAll } = useGateway()
 
-const layerOrder = [
-  { key: 'publicEntrance', label: '1. 公网入口可达性', desc: '客户端 → 域名 / 端口 / 防火墙' },
-  { key: 'proxyService', label: '2. 3x-ui / Xray 代理服务', desc: '入站监听、路由与凭据同步' },
-  { key: 'vpnTunnel', label: '3. VPN 隧道层', desc: 'OpenVPN 进程、TUN 网卡与策略路由' },
-  { key: 'realEgress', label: '4. 真实出口链路', desc: '经指定隧道的 SOCKS 实测连通性' },
-] as const
-
-const statusLabel = (status?: string) => ({
-  healthy: '正常',
-  degraded: '降级',
-  unavailable: '不可用',
-  unverified: '未验证',
-  unknown: '未检测',
-}[status ?? 'unknown'] ?? '未知')
-
-const memPercent = computed(() => {
-  const r = monitor.value?.resources
-  if (!r || !r.memoryTotalBytes) return 0
-  const used = Math.max(0, r.memoryTotalBytes - r.memoryAvailableBytes)
-  return Math.min(100, Math.round((used / r.memoryTotalBytes) * 100))
-})
-
-const swapPercent = computed(() => {
-  const r = monitor.value?.resources
-  if (!r || !r.swapTotalBytes) return 0
-  return Math.min(100, Math.round((r.swapUsedBytes / r.swapTotalBytes) * 100))
-})
-
-const diskPercent = computed(() => {
-  const r = monitor.value?.resources
-  if (!r || !r.diskTotalBytes) return 0
-  const used = Math.max(0, r.diskTotalBytes - r.diskFreeBytes)
-  return Math.min(100, Math.round((used / r.diskTotalBytes) * 100))
-})
-
-const conntrackPercent = computed(() => {
-  const r = monitor.value?.resources
-  if (!r || r.conntrackCount < 0 || r.conntrackMax <= 0) return null
-  return Math.min(100, Math.round((r.conntrackCount / r.conntrackMax) * 100))
-})
-
-const fdPercent = computed(() => {
-  const r = monitor.value?.resources
-  if (!r || r.fdCount < 0 || !r.fdLimit) return null
-  return Math.min(100, Math.round((r.fdCount / r.fdLimit) * 100))
-})
-
-function formatMiB(bytes: number): string {
-  if (!bytes || bytes <= 0) return '0 MiB'
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GiB`
-  return `${Math.round(bytes / 1048576)} MiB`
-}
-
-function formatTime(value?: string): string {
-  if (!value) return '—'
-  const dt = new Date(value)
-  if (Number.isNaN(dt.getTime())) return value
-  return new Intl.DateTimeFormat('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  }).format(dt)
-}
-
-function barTone(percent: number): string {
-  if (percent >= 85) return 'danger'
-  if (percent >= 70) return 'warning'
-  return 'healthy'
-}
-
-async function fetchMonitor(manual = false): Promise<void> {
-  if (manual) refreshing.value = true
-  try {
-    monitor.value = await apiFetch<SystemMonitorPayload>('/api/v1/system/monitor')
-    notice.value = null
-  } catch {
-    notice.value = {
-      id: `mon-err-${Date.now()}`,
-      kind: 'error',
-      title: '运行监控数据读取失败',
-      message: '暂时无法获取系统监控快照，请稍后重试。',
-    }
-  } finally {
-    loading.value = false
-    refreshing.value = false
-    scheduleNext()
+onMounted(() => {
+  if (!state.overview) {
+    void loadAll()
   }
-}
+})
 
-function scheduleNext(): void {
-  if (!alive) return
-  if (timer) clearTimeout(timer)
-  timer = setTimeout(() => {
-    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
-      void fetchMonitor(false)
-    } else {
-      scheduleNext()
-    }
-  }, 10_000)
-}
-
-onMounted(() => { void fetchMonitor(false) })
-onBeforeUnmount(() => {
-  alive = false
-  if (timer) clearTimeout(timer)
+const host = computed(() => state.overview?.host)
+const memPercent = computed(() => {
+  const h = host.value
+  if (!h || !h.available || h.mem_total_mib <= 0) return 0
+  return Math.min(100, Math.round((h.mem_used_mib / h.mem_total_mib) * 100))
+})
+const swapPercent = computed(() => {
+  const h = host.value
+  if (!h || !h.available || h.swap_total_mib <= 0) return 0
+  return Math.min(100, Math.round((h.swap_used_mib / h.swap_total_mib) * 100))
 })
 </script>
 
 <template>
-  <AppShell>
-    <header class="monitor-header">
-      <div>
-        <p class="eyebrow">SYSTEM OBSERVABILITY</p>
-        <h1>运行监控与事件</h1>
-        <p class="subtitle">四层真实健康模型、VPS 宿主机资源水位、后台对账与恢复事件流（零伪造数据）。</p>
+  <CyberShell>
+    <div class="flex flex-col gap-5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 class="text-base font-semibold text-[#EAF6FF]">运行监控与低内存围栏</h1>
+          <p class="mt-0.5 text-xs text-[#8EA9C9]">
+            单条 3 秒低频 SSE 增量遥测（切后台标签页自动暂停监听，零 VPS 负担）
+          </p>
+        </div>
+        <span
+          class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium"
+          :class="
+            state.sseConnected
+              ? 'border-[#00FF9D]/40 bg-[#00FF9D]/10 text-[#00FF9D]'
+              : 'border-[#FFB84D]/40 bg-[#FFB84D]/10 text-[#FFB84D]'
+          "
+        >
+          <Radio class="h-3.5 w-3.5" />
+          {{ state.sseConnected ? 'SSE 实时通道已连接' : 'SSE 重连中' }}
+        </span>
       </div>
-      <div class="header-right">
-        <span v-if="monitor" class="sampled-chip mono">采样：{{ formatTime(monitor.sampledAt) }}</span>
-        <button data-monitor-refresh class="secondary" type="button" :disabled="refreshing" @click="fetchMonitor(true)">
-          <AppIcon name="refresh" :size="14" />
-          <span>{{ refreshing ? '刷新中…' : '立即刷新' }}</span>
-        </button>
+
+      <!-- 4 项核心资源指标卡 -->
+      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div class="hud-card p-4">
+          <div class="flex items-center justify-between text-xs text-[#8EA9C9]">
+            <span>网关进程 RSS</span>
+            <Activity class="h-4 w-4 text-[#00F0FF]" />
+          </div>
+          <div class="tabular-nums mt-2 text-2xl font-bold text-[#00FF9D]">
+            {{ formatMiB(host?.available ? host.process_rss_mib : host?.heap_inuse_mib) }}
+          </div>
+          <p class="tabular-nums mt-1 text-[11px] text-[#5B7699]">
+            Go 堆占用 {{ formatMiB(host?.heap_inuse_mib) }} · 协程 {{ host?.goroutines ?? 0 }}
+          </p>
+        </div>
+
+        <div class="hud-card p-4">
+          <div class="flex items-center justify-between text-xs text-[#8EA9C9]">
+            <span>VPS 物理内存</span>
+            <HardDrive class="h-4 w-4 text-[#00F0FF]" />
+          </div>
+          <div class="tabular-nums mt-2 text-2xl font-bold text-[#EAF6FF]">
+            {{ host?.available ? `${Math.round(host.mem_used_mib)} / ${Math.round(host.mem_total_mib)} MiB` : '非 Linux 环境' }}
+          </div>
+          <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#0E1E3B]">
+            <div class="h-full rounded-full bg-gradient-to-r from-[#00F0FF] to-[#00FF9D]" :style="{ width: `${memPercent}%` }" />
+          </div>
+        </div>
+
+        <div class="hud-card p-4">
+          <div class="flex items-center justify-between text-xs text-[#8EA9C9]">
+            <span>zswap / Swap 水位</span>
+            <HardDrive class="h-4 w-4 text-[#00FF9D]" />
+          </div>
+          <div class="tabular-nums mt-2 text-2xl font-bold text-[#00F0FF]">
+            {{ host?.available ? `${Math.round(host.swap_used_mib)} / ${Math.round(host.swap_total_mib)} MiB` : '—' }}
+          </div>
+          <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#0E1E3B]">
+            <div class="h-full rounded-full bg-[#00F0FF]" :style="{ width: `${swapPercent}%` }" />
+          </div>
+        </div>
+
+        <div class="hud-card p-4">
+          <div class="flex items-center justify-between text-xs text-[#8EA9C9]">
+            <span>1 分钟负载 / 运行时长</span>
+            <Cpu class="h-4 w-4 text-[#00F0FF]" />
+          </div>
+          <div class="tabular-nums mt-2 text-2xl font-bold text-[#EAF6FF]">
+            {{ host?.available ? host.load1.toFixed(2) : '—' }}
+          </div>
+          <p class="tabular-nums mt-1 text-[11px] text-[#5B7699]">
+            已连续运行 {{ formatDurationCN(host?.uptime_seconds) }} · 排空旧代际 {{ state.overview?.router?.draining_count ?? 0 }}
+          </p>
+        </div>
       </div>
-    </header>
 
-    <UiNotice v-if="notice" :notice="notice" @close="notice = null" />
-
-    <div v-if="loading" class="loading-box">正在采集运行监控数据…</div>
-
-    <div v-else-if="monitor" class="monitor-grid">
-      <!-- 四层健康模型 -->
-      <section class="panel full-span" aria-label="四层链路健康模型">
-        <div class="panel-head">
-          <div>
-            <p class="eyebrow">FOUR-LAYER HEALTH MODEL</p>
-            <h2>四层健康状态</h2>
-          </div>
-          <span class="version-chip mono">{{ monitor.version || 'dev' }}</span>
+      <!-- 各出口代际与防老化详表 -->
+      <section class="hud-card overflow-hidden">
+        <div class="border-b border-[#00F0FF]/18 px-5 py-3.5">
+          <h2 class="text-sm font-semibold text-[#EAF6FF]">活跃出口代际与 45 分钟主动刷新状态</h2>
         </div>
-        <div class="layers-grid">
-          <article
-            v-for="item in layerOrder"
-            :key="item.key"
-            class="layer-card"
-            :data-layer="item.key"
-            :data-layer-status="monitor.layers[item.key]?.status ?? 'unknown'"
-          >
-            <div class="layer-top">
-              <strong>{{ item.label }}</strong>
-              <span class="layer-badge" :data-status="monitor.layers[item.key]?.status ?? 'unknown'">
-                {{ statusLabel(monitor.layers[item.key]?.status) }}
-              </span>
-            </div>
-            <p class="layer-summary">{{ monitor.layers[item.key]?.summary ?? '未检测' }}</p>
-            <small class="layer-desc">{{ monitor.layers[item.key]?.detail || item.desc }}</small>
-          </article>
+        <div class="overflow-x-auto">
+          <table class="w-full min-w-[700px] border-collapse text-left text-xs">
+            <thead>
+              <tr class="border-b border-[#00F0FF]/14 bg-[#040814]/60 text-[11px] text-[#8EA9C9]">
+                <th class="px-4 py-2.5">出口槽位</th>
+                <th class="px-3 py-2.5">代际</th>
+                <th class="px-3 py-2.5">地区与出口 IP</th>
+                <th class="px-3 py-2.5">出口协议</th>
+                <th class="px-3 py-2.5">实时延迟</th>
+                <th class="px-3 py-2.5">在线时长</th>
+                <th class="px-4 py-2.5">当前连接数</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[#00F0FF]/10">
+              <tr v-for="slot in state.overview?.router?.slots ?? []" :key="slot.slot_id">
+                <td class="px-4 py-2.5 font-medium text-[#EAF6FF]">{{ slot.slot_id.replace('slot-', '出口 #') }}</td>
+                <td class="tabular-nums px-3 py-2.5 text-[#00F0FF]">
+                  {{ slot.active ? `#${slot.active.generation}` : '—' }}
+                </td>
+                <td class="px-3 py-2.5 text-[#EAF6FF]">
+                  <template v-if="slot.active">
+                    {{ countryLabel(slot.active.country) }} · <span class="tabular-nums text-[#8EA9C9]">{{ slot.active.exit_ip || slot.active.ip }}</span>
+                  </template>
+                  <template v-else>离线</template>
+                </td>
+                <td class="px-3 py-2.5 text-[#00F0FF]">{{ slot.active ? protocolLabel(slot.active.protocol) : '—' }}</td>
+                <td class="tabular-nums px-3 py-2.5 text-[#00FF9D]">{{ formatMs(slot.active?.ttfb_ms) }}</td>
+                <td class="tabular-nums px-3 py-2.5 text-[#8EA9C9]">{{ slot.active ? formatDurationCN(slot.active.age_seconds) : '—' }}</td>
+                <td class="tabular-nums px-4 py-2.5 text-[#EAF6FF]">{{ slot.active?.active_conns ?? 0 }}</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
-      </section>
-
-      <!-- VPS 资源监控 -->
-      <section class="panel" aria-label="宿主机资源监控">
-        <div class="panel-head">
-          <div>
-            <p class="eyebrow">HOST RESOURCES</p>
-            <h2>VPS 资源水位</h2>
-          </div>
-          <span class="mono muted" v-if="monitor.resources.available">
-            {{ monitor.resources.cpuCount }} vCPU · Load {{ monitor.resources.load1.toFixed(2) }}
-          </span>
-        </div>
-
-        <div v-if="monitor.resources.available" class="metrics-list">
-          <div class="bar-row">
-            <div class="bar-label">
-              <span>物理内存（RAM）</span>
-              <span class="mono">可用 {{ formatMiB(monitor.resources.memoryAvailableBytes) }} / 总计 {{ formatMiB(monitor.resources.memoryTotalBytes) }} ({{ memPercent }}%)</span>
-            </div>
-            <div class="bar-track"><div class="bar-fill" :class="barTone(memPercent)" :style="{ width: `${memPercent}%` }" /></div>
-          </div>
-
-          <div v-if="monitor.resources.swapTotalBytes > 0" class="bar-row">
-            <div class="bar-label">
-              <span>交换分区（Swap）</span>
-              <span class="mono">已用 {{ formatMiB(monitor.resources.swapUsedBytes) }} / {{ formatMiB(monitor.resources.swapTotalBytes) }} ({{ swapPercent }}%)</span>
-            </div>
-            <div class="bar-track"><div class="bar-fill" :class="barTone(swapPercent)" :style="{ width: `${swapPercent}%` }" /></div>
-          </div>
-
-          <div v-if="monitor.resources.diskTotalBytes > 0" class="bar-row">
-            <div class="bar-label">
-              <span>磁盘空间</span>
-              <span class="mono">可用 {{ formatMiB(monitor.resources.diskFreeBytes) }} / {{ formatMiB(monitor.resources.diskTotalBytes) }} ({{ diskPercent }}%)</span>
-            </div>
-            <div class="bar-track"><div class="bar-fill" :class="barTone(diskPercent)" :style="{ width: `${diskPercent}%` }" /></div>
-          </div>
-
-          <div v-if="conntrackPercent !== null" class="bar-row">
-            <div class="bar-label">
-              <span>内核 Conntrack 连接跟踪</span>
-              <span class="mono">{{ monitor.resources.conntrackCount }} / {{ monitor.resources.conntrackMax }} ({{ conntrackPercent }}%)</span>
-            </div>
-            <div class="bar-track"><div class="bar-fill" :class="barTone(conntrackPercent)" :style="{ width: `${conntrackPercent}%` }" /></div>
-          </div>
-
-          <div v-if="fdPercent !== null" class="bar-row">
-            <div class="bar-label">
-              <span>控制面文件描述符（FD）</span>
-              <span class="mono">{{ monitor.resources.fdCount }} / {{ monitor.resources.fdLimit }} ({{ fdPercent }}%)</span>
-            </div>
-            <div class="bar-track"><div class="bar-fill" :class="barTone(fdPercent)" :style="{ width: `${fdPercent}%` }" /></div>
-          </div>
-        </div>
-        <p v-else class="muted-empty">当前宿主机操作系统未提供 `/proc` 系统资源指标；部署至 Linux VPS 后将自动采集真实水位。</p>
-      </section>
-
-      <!-- 出口汇总与后台对账 -->
-      <section class="panel" aria-label="出口与后台同步状态">
-        <div class="panel-head">
-          <div>
-            <p class="eyebrow">RECONCILIATION &amp; SYNC</p>
-            <h2>出口汇总与后台对账</h2>
-          </div>
-        </div>
-        <dl class="sync-dl">
-          <div>
-            <dt>活动固定出口</dt>
-            <dd class="mono">{{ monitor.exits.activeReady }} / {{ monitor.exits.activeTotal }} 就绪</dd>
-          </div>
-          <div>
-            <dt>专属热备用</dt>
-            <dd class="mono">{{ monitor.exits.standbyReady }} / {{ monitor.exits.standbyTotal }} 就绪{{ monitor.exits.standbyManual ? `（${monitor.exits.standbyManual} 待人工）` : '' }}</dd>
-          </div>
-          <div>
-            <dt>候选池节点</dt>
-            <dd class="mono">{{ monitor.exits.poolCandidates }} 个</dd>
-          </div>
-          <div>
-            <dt>最近后台对账</dt>
-            <dd class="mono">{{ formatTime(monitor.sync?.lastSyncedAt) }}</dd>
-          </div>
-          <div>
-            <dt>订阅延迟同步队列</dt>
-            <dd :class="monitor.sync?.pendingSubscriptionSync ? 'warn-text' : 'ok-text'">
-              {{ monitor.sync?.pendingSubscriptionSync ? `待自动重试（失败 ${monitor.sync.syncFailureCount} 次）` : '已同步' }}
-            </dd>
-          </div>
-        </dl>
-      </section>
-
-      <!-- 事件流 -->
-      <section class="panel full-span" aria-label="近期运行与恢复事件">
-        <div class="panel-head">
-          <div>
-            <p class="eyebrow">RUNTIME EVENT LOG</p>
-            <h2>近期切换与同步事件</h2>
-          </div>
-          <span class="muted mono">{{ monitor.events.length }} 条</span>
-        </div>
-        <div v-if="monitor.events.length" class="events-list">
-          <article v-for="(ev, idx) in monitor.events" :key="`${ev.timestamp}-${idx}`" class="event-row" :data-severity="ev.severity">
-            <span class="event-time mono">{{ formatTime(ev.timestamp) }}</span>
-            <span class="event-target mono">{{ ev.target }}</span>
-            <span class="event-phase">{{ ev.phase }}</span>
-            <span class="event-msg">{{ ev.message }}</span>
-          </article>
-        </div>
-        <p v-else class="muted-empty">暂无运行切换或异常事件，系统运行平稳。</p>
       </section>
     </div>
-  </AppShell>
+  </CyberShell>
 </template>
-
-<style scoped>
-.monitor-header {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 18px;
-}
-
-.eyebrow {
-  margin: 0 0 4px;
-  color: var(--accent);
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 0.14em;
-}
-
-.monitor-header h1 {
-  margin: 0;
-  font-size: 26px;
-  letter-spacing: -0.03em;
-}
-
-.subtitle {
-  margin: 6px 0 0;
-  color: var(--muted-text);
-  font-size: 13px;
-}
-
-.header-right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.sampled-chip,
-.version-chip {
-  padding: 5px 10px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--panel);
-  color: var(--muted-text);
-  font-size: 11px;
-}
-
-.loading-box {
-  padding: 20px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--panel);
-  color: var(--muted-text);
-}
-
-.monitor-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.panel {
-  position: relative;
-  padding: 14px 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--panel);
-  box-shadow: var(--shadow-soft);
-  overflow: hidden;
-}
-
-.panel::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: linear-gradient(90deg, var(--accent), var(--accent-2));
-  opacity: 0.65;
-}
-
-.full-span {
-  grid-column: 1 / -1;
-}
-
-.panel-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 10px;
-}
-
-.panel-head h2 {
-  margin: 0;
-  font-size: 14.5px;
-}
-
-.layers-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.layer-card {
-  display: grid;
-  gap: 5px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--subtle);
-}
-
-.layer-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.layer-top strong {
-  font-size: 13px;
-}
-
-.layer-badge {
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 700;
-  background: var(--muted-bg);
-  color: var(--muted-text);
-  white-space: nowrap;
-}
-
-.layer-badge[data-status="healthy"] {
-  background: var(--healthy-soft);
-  color: var(--healthy);
-}
-
-.layer-badge[data-status="degraded"],
-.layer-badge[data-status="unverified"] {
-  background: var(--warning-soft);
-  color: var(--warning);
-}
-
-.layer-badge[data-status="unavailable"] {
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-
-.layer-summary {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 650;
-}
-
-.layer-desc {
-  color: var(--muted-text);
-  font-size: 11px;
-  line-height: 1.45;
-}
-
-.metrics-list {
-  display: grid;
-  gap: 14px;
-}
-
-.bar-row {
-  display: grid;
-  gap: 6px;
-}
-
-.bar-label {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-}
-
-.bar-track {
-  height: 5px;
-  border-radius: 999px;
-  background: var(--muted-bg);
-  overflow: hidden;
-}
-
-.bar-fill {
-  height: 100%;
-  border-radius: 999px;
-  transition: width 0.25s ease;
-}
-
-.bar-fill.healthy { background: var(--healthy); }
-.bar-fill.warning { background: var(--warning); }
-.bar-fill.danger { background: var(--danger); }
-
-.sync-dl {
-  display: grid;
-  gap: 10px;
-  margin: 0;
-}
-
-.sync-dl div {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--border-soft);
-  font-size: 13px;
-}
-
-.sync-dl div:last-child {
-  border-bottom: 0;
-  padding-bottom: 0;
-}
-
-.sync-dl dt {
-  color: var(--muted-text);
-}
-
-.sync-dl dd {
-  margin: 0;
-  font-weight: 700;
-}
-
-.ok-text { color: var(--healthy); }
-.warn-text { color: var(--warning); }
-.muted { color: var(--muted-text); font-size: 12px; }
-.muted-empty { margin: 0; color: var(--muted-text); font-size: 13px; }
-
-.events-list {
-  display: grid;
-  gap: 8px;
-  max-height: 360px;
-  overflow-y: auto;
-}
-
-.event-row {
-  display: grid;
-  grid-template-columns: 122px 104px 124px minmax(0, 1fr);
-  gap: 8px;
-  align-items: center;
-  padding: 6px 10px;
-  border-radius: 6px;
-  border: 1px solid var(--border-soft);
-  background: var(--subtle);
-  font-size: 11.5px;
-}
-
-.event-row[data-severity="warning"] {
-  border-left: 3px solid var(--warning);
-}
-
-.event-row[data-severity="error"] {
-  border-left: 3px solid var(--danger);
-}
-
-.event-time { color: var(--muted-text); font-size: 11px; }
-.event-target { font-weight: 700; }
-.event-phase { color: var(--accent); font-weight: 650; }
-.event-msg { color: var(--text-secondary); }
-
-@media (max-width: 1050px) {
-  .layers-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .monitor-grid { grid-template-columns: 1fr; }
-}
-
-@media (max-width: 640px) {
-  .monitor-header { flex-direction: column; align-items: flex-start; }
-  .layers-grid { grid-template-columns: 1fr; }
-  .event-row { grid-template-columns: 1fr; gap: 4px; }
-}
-</style>

@@ -1,41 +1,35 @@
 import { createRouter, createWebHistory } from 'vue-router'
-
-import { apiFetch, setUnauthorizedHandler, type SessionPayload } from '../api/client'
+import { useGateway } from '../composables/useGateway'
 import LoginView from '../views/LoginView.vue'
+import DashboardView from '../views/DashboardView.vue'
+import CandidatesView from '../views/CandidatesView.vue'
 import MonitorView from '../views/MonitorView.vue'
-import VpnPoolView from '../views/VpnPoolView.vue'
-import SocksPoolView from '../views/SocksPoolView.vue'
 import SettingsView from '../views/SettingsView.vue'
-import XUISettingsView from '../views/XUISettingsView.vue'
 
-const router = createRouter({
+export const router = createRouter({
   history: createWebHistory(),
   routes: [
-    { path: '/', name: 'vpn-pool', component: VpnPoolView },
-    { path: '/socks5h', name: 'socks-pool', component: SocksPoolView },
+    { path: '/login', name: 'login', component: LoginView, meta: { public: true } },
+    { path: '/', name: 'dashboard', component: DashboardView },
+    { path: '/pool', name: 'pool', component: CandidatesView },
     { path: '/monitor', name: 'monitor', component: MonitorView },
     { path: '/settings', name: 'settings', component: SettingsView },
-    { path: '/settings/3x-ui', name: 'settings-3x-ui', component: XUISettingsView },
-    { path: '/login', name: 'login', component: LoginView },
+    { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 })
 
 router.beforeEach(async (to) => {
-  if (to.name === 'login') {
-    return true
+  const { state, checkAuth } = useGateway()
+  if (!state.authChecked) {
+    await checkAuth()
   }
-  try {
-    await apiFetch<SessionPayload>('/api/v1/auth/session')
-    return true
-  } catch {
-    return { name: 'login', query: { redirect: to.fullPath } }
+  if (to.meta.public) {
+    return state.authed ? '/' : true
   }
-})
-
-setUnauthorizedHandler(() => {
-  if (router.currentRoute.value.name !== 'login') {
-    void router.replace({ name: 'login' })
+  if (!state.authed) {
+    return '/login'
   }
+  return true
 })
 
 export default router

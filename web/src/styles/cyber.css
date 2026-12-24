@@ -1,0 +1,141 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #040814;
+  --bg-surface: rgba(9, 17, 34, 0.78);
+  --bg-surface-strong: rgba(12, 22, 44, 0.92);
+  --bg-subtle: rgba(15, 28, 54, 0.55);
+
+  --cyan: #00f0ff;
+  --cyan-soft: rgba(0, 240, 255, 0.14);
+  --emerald: #00ff9d;
+  --emerald-soft: rgba(0, 255, 157, 0.14);
+  --amber: #ffb84d;
+  --rose: #ff4d7d;
+
+  --border-hud: rgba(0, 240, 255, 0.2);
+  --border-hud-hover: rgba(0, 240, 255, 0.48);
+  --border-emerald: rgba(0, 255, 157, 0.35);
+
+  --text-primary: #eaf6ff;
+  --text-secondary: #8ea9c9;
+  --text-muted: #5b7699;
+
+  --font-sans: "Inter", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  font-family: var(--font-sans);
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+/* 方案二 Cyber-HUD 暗夜蓝黑网格与柔和顶层冷光 */
+.cyber-canvas {
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(ellipse 75% 45% at 50% -10%, rgba(0, 240, 255, 0.12), transparent 65%),
+    radial-gradient(ellipse 40% 30% at 85% 15%, rgba(0, 255, 157, 0.06), transparent 60%),
+    linear-gradient(rgba(0, 240, 255, 0.032) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 240, 255, 0.032) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 36px 36px, 36px 36px;
+  background-attachment: fixed;
+}
+
+/* Bento 玻璃卡片 + 方案二霓虹微光边框 */
+.hud-card {
+  position: relative;
+  background: var(--bg-surface);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--border-hud);
+  border-radius: 14px;
+  transition: border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.hud-card::before {
+  content: "";
+  position: absolute;
+  inset: 0 18px auto 18px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(0, 240, 255, 0.55), transparent);
+  pointer-events: none;
+}
+
+.hud-card-interactive:hover {
+  border-color: var(--border-hud-hover);
+  background: rgba(12, 23, 46, 0.86);
+}
+
+.hud-pill {
+  background: rgba(8, 17, 34, 0.85);
+  border: 1px solid rgba(0, 240, 255, 0.22);
+  border-radius: 9999px;
+}
+
+.tabular-nums {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 纯本地 GPU 呼吸指示灯（零 VPS 损耗） */
+@keyframes pulseRing {
+  0% {
+    transform: scale(0.92);
+    box-shadow: 0 0 0 0 rgba(0, 255, 157, 0.65);
+  }
+  70% {
+    transform: scale(1);
+    box-shadow: 0 0 0 7px rgba(0, 255, 157, 0);
+  }
+  100% {
+    transform: scale(0.92);
+    box-shadow: 0 0 0 0 rgba(0, 255, 157, 0);
+  }
+}
+
+.status-pulse-emerald {
+  background-color: var(--emerald);
+  animation: pulseRing 2.2s infinite;
+}
+
+@keyframes subtleFlow {
+  from {
+    stroke-dashoffset: 32;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.sparkline-flow {
+  stroke-dasharray: 4 2;
+  animation: subtleFlow 3.5s linear infinite;
+}
+
+/* 自定义深色细滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(4, 8, 20, 0.6);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(0, 240, 255, 0.24);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 240, 255, 0.45);
+}
