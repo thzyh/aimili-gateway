@@ -1,0 +1,97 @@
+package subscription
+
+import (
+	"encoding/base64"
+	"strings"
+	"testing"
+
+	"github.com/thzyh/aimili-gateway/internal/store"
+	"github.com/thzyh/aimili-gateway/internal/v2/router"
+)
+
+func TestRealityKeypairAndMultiClientRender(t *testing.T) {
+	priv, pub, err := GenerateRealityKeypair()
+	if err != nil || priv == "" || pub == "" || priv == pub {
+		t.Fatalf("invalid reality keypair: priv=%q pub=%q err=%v", priv, pub, err)
+	}
+	uuid, err := GenerateUUIDv4()
+	if err != nil || len(uuid) != 36 {
+		t.Fatalf("invalid uuid: %q err=%v", uuid, err)
+	}
+	shortID, err := GenerateRandomHex(4)
+	if err != nil || len(shortID) != 8 {
+		t.Fatalf("invalid short id: %q err=%v", shortID, err)
+	}
+
+	slots := []store.V2InboundSlot{
+		{
+			SlotID:           "slot-1",
+			Protocol:         "vless_reality",
+			PublicPort:       24001,
+			UUID:             uuid,
+			RealityPublicKey: pub,
+			RealityShortID:   shortID,
+			RealitySNI:       "www.microsoft.com",
+			Enabled:          true,
+		},
+		{
+			SlotID:      "slot-2",
+			Protocol:    "hysteria2",
+			PublicPort:  24002,
+			Hy2Password: "hy2secret",
+			Enabled:     true,
+		},
+	}
+	subCfg := store.V2SubscriptionConfig{
+		Token:      "tok123",
+		Domain:     "gw.example.com",
+		PublicHost: "203.0.113.5",
+	}
+	snap := router.RouterSnapshot{
+		Slots: []router.SlotSnapshot{
+			{SlotID: "slot-1", Active: &router.TunnelSnapshot{Country: "JP", Protocol: "softether"}},
+			{SlotID: "slot-2", Active: &router.TunnelSnapshot{Country: "KR", Protocol: "softether"}},
+		},
+	}
+
+	nodes := BuildNodeDescriptors(slots, subCfg, snap, true)
+	if len(nodes) != 2 {
+		t.Fatalf("expected 2 descriptors, got %d", len(nodes))
+	}
+
+	// 1) v2rayN Base64
+	v2Body, ct := Render(FormatV2Ray, nodes)
+	if !strings.HasPrefix(ct, "text/plain") {
+		t.Fatalf("unexpected content-type: %s", ct)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(v2Body)
+	if err != nil {
+		t.Fatalf("invalid base64: %v", err)
+	}
+	text := string(decoded)
+	if !strings.Contains(text, "vless://"+uuid+"@gw.example.com:24001") ||
+		!strings.Contains(text, "flow=xtls-rprx-vision") ||
+		!strings.Contains(text, "hysteria2://hy2secret@gw.example.com:24002") ||
+		!strings.Contains(text, "insecure=0") {
+		t.Fatalf("unexpected v2ray output:\n%s", text)
+	}
+
+	// 2) Clash / Mihomo YAML
+	clashYAML, ct := Render(FormatClash, nodes)
+	if !strings.HasPrefix(ct, "text/yaml") {
+		t.Fatalf("unexpected clash content-type: %s", ct)
+	}
+	if !strings.Contains(clashYAML, "type: vless") ||
+		!strings.Contains(clashYAML, "type: hysteria2") ||
+		!strings.Contains(clashYAML, "skip-cert-verify: false") ||
+		!strings.Contains(clashYAML, "Aimili 自动优选") {
+		t.Fatalf("unexpected clash yaml:\n%s", clashYAML)
+	}
+
+	// 3) Shadowrocket Base64
+	srBody, _ := Render(FormatShadowrocket, nodes)
+	srDecoded, err := base64.StdEncoding.DecodeString(srBody)
+	if err != nil || !strings.Contains(string(srDecoded), "peer=www.microsoft.com") {
+		t.Fatalf("unexpected shadowrocket output: %q err=%v", string(srDecoded), err)
+	}
+}

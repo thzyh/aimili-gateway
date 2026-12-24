@@ -236,6 +236,46 @@ func (r *SlotRouter) RouteDialContext(ctx context.Context, slotID, network, addr
 	return &trackedConn{Conn: conn, lt: lt, releaseFl: releaseFlow}, nil
 }
 
+// RouteListenPacket opens a UDP packet socket inside the slot's current active userspace tunnel (fail-closed).
+func (r *SlotRouter) RouteListenPacket(ctx context.Context, slotID string) (net.PacketConn, error) {
+	r.mu.RLock()
+	slot, ok := r.slots[slotID]
+	r.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrSlotNotFound, slotID)
+	}
+	lt := slot.active.Load()
+	if lt == nil || !lt.acquireConn() {
+		return nil, fmt.Errorf("%w: %s", ErrSlotUnavailable, slotID)
+	}
+	releaseFlow := r.opts.Limiter.TrackFlow()
+	pc, err := lt.session.ListenPacket("udp", "")
+	if err != nil {
+		lt.releaseConn()
+		releaseFlow()
+		return nil, err
+	}
+	return &trackedPacketConn{PacketConn: pc, lt: lt, releaseFl: releaseFlow}, nil
+}
+
+type trackedPacketConn struct {
+	net.PacketConn
+	lt        *liveTunnel
+	releaseFl func()
+	once      sync.Once
+}
+
+func (c *trackedPacketConn) Close() error {
+	err := c.PacketConn.Close()
+	c.once.Do(func() {
+		c.lt.releaseConn()
+		if c.releaseFl != nil {
+			c.releaseFl()
+		}
+	})
+	return err
+}
+
 // dialAndVerify dials a candidate and runs a fail-closed live exit probe before returning a liveTunnel.
 func (r *SlotRouter) dialAndVerify(ctx context.Context, node tunnel.CandidateNode) (*liveTunnel, error) {
 	if r.provider == nil {

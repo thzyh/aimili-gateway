@@ -1,0 +1,853 @@
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/thzyh/aimili-gateway/internal/auth"
+	"github.com/thzyh/aimili-gateway/internal/store"
+	"github.com/thzyh/aimili-gateway/internal/v2/inbound"
+	"github.com/thzyh/aimili-gateway/internal/v2/pool"
+	"github.com/thzyh/aimili-gateway/internal/v2/router"
+	"github.com/thzyh/aimili-gateway/internal/v2/subscription"
+	"github.com/thzyh/aimili-gateway/internal/v2/tlsutil"
+	"github.com/thzyh/aimili-gateway/internal/v2/tunnel"
+)
+
+const (
+	sessionCookieName = "agw_v2_session"
+	sessionTTL        = 7 * 24 * time.Hour
+	basePublicPort    = 24000
+	baseSocksPort     = 25000
+)
+
+// ServerConfig wires all v2 single-binary components into the HTTP + SSE control plane.
+type ServerConfig struct {
+	Store       *store.Store
+	Provider    tunnel.Provider
+	Router      *router.SlotRouter
+	Pool        *pool.Manager
+	Inbound     *inbound.Engine
+	CertMgr     *tlsutil.CertManager
+	StaticUI    http.Handler
+	SSEInterval time.Duration
+	SecureCook  bool
+	StartedAt   time.Time
+}
+
+// Server serves /healthz, /sub/{token}, /api/v2/* (REST + SSE), and the embedded Vue SPA.
+type Server struct {
+	cfg     ServerConfig
+	mux     *http.ServeMux
+	opMu    sync.Mutex
+	started time.Time
+}
+
+// NewServer constructs the v2 HTTP + SSE control-plane router.
+func NewServer(cfg ServerConfig) *Server {
+	if cfg.SSEInterval <= 0 {
+		cfg.SSEInterval = 3 * time.Second
+	}
+	if cfg.StartedAt.IsZero() {
+		cfg.StartedAt = time.Now().UTC()
+	}
+	s := &Server{
+		cfg:     cfg,
+		mux:     http.NewServeMux(),
+		started: cfg.StartedAt,
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /sub/{token}", s.handleSubscriptionDownload)
+
+	s.mux.HandleFunc("POST /api/v2/auth/login", s.handleLogin)
+	s.mux.HandleFunc("POST /api/v2/auth/logout", s.requireAuth(s.handleLogout))
+	s.mux.HandleFunc("GET /api/v2/auth/me", s.requireAuth(s.handleMe))
+
+	s.mux.HandleFunc("GET /api/v2/overview", s.requireAuth(s.handleOverview))
+	s.mux.HandleFunc("GET /api/v2/events", s.requireAuth(s.handleSSE))
+
+	s.mux.HandleFunc("POST /api/v2/slots/{id}/replace", s.requireAuth(s.handleSlotReplace))
+	s.mux.HandleFunc("POST /api/v2/slots/{id}/swap", s.requireAuth(s.handleSlotSwap))
+	s.mux.HandleFunc("POST /api/v2/slots/{id}/protocol", s.requireAuth(s.handleSlotProtocol))
+	s.mux.HandleFunc("POST /api/v2/slots/{id}/speedtest", s.requireAuth(s.handleSlotSpeedtest))
+
+	s.mux.HandleFunc("POST /api/v2/standby/mode", s.requireAuth(s.handleStandbyMode))
+
+	s.mux.HandleFunc("GET /api/v2/candidates", s.requireAuth(s.handleCandidatesList))
+	s.mux.HandleFunc("POST /api/v2/candidates/refresh", s.requireAuth(s.handleCandidatesRefresh))
+	s.mux.HandleFunc("POST /api/v2/candidates/{id}/favorite", s.requireAuth(s.handleCandidateFavorite))
+	s.mux.HandleFunc("POST /api/v2/candidates/{id}/speedtest", s.requireAuth(s.handleCandidateSpeedtest))
+
+	s.mux.HandleFunc("GET /api/v2/subscriptions/info", s.requireAuth(s.handleSubscriptionInfo))
+	s.mux.HandleFunc("PUT /api/v2/subscriptions/settings", s.requireAuth(s.handleSubscriptionSettings))
+
+	if s.cfg.StaticUI != nil {
+		s.mux.Handle("/", s.cfg.StaticUI)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ok",
+		"version": "v2",
+		"uptime":  int64(time.Since(s.started).Seconds()),
+	})
+}
+
+func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.Store == nil {
+			next(w, r)
+			return
+		}
+		cookie, err := r.Cookie(sessionCookieName)
+		if err != nil || strings.TrimSpace(cookie.Value) == "" {
+			writeErr(w, http.StatusUnauthorized, "未登录或会话已失效")
+			return
+		}
+		tokenHash := sha256.Sum256([]byte(cookie.Value))
+		sess, err := s.cfg.Store.GetSession(r.Context(), tokenHash, time.Now().UTC())
+		if err != nil {
+			writeErr(w, http.StatusUnauthorized, "未登录或会话已失效")
+			return
+		}
+		_ = s.cfg.Store.TouchSession(r.Context(), sess.ID, time.Now().UTC())
+		next(w, r)
+	}
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式无效")
+		return
+	}
+	admin, err := s.cfg.Store.GetAdmin(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "尚未初始化管理员账户")
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(body.Username), []byte(admin.Username)) != 1 {
+		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
+		return
+	}
+	ok, err := auth.VerifyPassword(string(admin.PasswordHash), []byte(body.Password))
+	if err != nil || !ok {
+		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
+		return
+	}
+
+	rawToken := make([]byte, 32)
+	rawCSRF := make([]byte, 32)
+	_, _ = rand.Read(rawToken)
+	_, _ = rand.Read(rawCSRF)
+	tokenStr := base64.RawURLEncoding.EncodeToString(rawToken)
+	csrfStr := base64.RawURLEncoding.EncodeToString(rawCSRF)
+
+	now := time.Now().UTC()
+	if err := s.cfg.Store.CreateSession(r.Context(), store.Session{
+		TokenHash:     sha256.Sum256([]byte(tokenStr)),
+		CSRFTokenHash: sha256.Sum256([]byte(csrfStr)),
+		CreatedAt:     now,
+		LastActiveAt:  now,
+		ExpiresAt:     now.Add(sessionTTL),
+	}); err != nil {
+		writeErr(w, http.StatusInternalServerError, "创建会话失败")
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    tokenStr,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.cfg.SecureCook,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(sessionTTL.Seconds()),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"username":   admin.Username,
+		"csrf_token": csrfStr,
+	})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie(sessionCookieName); err == nil && cookie.Value != "" && s.cfg.Store != nil {
+		hash := sha256.Sum256([]byte(cookie.Value))
+		_ = s.cfg.Store.RevokeSession(r.Context(), hash)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.cfg.SecureCook,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	username := "admin"
+	if s.cfg.Store != nil {
+		if admin, err := s.cfg.Store.GetAdmin(r.Context()); err == nil {
+			username = admin.Username
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"username": username})
+}
+
+// OverviewPayload is the unified telemetry & slot snapshot returned by GET /api/v2/overview and SSE.
+type OverviewPayload struct {
+	Host           HostTelemetry            `json:"host"`
+	Router         router.RouterSnapshot    `json:"router"`
+	InboundBySlot  map[string]InboundPublic `json:"inbound_by_slot"`
+	CandidateStats CandidateStats           `json:"candidate_stats"`
+	HasACME        bool                     `json:"has_acme"`
+	Domain         string                   `json:"domain,omitempty"`
+	Timestamp      time.Time                `json:"timestamp"`
+}
+
+// InboundPublic exposes non-sensitive inbound metadata for UI display (never leaks private keys).
+type InboundPublic struct {
+	SlotID     string `json:"slot_id"`
+	Protocol   string `json:"protocol"`
+	PublicPort int    `json:"public_port"`
+	SocksPort  int    `json:"socks_port,omitempty"`
+	Enabled    bool   `json:"enabled"`
+}
+
+// CandidateStats summarizes pool health for the header and dashboard cards.
+type CandidateStats struct {
+	Total       int `json:"total"`
+	Residential int `json:"residential"`
+	Favorites   int `json:"favorites"`
+	VerifiedL2  int `json:"verified_l2"`
+}
+
+func (s *Server) buildOverview(ctx context.Context) OverviewPayload {
+	var rSnap router.RouterSnapshot
+	if s.cfg.Router != nil {
+		rSnap = s.cfg.Router.Snapshot()
+	}
+
+	inMap := make(map[string]InboundPublic)
+	if s.cfg.Store != nil {
+		if slots, err := s.cfg.Store.ListV2InboundSlots(ctx); err == nil {
+			for _, sl := range slots {
+				inMap[sl.SlotID] = InboundPublic{
+					SlotID:     sl.SlotID,
+					Protocol:   sl.Protocol,
+					PublicPort: sl.PublicPort,
+					SocksPort:  sl.SocksPort,
+					Enabled:    sl.Enabled,
+				}
+			}
+		}
+	}
+
+	var stats CandidateStats
+	if s.cfg.Pool != nil {
+		cands := s.cfg.Pool.Candidates()
+		stats.Total = len(cands)
+		for _, c := range cands {
+			if c.IPClass == pool.IPClassResidential {
+				stats.Residential++
+			}
+			if c.Favorite {
+				stats.Favorites++
+			}
+			if c.L2Verified {
+				stats.VerifiedL2++
+			}
+		}
+	}
+
+	var hasACME bool
+	var domain string
+	if s.cfg.CertMgr != nil {
+		hasACME = s.cfg.CertMgr.HasACME()
+		domain = s.cfg.CertMgr.Domain()
+	}
+
+	return OverviewPayload{
+		Host:           ReadHostTelemetry(s.started),
+		Router:         rSnap,
+		InboundBySlot:  inMap,
+		CandidateStats: stats,
+		HasACME:        hasACME,
+		Domain:         domain,
+		Timestamp:      time.Now().UTC(),
+	}
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.buildOverview(r.Context()))
+}
+
+// handleSSE pushes lightweight overview deltas on a single low-frequency SSE connection (default 3s).
+func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	sendFrame := func() bool {
+		payload := s.buildOverview(r.Context())
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "event: overview\ndata: %s\n\n", data); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	if !sendFrame() {
+		return
+	}
+	ticker := time.NewTicker(s.cfg.SSEInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			if !sendFrame() {
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) handleSlotReplace(w http.ResponseWriter, r *http.Request) {
+	slotID := r.PathValue("id")
+	var req struct {
+		NodeID  string `json:"node_id"`
+		Country string `json:"country"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	cand, err := s.resolveCandidate(r.Context(), req.NodeID, req.Country)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "未找到可用候选节点: "+err.Error())
+		return
+	}
+	snap, err := s.cfg.Router.ReplaceSlot(r.Context(), slotID, cand)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "替换节点失败（原健康出口已保留）: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleSlotSwap(w http.ResponseWriter, r *http.Request) {
+	slotID := r.PathValue("id")
+	snap, err := s.cfg.Router.SwapWithStandby(slotID)
+	if err != nil {
+		writeErr(w, http.StatusConflict, "热备互换失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleSlotProtocol(w http.ResponseWriter, r *http.Request) {
+	slotID := r.PathValue("id")
+	var req struct {
+		Protocol string `json:"protocol"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式无效")
+		return
+	}
+	proto := strings.ToLower(strings.TrimSpace(req.Protocol))
+	if proto != "vless_reality" && proto != "hysteria2" && proto != "socks5" {
+		writeErr(w, http.StatusBadRequest, "仅支持 vless_reality / hysteria2 / socks5 协议")
+		return
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	slots, err := s.cfg.Store.ListV2InboundSlots(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var target *store.V2InboundSlot
+	for i := range slots {
+		if slots[i].SlotID == slotID {
+			target = &slots[i]
+			break
+		}
+	}
+	if target == nil {
+		writeErr(w, http.StatusNotFound, "未找到对应出口入站配置")
+		return
+	}
+	target.Protocol = proto
+	target.UpdatedAt = time.Now().UTC()
+
+	if s.cfg.Inbound != nil {
+		if err := s.cfg.Inbound.ReloadSlot(r.Context(), *target); err != nil {
+			writeErr(w, http.StatusInternalServerError, "单槽协议热切换失败: "+err.Error())
+			return
+		}
+	}
+	if err := s.cfg.Store.UpsertV2InboundSlot(r.Context(), *target); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, InboundPublic{
+		SlotID:     target.SlotID,
+		Protocol:   target.Protocol,
+		PublicPort: target.PublicPort,
+		SocksPort:  target.SocksPort,
+		Enabled:    target.Enabled,
+	})
+}
+
+func (s *Server) handleSlotSpeedtest(w http.ResponseWriter, r *http.Request) {
+	slotID := r.PathValue("id")
+	snap := s.cfg.Router.Snapshot()
+	var target *router.TunnelSnapshot
+	for _, sl := range snap.Slots {
+		if sl.SlotID == slotID && sl.Active != nil {
+			target = sl.Active
+			break
+		}
+	}
+	if target == nil {
+		writeErr(w, http.StatusConflict, "该出口当前离线")
+		return
+	}
+	cand, err := s.resolveCandidate(r.Context(), target.NodeID, target.Country)
+	if err != nil {
+		cand = tunnel.CandidateNode{ID: target.NodeID, IP: target.IP, Country: target.Country, SEPort: target.RemotePort}
+	}
+	sess, err := s.cfg.Provider.Dial(r.Context(), cand)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "测速连接失败: "+err.Error())
+		return
+	}
+	defer sess.Close()
+	res, err := s.cfg.Provider.Speedtest(r.Context(), sess, 1500000)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "下载测速失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleStandbyMode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		StandbyMode       string `json:"standby_mode"`
+		SharedStandbySize int    `json:"shared_standby_size"`
+		SlotCount         int    `json:"slot_count"`
+		PoolCapacity      int    `json:"pool_capacity"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式无效")
+		return
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	cur, err := s.cfg.Store.GetV2RouterSettings(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if req.StandbyMode != "" {
+		cur.StandbyMode = req.StandbyMode
+	}
+	if req.SharedStandbySize > 0 {
+		cur.SharedStandbySize = req.SharedStandbySize
+	}
+	if req.SlotCount > 0 {
+		cur.SlotCount = req.SlotCount
+	}
+	if req.PoolCapacity > 0 {
+		cur.PoolCapacity = req.PoolCapacity
+	}
+	cur.UpdatedAt = time.Now().UTC()
+
+	if err := s.cfg.Router.SetSlotCount(cur.SlotCount); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.cfg.Router.SetStandbyMode(router.StandbyMode(cur.StandbyMode), cur.SharedStandbySize); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := EnsureInboundSlots(r.Context(), s.cfg.Store, cur.SlotCount); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.cfg.Inbound != nil {
+		if slots, err := s.cfg.Store.ListV2InboundSlots(r.Context()); err == nil {
+			_ = s.cfg.Inbound.ApplySlots(r.Context(), slots)
+		}
+	}
+	if err := s.cfg.Store.SaveV2RouterSettings(r.Context(), cur); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, cur)
+}
+
+func (s *Server) handleCandidatesList(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Pool == nil {
+		writeJSON(w, http.StatusOK, []pool.CandidateEntry{})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.cfg.Pool.Candidates())
+}
+
+func (s *Server) handleCandidatesRefresh(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Pool == nil {
+		writeErr(w, http.StatusServiceUnavailable, "候选池未初始化")
+		return
+	}
+	list, err := s.cfg.Pool.Refresh(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "刷新候选池失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":      len(list),
+		"candidates": list,
+	})
+}
+
+func (s *Server) handleCandidateFavorite(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	var req struct {
+		Enabled  bool   `json:"enabled"`
+		IP       string `json:"ip"`
+		HostName string `json:"host_name"`
+		Country  string `json:"country"`
+		Note     string `json:"note"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式无效")
+		return
+	}
+	if req.IP == "" {
+		req.IP = nodeID
+	}
+	if err := s.cfg.Pool.SetFavorite(r.Context(), store.V2Favorite{
+		NodeID:   nodeID,
+		IP:       req.IP,
+		HostName: req.HostName,
+		Country:  req.Country,
+		Note:     req.Note,
+	}, req.Enabled); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"node_id": nodeID, "favorite": req.Enabled})
+}
+
+func (s *Server) handleCandidateSpeedtest(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	cand, err := s.resolveCandidate(r.Context(), nodeID, "")
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "候选节点不存在")
+		return
+	}
+	sess, err := s.cfg.Provider.Dial(r.Context(), cand)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "临时隧道拨号失败: "+err.Error())
+		return
+	}
+	defer sess.Close()
+	res, err := s.cfg.Provider.Speedtest(r.Context(), sess, 1500000)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "单节点测速失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSubscriptionInfo(w http.ResponseWriter, r *http.Request) {
+	subCfg, ok, err := s.cfg.Store.GetV2SubscriptionConfig(r.Context())
+	if err != nil || !ok {
+		writeErr(w, http.StatusInternalServerError, "订阅配置未初始化")
+		return
+	}
+	scheme := "https"
+	if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "http"
+	}
+	baseHost := r.Host
+	if subCfg.Domain != "" {
+		baseHost = subCfg.Domain
+		scheme = "https"
+	}
+	baseURL := fmt.Sprintf("%s://%s/sub/%s", scheme, baseHost, subCfg.Token)
+
+	slots, _ := s.cfg.Store.ListV2InboundSlots(r.Context())
+	var snap router.RouterSnapshot
+	if s.cfg.Router != nil {
+		snap = s.cfg.Router.Snapshot()
+	}
+	hasACME := s.cfg.CertMgr != nil && s.cfg.CertMgr.HasACME()
+	nodes := subscription.BuildNodeDescriptors(slots, subCfg, snap, hasACME)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"public_host": subCfg.PublicHost,
+		"domain":      subCfg.Domain,
+		"has_acme":    hasACME,
+		"urls": map[string]string{
+			"v2ray":        baseURL + "?format=v2ray",
+			"clash":        baseURL + "?format=clash",
+			"shadowrocket": baseURL + "?format=shadowrocket",
+		},
+		"node_count": len(nodes),
+	})
+}
+
+func (s *Server) handleSubscriptionSettings(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PublicHost  string `json:"public_host"`
+		Domain      string `json:"domain"`
+		RotateToken bool   `json:"rotate_token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式无效")
+		return
+	}
+	cur, _, err := s.cfg.Store.GetV2SubscriptionConfig(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if req.PublicHost != "" {
+		cur.PublicHost = strings.TrimSpace(req.PublicHost)
+	}
+	cur.Domain = strings.TrimSpace(strings.ToLower(req.Domain))
+	if req.RotateToken || cur.Token == "" {
+		tok, err := subscription.GenerateRandomHex(16)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		cur.Token = tok
+	}
+	cur.UpdatedAt = time.Now().UTC()
+	if err := s.cfg.Store.SaveV2SubscriptionConfig(r.Context(), cur); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"public_host": cur.PublicHost,
+		"domain":      cur.Domain,
+	})
+}
+
+func (s *Server) handleSubscriptionDownload(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
+	subCfg, ok, err := s.cfg.Store.GetV2SubscriptionConfig(r.Context())
+	if err != nil || !ok || subtle.ConstantTimeCompare([]byte(token), []byte(subCfg.Token)) != 1 {
+		http.Error(w, "invalid subscription token", http.StatusForbidden)
+		return
+	}
+	slots, err := s.cfg.Store.ListV2InboundSlots(r.Context())
+	if err != nil {
+		http.Error(w, "failed to load slots", http.StatusInternalServerError)
+		return
+	}
+	var snap router.RouterSnapshot
+	if s.cfg.Router != nil {
+		snap = s.cfg.Router.Snapshot()
+	}
+	hasACME := s.cfg.CertMgr != nil && s.cfg.CertMgr.HasACME()
+	nodes := subscription.BuildNodeDescriptors(slots, subCfg, snap, hasACME)
+	format := subscription.ParseFormat(r.URL.Query().Get("format"))
+	body, ct := subscription.Render(format, nodes)
+
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Profile-Update-Interval", "6")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(body))
+}
+
+func (s *Server) resolveCandidate(ctx context.Context, nodeID, country string) (tunnel.CandidateNode, error) {
+	if s.cfg.Pool == nil {
+		return tunnel.CandidateNode{}, errors.New("candidate pool unavailable")
+	}
+	if nodeID != "" {
+		for _, c := range s.cfg.Pool.Candidates() {
+			if c.NodeID == nodeID {
+				return c.ToTunnelCandidate(), nil
+			}
+		}
+		return tunnel.CandidateNode{}, fmt.Errorf("node %s not found", nodeID)
+	}
+	var exclude map[string]bool
+	if s.cfg.Router != nil {
+		exclude = s.cfg.Router.UsedNodeIDs()
+	}
+	return s.cfg.Pool.PickCandidate(ctx, country, exclude)
+}
+
+// EnsureInboundSlots guarantees persistent slot identities exist for slot-1..slot-N without rotating existing keys.
+func EnsureInboundSlots(ctx context.Context, st *store.Store, count int) error {
+	if st == nil {
+		return nil
+	}
+	existing, err := st.ListV2InboundSlots(ctx)
+	if err != nil {
+		return err
+	}
+	byID := make(map[string]store.V2InboundSlot, len(existing))
+	for _, sl := range existing {
+		byID[sl.SlotID] = sl
+	}
+	now := time.Now().UTC()
+	for i := 1; i <= count; i++ {
+		id := fmt.Sprintf("slot-%d", i)
+		if sl, ok := byID[id]; ok {
+			if !sl.Enabled {
+				sl.Enabled = true
+				sl.UpdatedAt = now
+				if err := st.UpsertV2InboundSlot(ctx, sl); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		uuid, err := subscription.GenerateUUIDv4()
+		if err != nil {
+			return err
+		}
+		priv, pub, err := subscription.GenerateRealityKeypair()
+		if err != nil {
+			return err
+		}
+		sid, err := subscription.GenerateRandomHex(4)
+		if err != nil {
+			return err
+		}
+		hy2Pass, err := subscription.GenerateRandomHex(12)
+		if err != nil {
+			return err
+		}
+		if err := st.UpsertV2InboundSlot(ctx, store.V2InboundSlot{
+			SlotID:            id,
+			Protocol:          "vless_reality",
+			PublicPort:        basePublicPort + i,
+			SocksPort:         baseSocksPort + i,
+			UUID:              uuid,
+			Hy2Password:       hy2Pass,
+			RealityPrivateKey: priv,
+			RealityPublicKey:  pub,
+			RealityShortID:    sid,
+			RealitySNI:        "www.microsoft.com",
+			Enabled:           true,
+			UpdatedAt:         now,
+		}); err != nil {
+			return err
+		}
+	}
+	// Disable excess slots when shrinking without deleting their identity keys.
+	for _, sl := range existing {
+		var idx int
+		if _, err := fmt.Sscanf(sl.SlotID, "slot-%d", &idx); err == nil && idx > count && sl.Enabled {
+			sl.Enabled = false
+			sl.UpdatedAt = now
+			if err := st.UpsertV2InboundSlot(ctx, sl); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// EnsureSubscriptionConfig creates a persistent subscription token and default SOCKS5 creds on first boot.
+func EnsureSubscriptionConfig(ctx context.Context, st *store.Store, domain, publicHost string) (store.V2SubscriptionConfig, error) {
+	cfg, ok, err := st.GetV2SubscriptionConfig(ctx)
+	if err != nil {
+		return store.V2SubscriptionConfig{}, err
+	}
+	if ok && cfg.Token != "" {
+		changed := false
+		if domain != "" && cfg.Domain == "" {
+			cfg.Domain = domain
+			changed = true
+		}
+		if publicHost != "" && cfg.PublicHost == "" {
+			cfg.PublicHost = publicHost
+			changed = true
+		}
+		if changed {
+			cfg.UpdatedAt = time.Now().UTC()
+			_ = st.SaveV2SubscriptionConfig(ctx, cfg)
+		}
+		return cfg, nil
+	}
+	tok, err := subscription.GenerateRandomHex(16)
+	if err != nil {
+		return store.V2SubscriptionConfig{}, err
+	}
+	pass, err := subscription.GenerateRandomHex(10)
+	if err != nil {
+		return store.V2SubscriptionConfig{}, err
+	}
+	cfg = store.V2SubscriptionConfig{
+		Token:      tok,
+		PublicHost: publicHost,
+		Domain:     domain,
+		SocksUser:  "aimili",
+		SocksPass:  pass,
+		UpdatedAt:  time.Now().UTC(),
+	}
+	if err := st.SaveV2SubscriptionConfig(ctx, cfg); err != nil {
+		return store.V2SubscriptionConfig{}, err
+	}
+	return cfg, nil
+}

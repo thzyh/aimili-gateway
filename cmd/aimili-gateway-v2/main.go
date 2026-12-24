@@ -1,0 +1,231 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"syscall"
+	"time"
+
+	"github.com/thzyh/aimili-gateway/internal/auth"
+	"github.com/thzyh/aimili-gateway/internal/store"
+	"github.com/thzyh/aimili-gateway/internal/v2/api"
+	"github.com/thzyh/aimili-gateway/internal/v2/inbound"
+	"github.com/thzyh/aimili-gateway/internal/v2/pool"
+	"github.com/thzyh/aimili-gateway/internal/v2/router"
+	"github.com/thzyh/aimili-gateway/internal/v2/subscription"
+	"github.com/thzyh/aimili-gateway/internal/v2/tlsutil"
+	"github.com/thzyh/aimili-gateway/internal/v2/tunnel"
+	"github.com/thzyh/aimili-gateway/internal/webassets"
+)
+
+func main() {
+	dataDir := flag.String("data-dir", "/var/lib/aimili-gateway", "persistent state directory")
+	httpsAddr := flag.String("https-addr", ":443", "HTTPS control panel listen address")
+	httpAddr := flag.String("http-addr", ":80", "HTTP ACME challenge & redirect listen address (empty to disable)")
+	domain := flag.String("domain", "", "public domain for automatic ACME HTTPS + Hysteria2 cert")
+	publicHost := flag.String("public-host", "", "public IPv4/host for client subscriptions")
+	memLimitMiB := flag.Int64("mem-limit-mib", 200, "Go soft memory limit in MiB")
+	flag.Parse()
+
+	if *memLimitMiB > 0 {
+		debug.SetMemoryLimit(*memLimitMiB << 20)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
+		log.Fatalf("create data-dir: %v", err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(*dataDir, "gateway.db"))
+	if err != nil {
+		log.Fatalf("open sqlite store: %v", err)
+	}
+	defer st.Close()
+
+	// Ensure initial admin account exists (first boot prints generated password once to stderr/journal).
+	if _, err := st.GetAdmin(ctx); errors.Is(err, store.ErrAdminNotFound) {
+		initPass, gerr := subscription.GenerateRandomHex(12)
+		if gerr != nil {
+			log.Fatalf("generate initial admin password: %v", gerr)
+		}
+		hash, herr := auth.HashPassword([]byte(initPass))
+		if herr != nil {
+			log.Fatalf("hash initial admin password: %v", herr)
+		}
+		now := time.Now().UTC()
+		if cerr := st.CreateAdmin(ctx, store.Admin{
+			Username:          "admin",
+			PasswordHash:      []byte(hash),
+			CreatedAt:         now,
+			SecurityUpdatedAt: now,
+		}); cerr == nil {
+			log.Printf("[INIT] created default administrator account: username=admin (initial password saved in %s/initial-admin.txt)", *dataDir)
+			_ = os.WriteFile(filepath.Join(*dataDir, "initial-admin.txt"), []byte("username=admin\npassword="+initPass+"\n"), 0o600)
+		}
+	}
+
+	routerCfg, err := st.GetV2RouterSettings(ctx)
+	if err != nil {
+		log.Fatalf("load router settings: %v", err)
+	}
+	if err := api.EnsureInboundSlots(ctx, st, routerCfg.SlotCount); err != nil {
+		log.Fatalf("ensure inbound slots: %v", err)
+	}
+	subCfg, err := api.EnsureSubscriptionConfig(ctx, st, *domain, *publicHost)
+	if err != nil {
+		log.Fatalf("ensure subscription config: %v", err)
+	}
+
+	effectiveDomain := subCfg.Domain
+	if *domain != "" {
+		effectiveDomain = *domain
+	}
+	certMgr, err := tlsutil.NewCertManager(*dataDir, effectiveDomain, subCfg.PublicHost)
+	if err != nil {
+		log.Fatalf("init cert manager: %v", err)
+	}
+
+	limiter := tunnel.NewConcurrencyLimiter(2, 1, 32)
+	memGuard := tunnel.NewMemoryGuard(96)
+	provider := tunnel.NewGovpnProvider(tunnel.GovpnOptions{
+		PreferSoftEther: true,
+		AllowOpenVPN:    true,
+		Limiter:         limiter,
+	})
+
+	poolMgr := pool.NewManager(pool.ManagerOptions{
+		Capacity:    routerCfg.PoolCapacity,
+		Provider:    provider,
+		Store:       st,
+		Limiter:     limiter,
+		MemoryGuard: memGuard,
+	})
+	if err := poolMgr.LoadState(ctx); err != nil {
+		log.Printf("[WARN] load pool state: %v", err)
+	}
+
+	slotRouter := router.NewSlotRouter(provider, router.Options{
+		DefaultSlotCount:  routerCfg.SlotCount,
+		StandbyMode:       router.StandbyMode(routerCfg.StandbyMode),
+		SharedStandbySize: routerCfg.SharedStandbySize,
+		MaxSessionAge:     45 * time.Minute,
+		HealthyInterval:   90 * time.Second,
+		DegradedInterval:  20 * time.Second,
+		FailThreshold:     2,
+		Limiter:           limiter,
+		MemoryGuard:       memGuard,
+		Supplier:          poolMgr,
+		OnNodeFailed: func(nodeID, reason string) {
+			poolMgr.RecordFailure(context.Background(), nodeID, reason)
+		},
+		OnNodeSucceeded: func(nodeID, exitIP string, ttfb time.Duration) {
+			poolMgr.RecordSuccess(context.Background(), nodeID, exitIP, ttfb)
+		},
+	})
+	defer slotRouter.Close()
+
+	inboundEng := inbound.NewEngine(slotRouter, inbound.EngineOptions{
+		ListenAddr: "0.0.0.0",
+		SocksUser:  subCfg.SocksUser,
+		SocksPass:  subCfg.SocksPass,
+		CertMgr:    certMgr,
+	})
+	defer inboundEng.Close()
+
+	if slots, err := st.ListV2InboundSlots(ctx); err == nil {
+		if err := inboundEng.ApplySlots(ctx, slots); err != nil {
+			log.Printf("[WARN] apply inbound slots: %v", err)
+		}
+	}
+
+	// Background pool refresh + 45m anti-aging & adaptive maintenance loop.
+	go func() {
+		if _, err := poolMgr.Refresh(ctx); err != nil {
+			log.Printf("[WARN] initial pool refresh: %v", err)
+		}
+		slotRouter.MaintainOnce(ctx)
+
+		maintTicker := time.NewTicker(20 * time.Second)
+		refreshTicker := time.NewTicker(20 * time.Minute)
+		defer maintTicker.Stop()
+		defer refreshTicker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-maintTicker.C:
+				slotRouter.MaintainOnce(ctx)
+			case <-refreshTicker.C:
+				if memGuard.AllowLowPriority() == nil {
+					_, _ = poolMgr.Refresh(ctx)
+				}
+			}
+		}
+	}()
+
+	uiHandler := webassets.Handler(webassets.Options{APIVersion: "v2"})
+	apiSrv := api.NewServer(api.ServerConfig{
+		Store:       st,
+		Provider:    provider,
+		Router:      slotRouter,
+		Pool:        poolMgr,
+		Inbound:     inboundEng,
+		CertMgr:     certMgr,
+		StaticUI:    uiHandler,
+		SSEInterval: 3 * time.Second,
+		SecureCook:  true,
+		StartedAt:   time.Now().UTC(),
+	})
+
+	httpsSrv := &http.Server{
+		Addr:              *httpsAddr,
+		Handler:           apiSrv,
+		TLSConfig:         certMgr.TLSConfig(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	var httpSrv *http.Server
+	if *httpAddr != "" {
+		httpSrv = &http.Server{
+			Addr: *httpAddr,
+			Handler: certMgr.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				target := "https://" + r.Host + r.URL.RequestURI()
+				http.Redirect(w, r, target, http.StatusMovedPermanently)
+			})),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		go func() {
+			log.Printf("[HTTP] listening on %s (ACME HTTP-01 + HTTPS redirect)", *httpAddr)
+			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("[HTTP] stopped: %v", err)
+			}
+		}()
+	}
+
+	go func() {
+		log.Printf("[HTTPS] Aimili Gateway v2 listening on %s (slots=%d, standby=%s, acme=%t)",
+			*httpsAddr, routerCfg.SlotCount, routerCfg.StandbyMode, certMgr.HasACME())
+		if err := httpsSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("https server failed: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Printf("[SHUTDOWN] draining Aimili Gateway v2...")
+	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = httpsSrv.Shutdown(shutCtx)
+	if httpSrv != nil {
+		_ = httpSrv.Shutdown(shutCtx)
+	}
+}
