@@ -880,8 +880,12 @@ func (m *Manager) recordProbeOutcome(ctx context.Context, entry CandidateEntry, 
 			delete(m.cooldowns, entry.NodeID)
 			clearedCooldown = true
 		}
+		updatedCand := false
 		for i := range m.candidates {
 			if m.candidates[i].NodeID == entry.NodeID {
+				if !m.candidates[i].L2Verified {
+					updatedCand = true
+				}
 				m.candidates[i].L2Verified = true
 				m.candidates[i].L2TTFBMs = ms
 				m.candidates[i].RecentChecks = h.RecentChecks
@@ -894,7 +898,7 @@ func (m *Manager) recordProbeOutcome(ctx context.Context, entry CandidateEntry, 
 				m.candidates[i].QualityScore = ComputeQualityScore(m.candidates[i])
 			}
 		}
-		if clearedCooldown {
+		if clearedCooldown || updatedCand {
 			m.countryStats = computeCountryStats(m.lastRawRows, m.candidates)
 			m.bumpRevisionLocked()
 		}
