@@ -48,14 +48,17 @@ type ProbeResult struct {
 	CheckedAt time.Time     `json:"checked_at"`
 }
 
-// SpeedtestResult is the result of an on-demand streaming download test through a tunnel.
+// SpeedtestResult is the result of an on-demand streaming download & upload test through a tunnel.
 type SpeedtestResult struct {
-	ExitIP       string        `json:"exit_ip"`
-	TTFB         time.Duration `json:"ttfb"`
-	DownloadMbps float64       `json:"download_mbps"`
-	BytesRead    int64         `json:"bytes_read"`
-	Duration     time.Duration `json:"duration"`
-	CheckedAt    time.Time     `json:"checked_at"`
+	ExitIP         string        `json:"exit_ip"`
+	TTFB           time.Duration `json:"ttfb"`
+	DownloadMbps   float64       `json:"download_mbps"`
+	UploadMbps     float64       `json:"upload_mbps"`
+	BytesRead      int64         `json:"bytes_read"`
+	BytesUploaded  int64         `json:"bytes_uploaded"`
+	Duration       time.Duration `json:"duration"`
+	UploadDuration time.Duration `json:"upload_duration"`
+	CheckedAt      time.Time     `json:"checked_at"`
 }
 
 // Session represents a live isolated userspace VPN tunnel session.

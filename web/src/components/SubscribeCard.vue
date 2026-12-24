@@ -54,9 +54,9 @@ const healthSummary = computed(() => {
 <template>
   <!-- h-full flex-col 保证右侧双卡总高度与左侧 2x2 出口 + 热备条底边严格齐平 -->
   <div class="flex h-full flex-col gap-4">
-    <!-- 一键三端订阅卡片 -->
+    <!-- 一键三端订阅卡片：二维码容器 flex-1 居中铺满并放大至 212px，消除下方空位 -->
     <section class="hud-card flex flex-1 flex-col justify-between p-5">
-      <div>
+      <div class="flex flex-1 flex-col">
         <div class="mb-3 flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <QrCode class="h-4 w-4 text-[#00F0FF]" />
@@ -95,10 +95,10 @@ const healthSummary = computed(() => {
           </button>
         </div>
 
-        <!-- 本地零外网二维码 -->
-        <div class="mb-3.5 flex flex-col items-center justify-center rounded-xl border border-[#00F0FF]/15 bg-[#040814]/60 py-3.5">
-          <LocalQrCode :value="currentUrl" :size="146" />
-          <p class="mt-2 text-[11px] text-[#8EA9C9]">
+        <!-- 本地零外网大号二维码（自适应撑满空余区域） -->
+        <div class="mb-3.5 flex flex-1 flex-col items-center justify-center rounded-xl border border-[#00F0FF]/15 bg-[#040814]/60 px-4 py-4">
+          <LocalQrCode :value="currentUrl" :size="212" />
+          <p class="mt-3 text-[11px] text-[#8EA9C9]">
             本地实时渲染 · 覆盖 {{ subInfo?.node_count ?? 0 }} 条活跃入站
           </p>
         </div>

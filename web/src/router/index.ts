@@ -3,7 +3,6 @@ import { useGateway } from '../composables/useGateway'
 import LoginView from '../views/LoginView.vue'
 import DashboardView from '../views/DashboardView.vue'
 import SocksPoolView from '../views/SocksPoolView.vue'
-import MonitorView from '../views/MonitorView.vue'
 import SettingsView from '../views/SettingsView.vue'
 
 export const router = createRouter({
@@ -12,8 +11,8 @@ export const router = createRouter({
     { path: '/login', name: 'login', component: LoginView, meta: { public: true } },
     { path: '/', name: 'dashboard', component: DashboardView },
     { path: '/socks5h', name: 'socks5h', component: SocksPoolView },
-    { path: '/monitor', name: 'monitor', component: MonitorView },
     { path: '/settings', name: 'settings', component: SettingsView },
+    { path: '/monitor', redirect: '/' },
     { path: '/pool', redirect: '/' },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],

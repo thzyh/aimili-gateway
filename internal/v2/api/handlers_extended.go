@@ -76,10 +76,6 @@ func (s *Server) runSlotSpeedtest(ctx context.Context, slotID string) (Speedtest
 	s.speedMu.Lock()
 	s.slotSpeedtests[slotID] = rec
 	s.speedMu.Unlock()
-	if s.cfg.Router != nil {
-		s.cfg.Router.RecordEvent("success", strings.Replace(slotID, "slot-", "出口 ", 1), "测速完成",
-			fmt.Sprintf("%.2f Mbps · 首包 %dms（%s）", rec.DownloadMbps, rec.TTFBMs, rec.Diagnosis))
-	}
 	return rec, nil
 }
 
@@ -160,18 +156,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
-	if s.cfg.Router != nil {
-		s.cfg.Router.RecordEvent("info", "账户安全", "修改密码", "管理员密码已更新，历史会话已吊销")
-	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-}
-
-func (s *Server) handleEventsLog(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.Router == nil {
-		writeJSON(w, http.StatusOK, []router.RuntimeEvent{})
-		return
-	}
-	writeJSON(w, http.StatusOK, s.cfg.Router.Events(100))
 }
 
 func (s *Server) handleSlotCheck(w http.ResponseWriter, r *http.Request) {
@@ -211,11 +196,6 @@ func (s *Server) handleSlotCountry(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Store != nil {
 		_ = s.cfg.Store.UpdateV2SlotDesiredCountry(r.Context(), slotID, country)
 	}
-	label := "不限国家"
-	if country != "" {
-		label = "优先锁定 " + country
-	}
-	s.cfg.Router.RecordEvent("info", strings.Replace(slotID, "slot-", "出口 ", 1), "国家偏好", "已设置为 "+label)
 	writeJSON(w, http.StatusOK, map[string]string{
 		"slot_id":         slotID,
 		"desired_country": country,
@@ -325,6 +305,40 @@ func (s *Server) handleStandbyRetry(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snap)
 }
 
+func (s *Server) handleSharedStandbyReplace(w http.ResponseWriter, r *http.Request) {
+	targetNodeID := r.PathValue("id")
+	var req struct {
+		NodeID  string `json:"node_id"`
+		Country string `json:"country"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	cand, err := s.resolveCandidate(r.Context(), req.NodeID, req.Country)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "未找到可用候选节点: "+err.Error())
+		return
+	}
+	snap, err := s.cfg.Router.ReplaceSharedStandby(r.Context(), targetNodeID, cand)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "替换共享热备失败（原热备已保留）: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleSharedStandbySpeedtest(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	res, err := s.cfg.Router.SpeedtestSharedStandby(r.Context(), nodeID)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "共享热备测速失败: "+err.Error())
+		return
+	}
+	rec := buildSpeedtestRecord(res)
+	s.speedMu.Lock()
+	s.sharedStandbySpeedtests[nodeID] = rec
+	s.speedMu.Unlock()
+	writeJSON(w, http.StatusOK, rec)
+}
+
 func (s *Server) handleCandidateCountries(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Pool == nil {
 		writeJSON(w, http.StatusOK, []pool.CountryAvailability{})
@@ -399,13 +413,6 @@ func (s *Server) handleCooldownClear(w http.ResponseWriter, r *http.Request) {
 	if err := s.cfg.Pool.ClearCooldown(r.Context(), nodeID); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	if s.cfg.Router != nil {
-		if nodeID == "" {
-			s.cfg.Router.RecordEvent("info", "候选池", "解除冷却", "已清空全部节点失败冷却状态")
-		} else {
-			s.cfg.Router.RecordEvent("info", "候选池", "解除冷却", "已解除节点 "+nodeID+" 的冷却状态")
-		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":     "ok",
@@ -573,13 +580,6 @@ func (s *Server) handleSocksPolicyUpdate(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.cfg.Router != nil {
-		stateTxt := "仅本机回环"
-		if cur.SocksPublicEnabled {
-			stateTxt = "已开放公网"
-		}
-		s.cfg.Router.RecordEvent("info", "SOCKS5H", "访问策略", "已更新为："+stateTxt)
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"public_enabled": cur.SocksPublicEnabled,
 		"allowlist":      cur.SocksAllowlist,
@@ -622,9 +622,6 @@ func (s *Server) handleSocksAuthorizeCurrent(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.cfg.Router != nil {
-		s.cfg.Router.RecordEvent("success", "SOCKS5H", "快速授权", "已开启公网并仅放行当前 IP："+clientIP)
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"public_enabled": true,
 		"allowlist":      clientIP,
@@ -666,9 +663,6 @@ func (s *Server) handleSocksRotateCreds(w http.ResponseWriter, r *http.Request) 
 	if err := s.cfg.Store.SaveV2SubscriptionConfig(r.Context(), cur); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	if s.cfg.Router != nil {
-		s.cfg.Router.RecordEvent("warning", "SOCKS5H", "轮换凭据", "已随机更换全部 SOCKS5H 用户名与密码（零中断生效）")
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"username": cur.SocksUser,

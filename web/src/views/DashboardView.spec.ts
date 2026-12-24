@@ -103,6 +103,7 @@ const mockOverview: OverviewPayload = {
     'slot-1': {
       exit_ip: '126.34.160.86',
       download_mbps: 14.52,
+      upload_mbps: 6.18,
       bytes_read: 1500000,
       ttfb_ms: 180,
       checked_at: '2026-12-24T06:12:00Z',
@@ -191,7 +192,7 @@ describe('Aimili 网关中文控制台验收测试', () => {
     state.authed = true
     state.authChecked = true
     state.username = 'admin'
-    state.dismissedSpeeds = { slot: {}, standby: {}, candidate: {} }
+    state.dismissedSpeeds = { slot: {}, standby: {}, sharedStandby: {}, candidate: {} }
     state.slotSpeedtests = {}
     recordOverview(JSON.parse(JSON.stringify(mockOverview)))
     state.candidates = JSON.parse(JSON.stringify(mockCandidates))
@@ -221,7 +222,12 @@ describe('Aimili 网关中文控制台验收测试', () => {
     expect(text).toContain('候选节点池')
     expect(text).toContain('补充该国节点')
     expect(text).toContain('14.52 Mbps')
+    expect(text).toContain('6.18 Mbps')
     expect(text).toContain('极速')
+    expect(text).toContain('网关进程内存 (RSS)')
+    expect(text).toContain('热备 1')
+    expect(text).not.toContain('运行监控')
+    expect(text).not.toContain('近期切换与运行事件')
     expect(text).not.toContain('出口 #')
     expect(text).not.toContain('住宅候选节点池')
     expect(text).not.toMatch(/\bAimili 网关\s*v2\b/i)
@@ -234,11 +240,12 @@ describe('Aimili 网关中文控制台验收测试', () => {
     expect(wrapper.text()).not.toContain('14.52 Mbps')
     expect(window.localStorage.getItem('aimili-gateway:dismissed-speedtests:v1')).toContain('14.520')
 
-    // 点击“换节点”应弹出选择框而非盲换
+    // 点击“换节点”应弹出选择框，且弹窗内自带候选测速按钮
     const replaceBtn = wrapper.findAll('button').find((b) => b.text().trim() === '换节点')
     expect(replaceBtn).toBeTruthy()
     await replaceBtn!.trigger('click')
     expect(wrapper.text()).toContain('为 出口 1 选择替换节点')
     expect(wrapper.text()).toContain('智能推荐最优')
+    expect(wrapper.find('[role="dialog"]').text()).toContain('测速')
   })
 })

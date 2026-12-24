@@ -64,10 +64,11 @@ type Server struct {
 	opMu    sync.Mutex
 	started time.Time
 
-	speedMu           sync.RWMutex
-	slotSpeedtests    map[string]SpeedtestRecord
-	standbySpeedtests map[string]SpeedtestRecord
-	candSpeedtests    map[string]SpeedtestRecord
+	speedMu                 sync.RWMutex
+	slotSpeedtests          map[string]SpeedtestRecord
+	standbySpeedtests       map[string]SpeedtestRecord
+	sharedStandbySpeedtests map[string]SpeedtestRecord
+	candSpeedtests          map[string]SpeedtestRecord
 }
 
 // NewServer constructs the v2 HTTP + SSE control-plane router.
@@ -79,12 +80,13 @@ func NewServer(cfg ServerConfig) *Server {
 		cfg.StartedAt = time.Now().UTC()
 	}
 	s := &Server{
-		cfg:               cfg,
-		mux:               http.NewServeMux(),
-		started:           cfg.StartedAt,
-		slotSpeedtests:    make(map[string]SpeedtestRecord),
-		standbySpeedtests: make(map[string]SpeedtestRecord),
-		candSpeedtests:    make(map[string]SpeedtestRecord),
+		cfg:                     cfg,
+		mux:                     http.NewServeMux(),
+		started:                 cfg.StartedAt,
+		slotSpeedtests:          make(map[string]SpeedtestRecord),
+		standbySpeedtests:       make(map[string]SpeedtestRecord),
+		sharedStandbySpeedtests: make(map[string]SpeedtestRecord),
+		candSpeedtests:          make(map[string]SpeedtestRecord),
 	}
 	s.registerRoutes()
 	return s
@@ -105,7 +107,6 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("GET /api/v2/overview", s.requireAuth(s.handleOverview))
 	s.mux.HandleFunc("GET /api/v2/events", s.requireAuth(s.handleSSE))
-	s.mux.HandleFunc("GET /api/v2/events/log", s.requireAuth(s.handleEventsLog))
 
 	s.mux.HandleFunc("POST /api/v2/slots/speedtest-all", s.requireAuth(s.handleSlotSpeedtestAll))
 	s.mux.HandleFunc("POST /api/v2/slots/{id}/replace", s.requireAuth(s.handleSlotReplace))
@@ -121,6 +122,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v2/slots/{id}/standby/retry", s.requireAuth(s.handleStandbyRetry))
 
 	s.mux.HandleFunc("POST /api/v2/standby/mode", s.requireAuth(s.handleStandbyMode))
+	s.mux.HandleFunc("POST /api/v2/standby/shared/{id}/replace", s.requireAuth(s.handleSharedStandbyReplace))
+	s.mux.HandleFunc("POST /api/v2/standby/shared/{id}/speedtest", s.requireAuth(s.handleSharedStandbySpeedtest))
 
 	s.mux.HandleFunc("GET /api/v2/candidates", s.requireAuth(s.handleCandidatesList))
 	s.mux.HandleFunc("GET /api/v2/candidates/countries", s.requireAuth(s.handleCandidateCountries))
@@ -288,18 +291,18 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 
 // OverviewPayload is the unified telemetry & slot snapshot returned by GET /api/v2/overview and SSE.
 type OverviewPayload struct {
-	Host                HostTelemetry              `json:"host"`
-	Router              router.RouterSnapshot      `json:"router"`
-	InboundBySlot       map[string]InboundPublic   `json:"inbound_by_slot"`
-	CandidateStats      CandidateStats             `json:"candidate_stats"`
-	SlotSpeedtests      map[string]SpeedtestRecord `json:"slot_speedtests,omitempty"`
-	StandbySpeedtests   map[string]SpeedtestRecord `json:"standby_speedtests,omitempty"`
-	CandidateSpeedtests map[string]SpeedtestRecord `json:"candidate_speedtests,omitempty"`
-	Events              []router.RuntimeEvent      `json:"events,omitempty"`
-	HasACME             bool                       `json:"has_acme"`
-	Domain              string                     `json:"domain,omitempty"`
-	Version             string                     `json:"version,omitempty"`
-	Timestamp           time.Time                  `json:"timestamp"`
+	Host                    HostTelemetry              `json:"host"`
+	Router                  router.RouterSnapshot      `json:"router"`
+	InboundBySlot           map[string]InboundPublic   `json:"inbound_by_slot"`
+	CandidateStats          CandidateStats             `json:"candidate_stats"`
+	SlotSpeedtests          map[string]SpeedtestRecord `json:"slot_speedtests,omitempty"`
+	StandbySpeedtests       map[string]SpeedtestRecord `json:"standby_speedtests,omitempty"`
+	SharedStandbySpeedtests map[string]SpeedtestRecord `json:"shared_standby_speedtests,omitempty"`
+	CandidateSpeedtests     map[string]SpeedtestRecord `json:"candidate_speedtests,omitempty"`
+	HasACME                 bool                       `json:"has_acme"`
+	Domain                  string                     `json:"domain,omitempty"`
+	Version                 string                     `json:"version,omitempty"`
+	Timestamp               time.Time                  `json:"timestamp"`
 }
 
 // InboundPublic exposes non-sensitive inbound metadata for UI display (never leaks private keys).
@@ -364,11 +367,6 @@ func (s *Server) buildOverview(ctx context.Context) OverviewPayload {
 		domain = s.cfg.CertMgr.Domain()
 	}
 
-	var events []router.RuntimeEvent
-	if s.cfg.Router != nil {
-		events = s.cfg.Router.Events(60)
-	}
-
 	s.speedMu.RLock()
 	slotSpd := make(map[string]SpeedtestRecord, len(s.slotSpeedtests))
 	for k, v := range s.slotSpeedtests {
@@ -378,6 +376,10 @@ func (s *Server) buildOverview(ctx context.Context) OverviewPayload {
 	for k, v := range s.standbySpeedtests {
 		stSpd[k] = v
 	}
+	sharedSpd := make(map[string]SpeedtestRecord, len(s.sharedStandbySpeedtests))
+	for k, v := range s.sharedStandbySpeedtests {
+		sharedSpd[k] = v
+	}
 	candSpd := make(map[string]SpeedtestRecord, len(s.candSpeedtests))
 	for k, v := range s.candSpeedtests {
 		candSpd[k] = v
@@ -385,18 +387,18 @@ func (s *Server) buildOverview(ctx context.Context) OverviewPayload {
 	s.speedMu.RUnlock()
 
 	return OverviewPayload{
-		Host:                ReadHostTelemetry(s.started),
-		Router:              rSnap,
-		InboundBySlot:       inMap,
-		CandidateStats:      stats,
-		SlotSpeedtests:      slotSpd,
-		StandbySpeedtests:   stSpd,
-		CandidateSpeedtests: candSpd,
-		Events:              events,
-		HasACME:             hasACME,
-		Domain:              domain,
-		Version:             s.cfg.BuildInfo.Version,
-		Timestamp:           time.Now().UTC(),
+		Host:                    ReadHostTelemetry(s.started),
+		Router:                  rSnap,
+		InboundBySlot:           inMap,
+		CandidateStats:          stats,
+		SlotSpeedtests:          slotSpd,
+		StandbySpeedtests:       stSpd,
+		SharedStandbySpeedtests: sharedSpd,
+		CandidateSpeedtests:     candSpd,
+		HasACME:                 hasACME,
+		Domain:                  domain,
+		Version:                 s.cfg.BuildInfo.Version,
+		Timestamp:               time.Now().UTC(),
 	}
 }
 
@@ -634,13 +636,6 @@ func (s *Server) handleCandidatesRefresh(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "刷新候选池失败: "+err.Error())
 		return
-	}
-	if s.cfg.Router != nil {
-		if country != "" {
-			s.cfg.Router.RecordEvent("info", "候选池", "补充国家", fmt.Sprintf("已完成 %s 定向探测，新增/更新 %d 条节点", country, added))
-		} else {
-			s.cfg.Router.RecordEvent("info", "候选池", "刷新节点", fmt.Sprintf("全量刷新完成，当前池内 %d 条候选", len(list)))
-		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"count":      len(list),

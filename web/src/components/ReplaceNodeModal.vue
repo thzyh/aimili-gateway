@@ -1,27 +1,42 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { Search, Sparkles, Star, X } from 'lucide-vue-next'
+import { Gauge, Search, Sparkles, Star, X } from 'lucide-vue-next'
 import CountryFlag from './CountryFlag.vue'
 import {
   countryLabel,
+  formatMbps,
   formatMs,
   ipClassLabel,
   slotDisplayLabel,
   type CandidateEntry,
+  type SpeedtestResult,
 } from '../api/v2'
 
-const props = defineProps<{
-  slotId: string
-  mode: 'active' | 'standby'
-  currentNodeId?: string
-  desiredCountry?: string
-  candidates: CandidateEntry[]
-  busy?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    targetId: string
+    mode: 'active' | 'standby' | 'shared'
+    currentNodeId?: string
+    desiredCountry?: string
+    candidates: CandidateEntry[]
+    speedtests?: Record<string, SpeedtestResult>
+    testingNodeIds?: Record<string, boolean>
+    isSpeedVisible?: (nodeId: string, rec?: SpeedtestResult) => boolean
+    busy?: boolean
+  }>(),
+  {
+    speedtests: () => ({}),
+    testingNodeIds: () => ({}),
+    isSpeedVisible: () => true,
+    busy: false,
+  },
+)
 
 const emit = defineEmits<{
   close: []
   select: [nodeId?: string, country?: string]
+  speedtest: [nodeId: string]
+  dismissSpeedtest: [nodeId: string, rec: SpeedtestResult]
 }>()
 
 const keyword = ref('')
@@ -50,11 +65,18 @@ const filtered = computed(() => {
   })
 })
 
-const modalTitle = computed(() =>
-  props.mode === 'standby'
-    ? `为 ${slotDisplayLabel(props.slotId)} 指定专属热备节点`
-    : `为 ${slotDisplayLabel(props.slotId)} 选择替换节点`,
-)
+const modalTitle = computed(() => {
+  if (props.mode === 'standby') return `为 ${slotDisplayLabel(props.targetId)} 指定专属热备节点`
+  if (props.mode === 'shared') return `替换共享热备池节点（${props.targetId}）`
+  return `为 ${slotDisplayLabel(props.targetId)} 选择替换节点`
+})
+
+const actionLabel = computed(() => {
+  if (props.busy) return '切换中…'
+  if (props.mode === 'standby') return '设为热备'
+  if (props.mode === 'shared') return '替换热备'
+  return '选此节点'
+})
 
 function onKeydown(evt: KeyboardEvent) {
   if (evt.key === 'Escape' && !props.busy) emit('close')
@@ -77,7 +99,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
         <div>
           <h3 class="text-sm font-semibold text-[#EAF6FF]">{{ modalTitle }}</h3>
           <p class="mt-0.5 text-xs text-[#8EA9C9]">
-            采用先建后拆无感切换：若所选节点验真未通过，将自动保留原健康出口不受影响
+            可先点击任意候选节点的「测速」核实下载/上传速度，再先建后拆无感替换（失败自动保留原隧道）
           </p>
         </div>
         <div class="flex items-center gap-2">
@@ -104,7 +126,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
       <!-- 统一等高筛选条 -->
       <div class="flex flex-wrap items-center gap-2 border-b border-[#00F0FF]/12 bg-[#040814]/55 px-5 py-3">
-        <div class="relative flex-1 min-w-[180px]">
+        <div class="relative min-w-[180px] flex-1">
           <Search class="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#5B7699]" />
           <input
             v-model="keyword"
@@ -150,7 +172,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       <!-- 候选列表 -->
       <div class="flex-1 overflow-y-auto px-5 py-3">
         <div v-if="filtered.length === 0" class="py-10 text-center text-xs text-[#8EA9C9]">
-          当前筛选下暂无可选节点，可放宽条件或先在候选节点池点击「补充国家」拉取。
+          当前筛选下暂无可选节点，可放宽条件或先在候选节点池点击「补充该国节点」拉取。
         </div>
 
         <div v-else class="flex flex-col gap-2">
@@ -188,6 +210,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
                   冷却中
                 </span>
               </div>
+
               <div class="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-[#5B7699]">
                 <span class="truncate">{{ node.isp || node.host_name || '志愿者线路' }}</span>
                 <span class="tabular-nums text-[#8EA9C9]">评分 {{ node.quality_score }}</span>
@@ -199,16 +222,55 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
                 </span>
                 <span v-if="node.favorite_note" class="text-[#FFB84D]">备注：{{ node.favorite_note }}</span>
               </div>
+
+              <!-- 弹窗内节点测速结果回显（下载 + 上传 + 首包 + 手动关闭） -->
+              <div
+                v-if="speedtests[node.node_id] && isSpeedVisible(node.node_id, speedtests[node.node_id])"
+                class="mt-1.5 inline-flex items-center gap-2 rounded-md border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2 py-0.5 text-[11px] text-[#00FF9D]"
+              >
+                <span class="rounded bg-[#00FF9D]/20 px-1 py-0.2 text-[10px] font-semibold">
+                  {{ speedtests[node.node_id].diagnosis || '测速' }}
+                </span>
+                <span class="tabular-nums">
+                  ↓ {{ formatMbps(speedtests[node.node_id].download_mbps) }}
+                </span>
+                <span class="tabular-nums text-[#00F0FF]">
+                  ↑ {{ speedtests[node.node_id].upload_mbps ? formatMbps(speedtests[node.node_id].upload_mbps) : '—' }}
+                </span>
+                <span v-if="speedtests[node.node_id].ttfb_ms" class="tabular-nums text-[#C9FFE8]/80">
+                  · {{ speedtests[node.node_id].ttfb_ms }} ms
+                </span>
+                <button
+                  type="button"
+                  aria-label="关闭测速结果"
+                  class="inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded hover:bg-[#00FF9D]/20"
+                  @click="emit('dismissSpeedtest', node.node_id, speedtests[node.node_id])"
+                >
+                  <X class="h-3 w-3" />
+                </button>
+              </div>
             </div>
 
-            <button
-              type="button"
-              :disabled="busy"
-              class="inline-flex h-8 shrink-0 cursor-pointer items-center rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-3 text-xs font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/28 disabled:opacity-50"
-              @click="emit('select', node.node_id)"
-            >
-              {{ busy ? '切换中…' : mode === 'standby' ? '设为热备' : '选此节点' }}
-            </button>
+            <!-- 同排统一 h-8：测速 + 选择替换 -->
+            <div class="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                :disabled="busy || testingNodeIds[node.node_id]"
+                class="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2.5 text-xs font-medium text-[#00FF9D] transition hover:bg-[#00FF9D]/20 disabled:opacity-50"
+                @click="emit('speedtest', node.node_id)"
+              >
+                <Gauge class="h-3.5 w-3.5" />
+                <span>{{ testingNodeIds[node.node_id] ? '测速中…' : '测速' }}</span>
+              </button>
+              <button
+                type="button"
+                :disabled="busy"
+                class="inline-flex h-8 cursor-pointer items-center rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-3 text-xs font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/28 disabled:opacity-50"
+                @click="emit('select', node.node_id)"
+              >
+                {{ actionLabel }}
+              </button>
+            </div>
           </div>
         </div>
       </div>

@@ -29,15 +29,6 @@ type CandidateSupplier interface {
 	PickCandidate(ctx context.Context, preferredCountry string, excludeIDs map[string]bool) (tunnel.CandidateNode, error)
 }
 
-// RuntimeEvent captures structured gateway routing/failover/refresh events for the monitor timeline.
-type RuntimeEvent struct {
-	Timestamp time.Time `json:"timestamp"`
-	Severity  string    `json:"severity"` // info | success | warning | error
-	Target    string    `json:"target"`
-	Phase     string    `json:"phase"`
-	Message   string    `json:"message"`
-}
-
 // RecoveryPolicy holds dynamically tunable anti-aging & failover thresholds.
 type RecoveryPolicy struct {
 	MaxSessionAgeMin    int `json:"max_session_age_min"`

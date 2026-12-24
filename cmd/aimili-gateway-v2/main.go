@@ -186,9 +186,6 @@ func main() {
 			log.Printf("[UPDATER] exiting cleanly for systemd automatic restart...")
 			stop()
 		},
-		OnEvent: func(severity, phase, message string) {
-			slotRouter.RecordEvent(severity, "系统更新", phase, message)
-		},
 	})
 
 	// Background pool refresh + 45m anti-aging & adaptive maintenance loop.

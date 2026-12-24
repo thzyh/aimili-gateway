@@ -430,9 +430,12 @@ function cooldownRemaining(until?: string | null): string {
               </div>
               <div
                 v-if="speedtests[node.node_id] && isSpeedVisible(node.node_id, speedtests[node.node_id])"
-                class="mt-0.5 inline-flex items-center gap-1 rounded border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-1.5 py-0.5 text-[10px] text-[#00FF9D]"
+                class="mt-0.5 inline-flex items-center gap-1.5 rounded border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-1.5 py-0.5 text-[10px] text-[#00FF9D]"
               >
-                <span class="tabular-nums">{{ formatMbps(speedtests[node.node_id].download_mbps) }}</span>
+                <span class="tabular-nums">↓ {{ formatMbps(speedtests[node.node_id].download_mbps) }}</span>
+                <span class="tabular-nums text-[#00F0FF]">
+                  ↑ {{ speedtests[node.node_id].upload_mbps ? formatMbps(speedtests[node.node_id].upload_mbps) : '—' }}
+                </span>
                 <button
                   type="button"
                   aria-label="关闭测速结果"

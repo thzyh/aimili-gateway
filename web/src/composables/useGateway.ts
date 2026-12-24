@@ -20,6 +20,7 @@ export interface ToastNotice {
 interface DismissedSpeedMap {
   slot: Record<string, string>
   standby: Record<string, string>
+  sharedStandby: Record<string, string>
   candidate: Record<string, string>
 }
 
@@ -27,7 +28,7 @@ const DISMISSED_SPEED_KEY = 'aimili-gateway:dismissed-speedtests:v1'
 const TOAST_AUTO_CLOSE_MS = 8000
 
 function loadDismissedSpeeds(): DismissedSpeedMap {
-  const empty: DismissedSpeedMap = { slot: {}, standby: {}, candidate: {} }
+  const empty: DismissedSpeedMap = { slot: {}, standby: {}, sharedStandby: {}, candidate: {} }
   if (typeof window === 'undefined' || !window.localStorage) return empty
   try {
     const raw = window.localStorage.getItem(DISMISSED_SPEED_KEY)
@@ -36,6 +37,7 @@ function loadDismissedSpeeds(): DismissedSpeedMap {
     return {
       slot: parsed.slot && typeof parsed.slot === 'object' ? parsed.slot : {},
       standby: parsed.standby && typeof parsed.standby === 'object' ? parsed.standby : {},
+      sharedStandby: parsed.sharedStandby && typeof parsed.sharedStandby === 'object' ? parsed.sharedStandby : {},
       candidate: parsed.candidate && typeof parsed.candidate === 'object' ? parsed.candidate : {},
     }
   } catch {
@@ -67,6 +69,7 @@ interface GatewayState {
   latencyHistory: Record<string, number[]>
   slotSpeedtests: Record<string, SpeedtestResult>
   standbySpeedtests: Record<string, SpeedtestResult>
+  sharedStandbySpeedtests: Record<string, SpeedtestResult>
   candidateSpeedtests: Record<string, SpeedtestResult>
   dismissedSpeeds: DismissedSpeedMap
   notices: ToastNotice[]
@@ -87,6 +90,7 @@ const state = reactive<GatewayState>({
   latencyHistory: {},
   slotSpeedtests: {},
   standbySpeedtests: {},
+  sharedStandbySpeedtests: {},
   candidateSpeedtests: {},
   dismissedSpeeds: loadDismissedSpeeds(),
   notices: [],
@@ -141,7 +145,7 @@ function pushNotice(kind: ToastNotice['kind'], text: string) {
   scheduleNoticeClose(id)
 }
 
-function dismissSpeedtest(scope: 'slot' | 'standby' | 'candidate', key: string, rec?: SpeedtestResult) {
+function dismissSpeedtest(scope: 'slot' | 'standby' | 'sharedStandby' | 'candidate', key: string, rec?: SpeedtestResult) {
   const fp = speedtestFingerprint(rec)
   if (!fp) return
   state.dismissedSpeeds[scope] = {
@@ -151,7 +155,7 @@ function dismissSpeedtest(scope: 'slot' | 'standby' | 'candidate', key: string, 
   saveDismissedSpeeds(state.dismissedSpeeds)
 }
 
-function isSpeedtestVisible(scope: 'slot' | 'standby' | 'candidate', key: string, rec?: SpeedtestResult): boolean {
+function isSpeedtestVisible(scope: 'slot' | 'standby' | 'sharedStandby' | 'candidate', key: string, rec?: SpeedtestResult): boolean {
   if (!rec) return false
   const fp = speedtestFingerprint(rec)
   if (!fp) return false
@@ -174,6 +178,9 @@ function recordOverview(ov: OverviewPayload) {
   }
   if (ov.standby_speedtests) {
     Object.assign(state.standbySpeedtests, ov.standby_speedtests)
+  }
+  if (ov.shared_standby_speedtests) {
+    Object.assign(state.sharedStandbySpeedtests, ov.shared_standby_speedtests)
   }
   if (ov.candidate_speedtests) {
     Object.assign(state.candidateSpeedtests, ov.candidate_speedtests)

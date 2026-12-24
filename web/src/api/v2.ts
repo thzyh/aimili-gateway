@@ -41,14 +41,6 @@ export interface SlotSnapshot {
   dedicated_standby?: TunnelSnapshot | null
 }
 
-export interface RuntimeEvent {
-  timestamp: string
-  severity: 'info' | 'success' | 'warning' | 'error' | string
-  target: string
-  phase: string
-  message: string
-}
-
 export interface RouterSnapshot {
   standby_mode: 'shared' | 'dedicated'
   shared_standby_size: number
@@ -80,7 +72,9 @@ export interface SpeedtestResult {
   ttfb?: number
   ttfb_ms?: number
   download_mbps: number
+  upload_mbps?: number
   bytes_read: number
+  bytes_uploaded?: number
   duration?: number
   measured_at?: string
   checked_at?: string
@@ -94,8 +88,8 @@ export interface OverviewPayload {
   candidate_stats: CandidateStats
   slot_speedtests?: Record<string, SpeedtestResult>
   standby_speedtests?: Record<string, SpeedtestResult>
+  shared_standby_speedtests?: Record<string, SpeedtestResult>
   candidate_speedtests?: Record<string, SpeedtestResult>
-  events?: RuntimeEvent[]
   has_acme: boolean
   domain?: string
   version?: string
@@ -284,7 +278,6 @@ export const v2Api = {
     }),
 
   overview: () => request<OverviewPayload>('/api/v2/overview'),
-  eventsLog: () => request<RuntimeEvent[]>('/api/v2/events/log'),
 
   replaceSlot: (slotId: string, payload: { node_id?: string; country?: string }) =>
     request<TunnelSnapshot>(`/api/v2/slots/${encodeURIComponent(slotId)}/replace`, {
@@ -366,6 +359,17 @@ export const v2Api = {
     }>('/api/v2/standby/mode', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  replaceSharedStandby: (targetNodeId: string, payload: { node_id?: string; country?: string }) =>
+    request<TunnelSnapshot>(`/api/v2/standby/shared/${encodeURIComponent(targetNodeId)}/replace`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  speedtestSharedStandby: (nodeId: string) =>
+    request<SpeedtestResult>(`/api/v2/standby/shared/${encodeURIComponent(nodeId)}/speedtest`, {
+      method: 'POST',
     }),
 
   candidates: () => request<CandidateEntry[]>('/api/v2/candidates'),
@@ -508,7 +512,16 @@ export function formatDurationCN(seconds: number | null | undefined): string {
 
 export function speedtestFingerprint(rec: SpeedtestResult | null | undefined): string {
   if (!rec) return ''
-  return `${rec.measured_at || rec.checked_at || ''}|${rec.exit_ip || ''}|${Number(rec.download_mbps ?? 0).toFixed(3)}`
+  return `${rec.measured_at || rec.checked_at || ''}|${rec.exit_ip || ''}|${Number(rec.download_mbps ?? 0).toFixed(3)}|${Number(rec.upload_mbps ?? 0).toFixed(3)}`
+}
+
+export function formatSpeedDetail(rec: SpeedtestResult | null | undefined): string {
+  if (!rec) return '—'
+  const down = `下载 ${formatMbps(rec.download_mbps)}`
+  const up = typeof rec.upload_mbps === 'number' && rec.upload_mbps > 0 ? `上传 ${formatMbps(rec.upload_mbps)}` : '上传 —'
+  const ttfb = rec.ttfb_ms && rec.ttfb_ms > 0 ? `首包 ${Math.round(rec.ttfb_ms)} ms` : ''
+  const diag = rec.diagnosis ? `（${rec.diagnosis}）` : ''
+  return [down, up, ttfb].filter(Boolean).join(' · ') + diag
 }
 
 export const COUNTRY_NAMES: Record<string, string> = {

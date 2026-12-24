@@ -116,6 +116,13 @@ function onCountryChange(evt: Event) {
             <span class="inline-flex h-5 items-center rounded-md border border-[#00F0FF]/25 bg-[#00F0FF]/10 px-1.5 text-[11px] font-medium text-[#00F0FF]">
               {{ slot.active ? protocolLabel(slot.active.protocol) : '待分配' }}
             </span>
+            <span
+              v-if="slot.active"
+              class="tabular-nums text-[10px] text-[#5B7699]"
+              :title="`当前第 ${slot.active.generation} 代隧道，活跃连接 ${slot.active.active_conns} 条`"
+            >
+              第 {{ slot.active.generation }} 代 · {{ slot.active.active_conns }} 连接
+            </span>
           </div>
 
           <div class="mt-1.5 flex items-center gap-1.5 text-xs text-[#8EA9C9]">
@@ -229,18 +236,21 @@ function onCountryChange(evt: Event) {
         </div>
       </div>
 
-      <!-- 测速结果内联条（含诊断标签 + 手动关闭 ×，关闭后刷新不再显示） -->
+      <!-- 测速结果内联条（显示下载 + 上传 + 首包 + 评级，支持手动关闭 × 且刷新不复现） -->
       <div
         v-if="speedtest && showSpeedtest"
         class="mb-3 flex items-center justify-between gap-2 rounded-lg border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2.5 py-1.5 text-[11px] text-[#00FF9D]"
       >
-        <div class="flex flex-wrap items-center gap-1.5">
+        <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
           <span class="rounded bg-[#00FF9D]/20 px-1.5 py-0.5 text-[10px] font-semibold">
             {{ speedtest.diagnosis || '测速' }}
           </span>
-          <span class="tabular-nums font-semibold">{{ formatMbps(speedtest.download_mbps) }}</span>
+          <span class="tabular-nums font-semibold">↓ {{ formatMbps(speedtest.download_mbps) }}</span>
+          <span class="tabular-nums font-medium text-[#00F0FF]">
+            ↑ {{ speedtest.upload_mbps ? formatMbps(speedtest.upload_mbps) : '—' }}
+          </span>
           <span v-if="speedtest.ttfb_ms" class="tabular-nums text-[#C9FFE8]/85">
-            · 首包 {{ speedtest.ttfb_ms }} ms
+            首包 {{ speedtest.ttfb_ms }} ms
           </span>
         </div>
         <button
@@ -302,15 +312,15 @@ function onCountryChange(evt: Event) {
 
         <div
           v-if="standbySpeedtest && showStandbySpeedtest"
-          class="flex items-center justify-between rounded border border-[#00F0FF]/25 bg-[#00F0FF]/10 px-2 py-1 text-[10px] text-[#00F0FF]"
+          class="flex items-center justify-between gap-2 rounded border border-[#00F0FF]/25 bg-[#00F0FF]/10 px-2 py-1 text-[10px] text-[#00F0FF]"
         >
           <span class="tabular-nums">
-            热备测速：{{ formatMbps(standbySpeedtest.download_mbps) }}（{{ standbySpeedtest.diagnosis || '可用' }}）
+            热备测速：↓ {{ formatMbps(standbySpeedtest.download_mbps) }} · ↑ {{ standbySpeedtest.upload_mbps ? formatMbps(standbySpeedtest.upload_mbps) : '—' }} · {{ standbySpeedtest.ttfb_ms ?? '—' }} ms（{{ standbySpeedtest.diagnosis || '可用' }}）
           </span>
           <button
             type="button"
             aria-label="关闭热备测速结果"
-            class="inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded hover:bg-[#00F0FF]/20"
+            class="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded hover:bg-[#00F0FF]/20"
             @click="emit('dismissStandbySpeedtest', slot.slot_id, standbySpeedtest)"
           >
             <X class="h-3 w-3" />

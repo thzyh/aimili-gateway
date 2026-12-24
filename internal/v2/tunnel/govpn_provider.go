@@ -486,12 +486,66 @@ func (p *GovpnProvider) Speedtest(ctx context.Context, session Session, bytes in
 		return SpeedtestResult{}, err
 	}
 	mbps := (float64(n) * 8.0) / (dur.Seconds() * 1000.0 * 1000.0)
+
+	// Lightweight zero-alloc streaming upload test (512 KiB, 8s cap; degrades gracefully if blocked).
+	var upMbps float64
+	var upBytes int64
+	var upDur time.Duration
+	const uploadSize = 512 * 1024
+	upCtx, upCancel := context.WithTimeout(ctx, 8*time.Second)
+	upReader := &zeroChunkReader{remaining: uploadSize}
+	upReq, uerr := http.NewRequestWithContext(upCtx, http.MethodPost, fmt.Sprintf("https://%s/__up", defaultSpeedtestHost), upReader)
+	if uerr == nil {
+		upReq.ContentLength = uploadSize
+		upReq.Header.Set("Content-Type", "application/octet-stream")
+		upReq.Header.Set("User-Agent", "Mozilla/5.0 (compatible; aimili-gateway)")
+		upStart := time.Now()
+		upResp, derr := hc.Do(upReq)
+		if derr == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 4096))
+			_ = upResp.Body.Close()
+			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+				upDur = time.Since(upStart)
+				if upDur <= 0 {
+					upDur = time.Millisecond
+				}
+				upBytes = uploadSize - upReader.remaining
+				if upBytes > 0 {
+					upMbps = (float64(upBytes) * 8.0) / (upDur.Seconds() * 1000.0 * 1000.0)
+				}
+			}
+		}
+	}
+	upCancel()
+
 	return SpeedtestResult{
-		ExitIP:       probe.ExitIP,
-		TTFB:         probe.TTFB,
-		DownloadMbps: mbps,
-		BytesRead:    n,
-		Duration:     dur,
-		CheckedAt:    time.Now().UTC(),
+		ExitIP:         probe.ExitIP,
+		TTFB:           probe.TTFB,
+		DownloadMbps:   mbps,
+		UploadMbps:     upMbps,
+		BytesRead:      n,
+		BytesUploaded:  upBytes,
+		Duration:       dur,
+		UploadDuration: upDur,
+		CheckedAt:      time.Now().UTC(),
 	}, nil
+}
+
+type zeroChunkReader struct {
+	remaining int64
+}
+
+func (z *zeroChunkReader) Read(p []byte) (int, error) {
+	if z.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := int64(len(p))
+	if n > z.remaining {
+		n = z.remaining
+	}
+	for i := int64(0); i < n; i++ {
+		p[i] = 0x5A
+	}
+	z.remaining -= n
+	return int(n), nil
 }

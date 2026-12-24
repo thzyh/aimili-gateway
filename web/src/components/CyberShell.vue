@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Activity, LogOut, Network, Radio, Settings, Shield, X } from 'lucide-vue-next'
+import { LogOut, Network, Radio, Settings, Shield, X } from 'lucide-vue-next'
 import { useGateway } from '../composables/useGateway'
 import { formatMiB } from '../api/v2'
 
@@ -12,7 +12,6 @@ const { state, logout, dismissNotice, pauseNotice, resumeNotice } = useGateway()
 const navItems = [
   { to: '/', label: '出口总览', icon: Shield },
   { to: '/socks5h', label: 'SOCKS5H 代理池', icon: Network },
-  { to: '/monitor', label: '运行监控', icon: Activity },
   { to: '/settings', label: '系统设置', icon: Settings },
 ]
 
