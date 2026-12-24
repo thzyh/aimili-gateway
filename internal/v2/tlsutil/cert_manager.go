@@ -1,6 +1,7 @@
 package tlsutil
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -31,10 +32,12 @@ type CertManager struct {
 	publicHost string
 	acmeMgr    *autocert.Manager
 
-	mu       sync.RWMutex
-	selfCert *tls.Certificate
-	certPath string
-	keyPath  string
+	mu               sync.RWMutex
+	selfCert         *tls.Certificate
+	certPath         string
+	keyPath          string
+	lastExportedLeaf []byte
+	onCertUpdated    func()
 }
 
 // NewCertManager creates a CertManager storing cached ACME or persistent self-signed certs under dataDir/certs.
@@ -69,8 +72,42 @@ func NewCertManager(dataDir, domain, publicHost string) (*CertManager, error) {
 			HostPolicy: autocert.HostWhitelist(domain),
 			Cache:      autocert.DirCache(filepath.Join(certDir, "acme")),
 		}
+		// Immediately hydrate already-exported ACME cert on boot so Hysteria2 starts with
+		// the trusted Let's Encrypt certificate instead of reverting to self-signed gateway.crt.
+		cm.loadExistingACMEFiles()
 	}
 	return cm, nil
+}
+
+// SetOnCertUpdated registers a callback fired whenever a new or renewed ACME certificate is exported to disk.
+func (cm *CertManager) SetOnCertUpdated(fn func()) {
+	cm.mu.Lock()
+	cm.onCertUpdated = fn
+	cm.mu.Unlock()
+}
+
+func (cm *CertManager) loadExistingACMEFiles() {
+	acmeCertPath := filepath.Join(cm.dataDir, "acme-shared.crt")
+	acmeKeyPath := filepath.Join(cm.dataDir, "acme-shared.key")
+	pair, err := tls.LoadX509KeyPair(acmeCertPath, acmeKeyPath)
+	if err != nil || len(pair.Certificate) == 0 {
+		return
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return
+	}
+	if time.Now().After(leaf.NotAfter.Add(-24 * time.Hour)) {
+		return
+	}
+	if cm.domain != "" && leaf.VerifyHostname(cm.domain) != nil {
+		return
+	}
+	cm.mu.Lock()
+	cm.certPath = acmeCertPath
+	cm.keyPath = acmeKeyPath
+	cm.lastExportedLeaf = append([]byte(nil), pair.Certificate[0]...)
+	cm.mu.Unlock()
 }
 
 // HasACME reports whether automated Let's Encrypt / ACME certificates are active for a domain.
@@ -139,6 +176,14 @@ func (cm *CertManager) exportCertIfNew(cert *tls.Certificate) {
 	if cert == nil || len(cert.Certificate) == 0 || cert.PrivateKey == nil {
 		return
 	}
+	leafDER := cert.Certificate[0]
+	cm.mu.RLock()
+	same := len(cm.lastExportedLeaf) > 0 && bytes.Equal(cm.lastExportedLeaf, leafDER)
+	cm.mu.RUnlock()
+	if same {
+		return
+	}
+
 	keyDER, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
 	if err != nil {
 		return
@@ -155,7 +200,12 @@ func (cm *CertManager) exportCertIfNew(cert *tls.Certificate) {
 		cm.mu.Lock()
 		cm.certPath = acmeCertPath
 		cm.keyPath = acmeKeyPath
+		cm.lastExportedLeaf = append([]byte(nil), leafDER...)
+		cb := cm.onCertUpdated
 		cm.mu.Unlock()
+		if cb != nil {
+			go cb()
+		}
 	}
 }
 

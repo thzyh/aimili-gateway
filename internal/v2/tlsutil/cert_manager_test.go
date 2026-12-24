@@ -3,6 +3,8 @@ package tlsutil
 import (
 	"crypto/tls"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -55,5 +57,32 @@ func TestCertManagerACMEModeConfigured(t *testing.T) {
 	c, err := cm.GetCertificate(&tls.ClientHelloInfo{ServerName: ""})
 	if err != nil || c == nil {
 		t.Fatalf("expected fallback cert on empty SNI, got err=%v", err)
+	}
+
+	// Simulate an already-exported valid ACME cert on disk and verify restart hydrates it immediately.
+	selfCertPath, selfKeyPath := cm.CertFiles()
+	certBytes, err := os.ReadFile(selfCertPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyBytes, err := os.ReadFile(selfKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := filepath.Join(dir, "certs")
+	if err := os.WriteFile(filepath.Join(certDir, "acme-shared.crt"), certBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certDir, "acme-shared.key"), keyBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmRestart, err := NewCertManager(dir, "vpn.example.com", "203.0.113.10")
+	if err != nil {
+		t.Fatalf("restart NewCertManager failed: %v", err)
+	}
+	gotCert, gotKey := cmRestart.CertFiles()
+	if !strings.HasSuffix(gotCert, "acme-shared.crt") || !strings.HasSuffix(gotKey, "acme-shared.key") {
+		t.Fatalf("expected boot CertFiles() to immediately hydrate acme-shared cert/key, got %q / %q", gotCert, gotKey)
 	}
 }

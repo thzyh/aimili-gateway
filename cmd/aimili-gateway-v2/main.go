@@ -162,6 +162,10 @@ func main() {
 		CertMgr:            certMgr,
 	})
 	defer inboundEng.Close()
+	certMgr.SetOnCertUpdated(func() {
+		log.Printf("[TLS] ACME certificate updated; reloading active Hysteria2 slots")
+		inboundEng.ReloadHysteria2Slots()
+	})
 
 	if slots, err := st.ListV2InboundSlots(ctx); err == nil {
 		for _, sl := range slots {

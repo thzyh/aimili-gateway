@@ -8,10 +8,24 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter/certificate"
+	"github.com/sagernet/sing-box/adapter/endpoint"
+	sbinbound "github.com/sagernet/sing-box/adapter/inbound"
+	sboutbound "github.com/sagernet/sing-box/adapter/outbound"
+	boxService "github.com/sagernet/sing-box/adapter/service"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/dns/transport/local"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/hysteria2"
+	"github.com/sagernet/sing-box/protocol/socks"
+	"github.com/sagernet/sing/common/json/badoption"
 	"golang.org/x/net/proxy"
 
 	"github.com/thzyh/aimili-gateway/internal/store"
@@ -227,5 +241,145 @@ func TestPerSlotProtocolHotSwitchRealityAndHysteria2(t *testing.T) {
 	}
 	if len(eng.ActiveSlotIDs()) != 2 {
 		t.Fatalf("expected both slots active after single-slot reload, got %v", eng.ActiveSlotIDs())
+	}
+}
+
+func freeUDPPort(t *testing.T) int {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := pc.LocalAddr().(*net.UDPAddr).Port
+	_ = pc.Close()
+	return port
+}
+
+func TestHysteria2SurvivesCanceledCallerContextAndRoutesTraffic(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("EXIT-HY2-OK"))
+	}))
+	defer backend.Close()
+
+	prov := &loopbackProvider{
+		backendByNode: map[string]string{
+			"node-hy2": strings.TrimPrefix(backend.URL, "http://"),
+		},
+	}
+	sr := v2router.NewSlotRouter(prov, v2router.Options{DefaultSlotCount: 1})
+	defer sr.Close()
+
+	if _, err := sr.ReplaceSlot(context.Background(), "slot-1", tunnel.CandidateNode{ID: "node-hy2", IP: "198.51.100.7", Country: "JP"}); err != nil {
+		t.Fatal(err)
+	}
+
+	cm, err := tlsutil.NewCertManager(t.TempDir(), "", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := NewEngine(sr, EngineOptions{
+		ListenAddr:  "127.0.0.1",
+		Hy2UpMbps:   100,
+		Hy2DownMbps: 100,
+		CertMgr:     cm,
+	})
+	defer eng.Close()
+
+	hy2Port := freeUDPPort(t)
+	// Simulate an HTTP handler's transient r.Context() being canceled immediately after ReloadSlot returns!
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	if err := eng.ReloadSlot(reqCtx, store.V2InboundSlot{
+		SlotID:      "slot-1",
+		Protocol:    "hysteria2",
+		PublicPort:  hy2Port,
+		Hy2Password: "hy2-test-secret",
+		Enabled:     true,
+	}); err != nil {
+		reqCancel()
+		t.Fatalf("ReloadSlot hysteria2 failed: %v", err)
+	}
+	reqCancel()
+	// Give any goroutines bound to reqCtx a moment to fail if lifecycle isolation is broken.
+	time.Sleep(50 * time.Millisecond)
+
+	// Start a real sing-box client (local SOCKS5 -> Hysteria2 outbound) dialing our Engine's Hysteria2 inbound.
+	clientSocksPort := freeTCPPort(t)
+	inReg := sbinbound.NewRegistry()
+	socks.RegisterInbound(inReg)
+	outReg := sboutbound.NewRegistry()
+	hysteria2.RegisterOutbound(outReg)
+	epReg := endpoint.NewRegistry()
+	dnsReg := dns.NewTransportRegistry()
+	local.RegisterTransport(dnsReg)
+	svcReg := boxService.NewRegistry()
+	certReg := certificate.NewRegistry()
+
+	lo := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+	clientBox, err := box.New(box.Options{
+		Context: box.Context(context.Background(), inReg, outReg, epReg, dnsReg, svcReg, certReg),
+		Options: option.Options{
+			Log: &option.LogOptions{Disabled: true},
+			Inbounds: []option.Inbound{{
+				Type: C.TypeSOCKS,
+				Tag:  "socks-in",
+				Options: &option.SocksInboundOptions{
+					ListenOptions: option.ListenOptions{
+						Listen:     &lo,
+						ListenPort: uint16(clientSocksPort),
+					},
+				},
+			}},
+			Outbounds: []option.Outbound{{
+				Type: C.TypeHysteria2,
+				Tag:  "hy2-out",
+				Options: &option.Hysteria2OutboundOptions{
+					ServerOptions: option.ServerOptions{
+						Server:     "127.0.0.1",
+						ServerPort: uint16(hy2Port),
+					},
+					Password: "hy2-test-secret",
+					UpMbps:   100,
+					DownMbps: 100,
+					OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
+						TLS: &option.OutboundTLSOptions{
+							Enabled:    true,
+							ServerName: "aimili-gateway.local",
+							Insecure:   true,
+						},
+					},
+				},
+			}},
+			Route: &option.RouteOptions{Final: "hy2-out"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create client sing-box failed: %v", err)
+	}
+	if err := clientBox.Start(); err != nil {
+		t.Fatalf("start client sing-box failed: %v", err)
+	}
+	defer clientBox.Close()
+
+	dialer, err := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", clientSocksPort), nil, proxy.Direct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return dialer.Dial(network, addr)
+			},
+			DisableKeepAlives: true,
+		},
+		Timeout: 5 * time.Second,
+	}
+	resp, err := hc.Get("http://198.51.100.99/check")
+	if err != nil {
+		t.Fatalf("Hysteria2 live request after caller ctx cancel failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "EXIT-HY2-OK" {
+		t.Fatalf("expected EXIT-HY2-OK through Hysteria2, got %q", string(body))
 	}
 }

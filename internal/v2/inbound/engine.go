@@ -54,8 +54,12 @@ type Engine struct {
 	opts       EngineOptions
 	socksGate  *SocksGateManager
 
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+
 	mu      sync.Mutex
 	boxes   map[string]*box.Box
+	cancels map[string]context.CancelFunc
 	specs   map[string]store.V2InboundSlot
 	wsPorts map[string]int
 }
@@ -77,13 +81,32 @@ func NewEngine(sr *v2router.SlotRouter, opts EngineOptions) *Engine {
 		PublicEnabled: opts.SocksPublicEnabled,
 		AllowlistRaw:  opts.SocksAllowlist,
 	})
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Engine{
 		slotRouter: sr,
 		opts:       opts,
 		socksGate:  gate,
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
 		boxes:      make(map[string]*box.Box),
+		cancels:    make(map[string]context.CancelFunc),
 		specs:      make(map[string]store.V2InboundSlot),
 		wsPorts:    make(map[string]int),
+	}
+}
+
+// ReloadHysteria2Slots hot-reloads active Hysteria2 listeners so newly issued/renewed ACME certs take effect.
+func (e *Engine) ReloadHysteria2Slots() {
+	e.mu.Lock()
+	var hy2Specs []store.V2InboundSlot
+	for _, sp := range e.specs {
+		if strings.EqualFold(sp.Protocol, "hysteria2") && sp.Enabled {
+			hy2Specs = append(hy2Specs, sp)
+		}
+	}
+	e.mu.Unlock()
+	for _, sp := range hy2Specs {
+		_ = e.ReloadSlot(e.baseCtx, sp)
 	}
 }
 
@@ -189,6 +212,10 @@ func (e *Engine) ReloadSlot(ctx context.Context, spec store.V2InboundSlot) error
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if prevCancel, ok := e.cancels[spec.SlotID]; ok {
+		prevCancel()
+		delete(e.cancels, spec.SlotID)
+	}
 	if prev, ok := e.boxes[spec.SlotID]; ok {
 		_ = prev.Close()
 		delete(e.boxes, spec.SlotID)
@@ -201,17 +228,24 @@ func (e *Engine) ReloadSlot(ctx context.Context, spec store.V2InboundSlot) error
 		return nil
 	}
 
-	inst, wsPort, err := e.buildAndStartSlotBox(ctx, spec)
+	// IMPORTANT: Always bind the long-lived sing-box listener lifecycle to e.baseCtx,
+	// NEVER to a transient caller HTTP request context (r.Context()), otherwise QUIC/Hysteria2
+	// listener.Accept(s.ctx) exits the millisecond the HTTP API call returns!
+	slotCtx, slotCancel := context.WithCancel(e.baseCtx)
+	inst, wsPort, err := e.buildAndStartSlotBox(slotCtx, spec)
 	if err != nil {
+		slotCancel()
 		return err
 	}
 	if spec.SocksPort > 0 && spec.SocksPort <= 65535 && spec.SocksPort != spec.PublicPort {
 		if serr := e.socksGate.EnsureSlot(spec.SlotID, spec.SocksPort); serr != nil {
+			slotCancel()
 			_ = inst.Close()
 			return serr
 		}
 	}
 	e.boxes[spec.SlotID] = inst
+	e.cancels[spec.SlotID] = slotCancel
 	e.specs[spec.SlotID] = spec
 	if wsPort > 0 {
 		e.wsPorts[spec.SlotID] = wsPort
@@ -224,6 +258,10 @@ func (e *Engine) StopSlot(slotID string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.socksGate.StopSlot(slotID)
+	if cancel, ok := e.cancels[slotID]; ok {
+		cancel()
+		delete(e.cancels, slotID)
+	}
 	if b, ok := e.boxes[slotID]; ok {
 		_ = b.Close()
 		delete(e.boxes, slotID)
@@ -245,16 +283,22 @@ func (e *Engine) ActiveSlotIDs() []string {
 
 // Close shuts down all embedded sing-box slot listeners cleanly.
 func (e *Engine) Close() error {
+	e.baseCancel()
 	e.socksGate.Close()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var firstErr error
+	for id, cancel := range e.cancels {
+		cancel()
+		delete(e.cancels, id)
+	}
 	for id, b := range e.boxes {
 		if err := b.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 		delete(e.boxes, id)
 		delete(e.specs, id)
+		delete(e.wsPorts, id)
 	}
 	return firstErr
 }
