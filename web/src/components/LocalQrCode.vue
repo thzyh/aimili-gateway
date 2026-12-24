@@ -26,7 +26,7 @@ const qr = computed(() => {
 
 <template>
   <div
-    class="inline-flex items-center justify-center rounded-xl bg-white p-2.5 shadow-md"
+    class="inline-flex aspect-square max-w-full items-center justify-center rounded-xl bg-white p-2.5 shadow-md"
     :style="{ width: `${size}px`, height: `${size}px` }"
   >
     <svg

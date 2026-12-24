@@ -12,6 +12,7 @@ import QrCodeModal from '../components/QrCodeModal.vue'
 import { useGateway } from '../composables/useGateway'
 import {
   countryLabel,
+  countryNameOnly,
   formatBytes,
   formatDurationCN,
   formatMbps,
@@ -499,8 +500,8 @@ async function handleCandidateSpeedtest(nodeId: string) {
                   <div class="flex min-w-0 items-center gap-1.5 text-xs">
                     <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-[#00FF9D]" />
                     <CountryFlag :code="st.country" />
-                    <span class="truncate font-medium text-[#EAF6FF]">
-                      热备 {{ idx + 1 }} · {{ countryLabel(st.country) }}
+                    <span class="whitespace-nowrap font-medium text-[#EAF6FF]">
+                      热备 {{ idx + 1 }} · {{ countryNameOnly(st.country) }}
                     </span>
                     <span class="tabular-nums shrink-0 text-[11px] text-[#00FF9D]">{{ formatMs(st.ttfb_ms) }}</span>
                   </div>

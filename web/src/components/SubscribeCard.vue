@@ -97,7 +97,7 @@ const healthSummary = computed(() => {
 
         <!-- 本地零外网大号二维码（自适应撑满空余区域） -->
         <div class="mb-3.5 flex flex-1 flex-col items-center justify-center rounded-xl border border-[#00F0FF]/15 bg-[#040814]/60 px-4 py-4">
-          <LocalQrCode :value="currentUrl" :size="212" />
+          <LocalQrCode :value="currentUrl" :size="256" />
           <p class="mt-3 text-[11px] text-[#8EA9C9]">
             本地实时渲染 · 覆盖 {{ subInfo?.node_count ?? 0 }} 条活跃入站
           </p>

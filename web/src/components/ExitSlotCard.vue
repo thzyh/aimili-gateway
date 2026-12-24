@@ -116,25 +116,13 @@ function onCountryChange(evt: Event) {
             <span class="inline-flex h-5 items-center rounded-md border border-[#00F0FF]/25 bg-[#00F0FF]/10 px-1.5 text-[11px] font-medium text-[#00F0FF]">
               {{ slot.active ? protocolLabel(slot.active.protocol) : '待分配' }}
             </span>
-            <span
-              v-if="slot.active"
-              class="tabular-nums text-[10px] text-[#5B7699]"
-              :title="`当前第 ${slot.active.generation} 代隧道，活跃连接 ${slot.active.active_conns} 条`"
-            >
-              第 {{ slot.active.generation }} 代 · {{ slot.active.active_conns }} 连接
-            </span>
           </div>
-
-          <div class="mt-1.5 flex items-center gap-1.5 text-xs text-[#8EA9C9]">
-            <template v-if="slot.active">
-              <CountryFlag :code="slot.active.country" />
-              <span class="truncate font-medium text-[#EAF6FF]">{{ countryLabel(slot.active.country) }}</span>
-              <span class="text-[#5B7699]">·</span>
-              <span class="tabular-nums truncate text-[#8EA9C9]">{{ slot.active.exit_ip || slot.active.ip }}</span>
-            </template>
-            <template v-else>
-              <span>尚未绑定活跃出口隧道</span>
-            </template>
+          <div
+            v-if="slot.active"
+            class="tabular-nums mt-1 text-[10px] text-[#5B7699]"
+            :title="`当前第 ${slot.active.generation} 代隧道，活跃连接 ${slot.active.active_conns} 条`"
+          >
+            第 {{ slot.active.generation }} 代 · {{ slot.active.active_conns }} 连接
           </div>
         </div>
 
@@ -167,6 +155,19 @@ function onCountryChange(evt: Event) {
             </button>
           </div>
         </div>
+      </div>
+
+      <!-- 独立通栏国旗 + 国家 + 出口 IP（不再与右侧延迟争抢宽度，彻底杜绝截断） -->
+      <div class="mt-2 flex items-center gap-1.5 text-xs text-[#8EA9C9]">
+        <template v-if="slot.active">
+          <CountryFlag :code="slot.active.country" />
+          <span class="shrink-0 font-medium text-[#EAF6FF]">{{ countryLabel(slot.active.country) }}</span>
+          <span class="text-[#5B7699]">·</span>
+          <span class="tabular-nums truncate text-[#8EA9C9]">{{ slot.active.exit_ip || slot.active.ip }}</span>
+        </template>
+        <template v-else>
+          <span>尚未绑定活跃出口隧道</span>
+        </template>
       </div>
 
       <!-- 中部：实时延迟波形面积图 -->
