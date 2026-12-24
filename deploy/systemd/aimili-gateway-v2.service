@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 User=aimili
 Group=aimili
-ExecStart=/usr/local/bin/aimili-gateway-v2 \
+ExecStart=/opt/aimili-gateway/bin/aimili-gateway-v2 \
   --data-dir=/var/lib/aimili-gateway \
   --https-addr=:443 \
   --http-addr=:80 \
@@ -26,7 +26,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/aimili-gateway
+ReadWritePaths=/var/lib/aimili-gateway /opt/aimili-gateway/bin
 
 [Install]
 WantedBy=multi-user.target

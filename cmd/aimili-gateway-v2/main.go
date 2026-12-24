@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -23,10 +24,18 @@ import (
 	"github.com/thzyh/aimili-gateway/internal/v2/subscription"
 	"github.com/thzyh/aimili-gateway/internal/v2/tlsutil"
 	"github.com/thzyh/aimili-gateway/internal/v2/tunnel"
+	"github.com/thzyh/aimili-gateway/internal/v2/updater"
 	"github.com/thzyh/aimili-gateway/internal/webassets"
 )
 
+var (
+	buildVersion = "v2.1.0"
+	buildCommit  = "dev"
+	buildTime    = "unknown"
+)
+
 func main() {
+	showVersion := flag.Bool("version", false, "print gateway build version and exit")
 	dataDir := flag.String("data-dir", "/var/lib/aimili-gateway", "persistent state directory")
 	httpsAddr := flag.String("https-addr", ":443", "HTTPS control panel listen address")
 	httpAddr := flag.String("http-addr", ":80", "HTTP ACME challenge & redirect listen address (empty to disable)")
@@ -34,6 +43,11 @@ func main() {
 	publicHost := flag.String("public-host", "", "public IPv4/host for client subscriptions")
 	memLimitMiB := flag.Int64("mem-limit-mib", 95, "Go soft memory limit in MiB")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("aimili-gateway %s (commit=%s built=%s)\n", buildVersion, buildCommit, buildTime)
+		return
+	}
 
 	if *memLimitMiB > 0 {
 		debug.SetMemoryLimit(*memLimitMiB << 20)
@@ -118,10 +132,10 @@ func main() {
 		DefaultSlotCount:  routerCfg.SlotCount,
 		StandbyMode:       router.StandbyMode(routerCfg.StandbyMode),
 		SharedStandbySize: routerCfg.SharedStandbySize,
-		MaxSessionAge:     45 * time.Minute,
-		HealthyInterval:   90 * time.Second,
-		DegradedInterval:  20 * time.Second,
-		FailThreshold:     2,
+		MaxSessionAge:     time.Duration(routerCfg.MaxSessionAgeMin) * time.Minute,
+		HealthyInterval:   time.Duration(routerCfg.HealthyIntervalSec) * time.Second,
+		DegradedInterval:  time.Duration(routerCfg.DegradedIntervalSec) * time.Second,
+		FailThreshold:     routerCfg.FailThreshold,
 		Limiter:           limiter,
 		MemoryGuard:       memGuard,
 		Supplier:          poolMgr,
@@ -135,18 +149,47 @@ func main() {
 	defer slotRouter.Close()
 
 	inboundEng := inbound.NewEngine(slotRouter, inbound.EngineOptions{
-		ListenAddr: "0.0.0.0",
-		SocksUser:  subCfg.SocksUser,
-		SocksPass:  subCfg.SocksPass,
-		CertMgr:    certMgr,
+		ListenAddr:         "0.0.0.0",
+		SocksUser:          subCfg.SocksUser,
+		SocksPass:          subCfg.SocksPass,
+		SocksPublicEnabled: subCfg.SocksPublicEnabled,
+		SocksAllowlist:     subCfg.SocksAllowlist,
+		CertMgr:            certMgr,
 	})
 	defer inboundEng.Close()
 
 	if slots, err := st.ListV2InboundSlots(ctx); err == nil {
+		for _, sl := range slots {
+			if sl.DesiredCountry != "" {
+				_ = slotRouter.SetSlotDesiredCountry(sl.SlotID, sl.DesiredCountry)
+			}
+		}
 		if err := inboundEng.ApplySlots(ctx, slots); err != nil {
 			log.Printf("[WARN] apply inbound slots: %v", err)
 		}
 	}
+
+	bInfo := updater.BuildInfo{
+		Version:   buildVersion,
+		Commit:    buildCommit,
+		BuildTime: buildTime,
+	}
+	ghToken := subCfg.GitHubToken
+	if ghToken == "" {
+		ghToken = os.Getenv("GITHUB_TOKEN")
+	}
+	updMgr := updater.NewManager(updater.Options{
+		Info:  bInfo,
+		Repo:  subCfg.GitHubRepo,
+		Token: ghToken,
+		OnRestart: func() {
+			log.Printf("[UPDATER] exiting cleanly for systemd automatic restart...")
+			stop()
+		},
+		OnEvent: func(severity, phase, message string) {
+			slotRouter.RecordEvent(severity, "系统更新", phase, message)
+		},
+	})
 
 	// Background pool refresh + 45m anti-aging & adaptive maintenance loop.
 	go func() {
@@ -196,6 +239,8 @@ func main() {
 		Pool:        poolMgr,
 		Inbound:     inboundEng,
 		CertMgr:     certMgr,
+		Updater:     updMgr,
+		BuildInfo:   bInfo,
 		StaticUI:    uiHandler,
 		SSEInterval: 3 * time.Second,
 		SecureCook:  true,

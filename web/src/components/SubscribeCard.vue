@@ -34,7 +34,7 @@ async function copyUrl() {
       copied.value = false
     }, 1800)
   } catch {
-    // fallback ignore
+    // ignore
   }
 }
 
@@ -52,73 +52,76 @@ const healthSummary = computed(() => {
 </script>
 
 <template>
-  <div class="flex flex-col gap-4">
+  <!-- h-full flex-col 保证右侧双卡总高度与左侧 2x2 出口 + 热备条底边严格齐平 -->
+  <div class="flex h-full flex-col gap-4">
     <!-- 一键三端订阅卡片 -->
-    <section class="hud-card p-5">
-      <div class="mb-3 flex items-center justify-between">
-        <div class="flex items-center gap-2">
-          <QrCode class="h-4 w-4 text-[#00F0FF]" />
-          <h2 class="text-sm font-semibold tracking-wide text-[#EAF6FF]">一键三端订阅</h2>
+    <section class="hud-card flex flex-1 flex-col justify-between p-5">
+      <div>
+        <div class="mb-3 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <QrCode class="h-4 w-4 text-[#00F0FF]" />
+            <h2 class="text-sm font-semibold tracking-wide text-[#EAF6FF]">一键三端订阅</h2>
+          </div>
+          <span
+            v-if="subInfo?.has_acme"
+            class="inline-flex h-6 items-center gap-1 rounded-full border border-[#00FF9D]/35 bg-[#00FF9D]/10 px-2.5 text-[11px] font-medium text-[#00FF9D]"
+          >
+            <ShieldCheck class="h-3 w-3" />
+            ACME 证书复用
+          </span>
+          <span
+            v-else
+            class="inline-flex h-6 items-center rounded-full border border-[#00F0FF]/25 bg-[#00F0FF]/10 px-2.5 text-[11px] text-[#8EA9C9]"
+          >
+            原生订阅
+          </span>
         </div>
-        <span
-          v-if="subInfo?.has_acme"
-          class="inline-flex items-center gap-1 rounded-full border border-[#00FF9D]/35 bg-[#00FF9D]/10 px-2 py-0.5 text-[11px] font-medium text-[#00FF9D]"
-        >
-          <ShieldCheck class="h-3 w-3" />
-          ACME 证书复用
-        </span>
-        <span
-          v-else
-          class="rounded-full border border-[#00F0FF]/25 bg-[#00F0FF]/10 px-2 py-0.5 text-[11px] text-[#8EA9C9]"
-        >
-          原生订阅
-        </span>
+
+        <!-- 三端格式切换胶囊（统一 h-9） -->
+        <div class="mb-3.5 grid h-9 grid-cols-3 gap-1 rounded-lg border border-[#00F0FF]/18 bg-[#040814]/70 p-1">
+          <button
+            v-for="tab in tabs"
+            :key="tab.key"
+            type="button"
+            class="inline-flex h-full cursor-pointer items-center justify-center rounded-md px-2 text-xs font-medium transition-colors"
+            :class="
+              activeTab === tab.key
+                ? 'bg-[#00F0FF]/18 text-[#00F0FF] shadow-inner'
+                : 'text-[#8EA9C9] hover:text-[#EAF6FF]'
+            "
+            @click="activeTab = tab.key"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
+
+        <!-- 本地零外网二维码 -->
+        <div class="mb-3.5 flex flex-col items-center justify-center rounded-xl border border-[#00F0FF]/15 bg-[#040814]/60 py-3.5">
+          <LocalQrCode :value="currentUrl" :size="146" />
+          <p class="mt-2 text-[11px] text-[#8EA9C9]">
+            本地实时渲染 · 覆盖 {{ subInfo?.node_count ?? 0 }} 条活跃入站
+          </p>
+        </div>
       </div>
 
-      <!-- 三端格式切换胶囊 -->
-      <div class="mb-4 grid grid-cols-3 gap-1 rounded-lg border border-[#00F0FF]/18 bg-[#040814]/70 p-1">
-        <button
-          v-for="tab in tabs"
-          :key="tab.key"
-          type="button"
-          class="cursor-pointer rounded-md px-2 py-1.5 text-xs font-medium transition-colors"
-          :class="
-            activeTab === tab.key
-              ? 'bg-[#00F0FF]/18 text-[#00F0FF] shadow-inner'
-              : 'text-[#8EA9C9] hover:text-[#EAF6FF]'
-          "
-          @click="activeTab = tab.key"
-        >
-          {{ tab.label }}
-        </button>
-      </div>
-
-      <!-- 本地零外网二维码 -->
-      <div class="mb-4 flex flex-col items-center justify-center rounded-xl border border-[#00F0FF]/15 bg-[#040814]/60 py-4">
-        <LocalQrCode :value="currentUrl" :size="158" />
-        <p class="mt-2.5 text-[11px] text-[#8EA9C9]">
-          本地实时渲染 · 覆盖 {{ subInfo?.node_count ?? 0 }} 条活跃入站
-        </p>
-      </div>
-
-      <!-- 订阅地址与一键复制 -->
+      <!-- 订阅地址与一键复制（统一 h-9 严格对称对齐） -->
       <div class="flex items-center gap-2">
         <input
           type="text"
           readonly
           :value="currentUrl || '请先在系统设置中保存公网主机或域名'"
-          class="tabular-nums w-full truncate rounded-lg border border-[#00F0FF]/20 bg-[#040814]/80 px-3 py-2 text-xs text-[#8EA9C9] outline-none"
+          class="tabular-nums h-9 w-full min-w-0 truncate rounded-lg border border-[#00F0FF]/20 bg-[#040814]/80 px-3 text-xs text-[#8EA9C9] outline-none"
           aria-label="订阅地址"
         />
         <button
           type="button"
           :disabled="!currentUrl"
-          class="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-3 py-2 text-xs font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/25 disabled:cursor-not-allowed disabled:opacity-40"
+          class="inline-flex h-9 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-3.5 text-xs font-medium leading-none text-[#00F0FF] transition hover:bg-[#00F0FF]/25 disabled:cursor-not-allowed disabled:opacity-40"
           @click="copyUrl"
         >
           <Check v-if="copied" class="h-3.5 w-3.5 text-[#00FF9D]" />
           <Copy v-else class="h-3.5 w-3.5" />
-          {{ copied ? '已复制' : '复制' }}
+          <span>{{ copied ? '已复制' : '复制' }}</span>
         </button>
       </div>
     </section>
@@ -181,7 +184,7 @@ const healthSummary = computed(() => {
             </div>
           </div>
           <div class="rounded-lg border border-[#00F0FF]/12 bg-[#040814]/55 p-2.5">
-            <div class="text-[11px] text-[#8EA9C9]">L2 已验真</div>
+            <div class="text-[11px] text-[#8EA9C9]">已验真</div>
             <div class="tabular-nums mt-0.5 text-sm font-semibold text-[#00F0FF]">
               {{ candidateStats?.verified_l2 ?? 0 }}
             </div>

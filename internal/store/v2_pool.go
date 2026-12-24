@@ -57,13 +57,19 @@ type V2CooldownRecord struct {
 	UpdatedAt     time.Time
 }
 
-// V2RouterSettings persists active slot count, standby mode, and candidate pool capacity.
+// V2RouterSettings persists active slot count, standby mode, candidate pool capacity,
+// and advanced recovery / anti-aging timing parameters.
 type V2RouterSettings struct {
-	SlotCount         int
-	StandbyMode       string
-	SharedStandbySize int
-	PoolCapacity      int
-	UpdatedAt         time.Time
+	SlotCount           int
+	StandbyMode         string
+	SharedStandbySize   int
+	PoolCapacity        int
+	MaxSessionAgeMin    int
+	HealthyIntervalSec  int
+	DegradedIntervalSec int
+	FailThreshold       int
+	CooldownBaseMin     int
+	UpdatedAt           time.Time
 }
 
 func boolToInt(v bool) int {
@@ -99,6 +105,11 @@ func (s *Store) UpsertV2Favorite(ctx context.Context, fav V2Favorite) error {
 
 func (s *Store) DeleteV2Favorite(ctx context.Context, nodeID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM v2_favorites WHERE node_id = ?`, nodeID)
+	return err
+}
+
+func (s *Store) UpdateV2FavoriteNote(ctx context.Context, nodeID, note string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE v2_favorites SET note = ? WHERE node_id = ?`, note, nodeID)
 	return err
 }
 
@@ -272,23 +283,56 @@ func (s *Store) ListV2ActiveCooldowns(ctx context.Context, now time.Time) (map[s
 	return out, rows.Err()
 }
 
+func (s *Store) DeleteV2Cooldown(ctx context.Context, nodeID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM v2_node_cooldowns WHERE node_id = ?`, nodeID)
+	return err
+}
+
+func (s *Store) ClearAllV2Cooldowns(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM v2_node_cooldowns`)
+	return err
+}
+
 func (s *Store) GetV2RouterSettings(ctx context.Context) (V2RouterSettings, error) {
 	var r V2RouterSettings
 	var ts string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT slot_count, standby_mode, shared_standby_size, pool_capacity, updated_at
+		SELECT slot_count, standby_mode, shared_standby_size, pool_capacity,
+		       max_session_age_min, healthy_interval_sec, degraded_interval_sec, fail_threshold, cooldown_base_min,
+		       updated_at
 		FROM v2_router_settings WHERE id = 1
-	`).Scan(&r.SlotCount, &r.StandbyMode, &r.SharedStandbySize, &r.PoolCapacity, &ts)
+	`).Scan(&r.SlotCount, &r.StandbyMode, &r.SharedStandbySize, &r.PoolCapacity,
+		&r.MaxSessionAgeMin, &r.HealthyIntervalSec, &r.DegradedIntervalSec, &r.FailThreshold, &r.CooldownBaseMin, &ts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return V2RouterSettings{
-			SlotCount:         4,
-			StandbyMode:       "shared",
-			SharedStandbySize: 2,
-			PoolCapacity:      72,
+			SlotCount:           4,
+			StandbyMode:         "shared",
+			SharedStandbySize:   2,
+			PoolCapacity:        72,
+			MaxSessionAgeMin:    45,
+			HealthyIntervalSec:  90,
+			DegradedIntervalSec: 20,
+			FailThreshold:       2,
+			CooldownBaseMin:     15,
 		}, nil
 	}
 	if err != nil {
 		return V2RouterSettings{}, err
+	}
+	if r.MaxSessionAgeMin <= 0 {
+		r.MaxSessionAgeMin = 45
+	}
+	if r.HealthyIntervalSec <= 0 {
+		r.HealthyIntervalSec = 90
+	}
+	if r.DegradedIntervalSec <= 0 {
+		r.DegradedIntervalSec = 20
+	}
+	if r.FailThreshold <= 0 {
+		r.FailThreshold = 2
+	}
+	if r.CooldownBaseMin <= 0 {
+		r.CooldownBaseMin = 15
 	}
 	r.UpdatedAt = parseTimeRFC3339(ts)
 	return r, nil
@@ -298,15 +342,40 @@ func (s *Store) SaveV2RouterSettings(ctx context.Context, cfg V2RouterSettings) 
 	if cfg.UpdatedAt.IsZero() {
 		cfg.UpdatedAt = time.Now().UTC()
 	}
+	if cfg.MaxSessionAgeMin <= 0 {
+		cfg.MaxSessionAgeMin = 45
+	}
+	if cfg.HealthyIntervalSec <= 0 {
+		cfg.HealthyIntervalSec = 90
+	}
+	if cfg.DegradedIntervalSec <= 0 {
+		cfg.DegradedIntervalSec = 20
+	}
+	if cfg.FailThreshold <= 0 {
+		cfg.FailThreshold = 2
+	}
+	if cfg.CooldownBaseMin <= 0 {
+		cfg.CooldownBaseMin = 15
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO v2_router_settings (id, slot_count, standby_mode, shared_standby_size, pool_capacity, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?)
+		INSERT INTO v2_router_settings (
+			id, slot_count, standby_mode, shared_standby_size, pool_capacity,
+			max_session_age_min, healthy_interval_sec, degraded_interval_sec, fail_threshold, cooldown_base_min,
+			updated_at
+		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			slot_count = excluded.slot_count,
 			standby_mode = excluded.standby_mode,
 			shared_standby_size = excluded.shared_standby_size,
 			pool_capacity = excluded.pool_capacity,
+			max_session_age_min = excluded.max_session_age_min,
+			healthy_interval_sec = excluded.healthy_interval_sec,
+			degraded_interval_sec = excluded.degraded_interval_sec,
+			fail_threshold = excluded.fail_threshold,
+			cooldown_base_min = excluded.cooldown_base_min,
 			updated_at = excluded.updated_at
-	`, cfg.SlotCount, cfg.StandbyMode, cfg.SharedStandbySize, cfg.PoolCapacity, cfg.UpdatedAt.UTC().Format(time.RFC3339))
+	`, cfg.SlotCount, cfg.StandbyMode, cfg.SharedStandbySize, cfg.PoolCapacity,
+		cfg.MaxSessionAgeMin, cfg.HealthyIntervalSec, cfg.DegradedIntervalSec, cfg.FailThreshold, cfg.CooldownBaseMin,
+		cfg.UpdatedAt.UTC().Format(time.RFC3339))
 	return err
 }

@@ -1,43 +1,55 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Gauge, RefreshCw, Search, Star } from 'lucide-vue-next'
+import { ChevronDown, ChevronRight, Gauge, Globe2, RefreshCw, Search, ShieldOff, Star, X } from 'lucide-vue-next'
+import CountryFlag from './CountryFlag.vue'
 import {
   countryLabel,
   formatMbps,
   formatMs,
   ipClassLabel,
+  slotDisplayLabel,
   type CandidateEntry,
+  type CountryAvailability,
   type SpeedtestResult,
 } from '../api/v2'
 
 const props = withDefaults(
   defineProps<{
     candidates: CandidateEntry[]
+    countryStats: CountryAvailability[]
     slotIds: string[]
+    favoritesCount?: number
     refreshing?: boolean
     speedtests?: Record<string, SpeedtestResult>
-    maxRows?: number
+    isSpeedVisible?: (nodeId: string, rec?: SpeedtestResult) => boolean
   }>(),
   {
+    favoritesCount: 0,
     refreshing: false,
     speedtests: () => ({}),
-    maxRows: 0,
+    isSpeedVisible: () => true,
   },
 )
 
 const emit = defineEmits<{
-  refresh: []
+  refresh: [country?: string]
   toggleFavorite: [node: CandidateEntry]
+  openFavorites: []
   speedtest: [nodeId: string]
+  dismissSpeedtest: [nodeId: string, rec: SpeedtestResult]
   assignSlot: [slotId: string, nodeId: string]
+  clearCooldown: [nodeId?: string]
 }>()
 
 const keyword = ref('')
-const filterClass = ref<'all' | 'residential' | 'favorite'>('all')
+const filterClass = ref<'all' | 'residential' | 'favorite' | 'cooldown'>('all')
 const filterCountry = ref('ALL')
+const supplementCountry = ref('')
+const sortBy = ref<'residential_first' | 'score' | 'latency' | 'country' | 'recent'>('residential_first')
 const selectedTargetSlot = ref('slot-1')
+const showCountryDetails = ref(false)
 
-const countries = computed(() => {
+const poolCountries = computed(() => {
   const set = new Set<string>()
   for (const c of props.candidates) {
     if (c.country) set.add(c.country.toUpperCase())
@@ -45,41 +57,129 @@ const countries = computed(() => {
   return Array.from(set).sort()
 })
 
+const cooldownCount = computed(() => props.candidates.filter((c) => c.in_cooldown).length)
+
 const filtered = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
-  let list = props.candidates.filter((c) => {
+  const list = props.candidates.filter((c) => {
     if (filterClass.value === 'residential' && c.ip_class !== 'residential') return false
     if (filterClass.value === 'favorite' && !c.favorite) return false
+    if (filterClass.value === 'cooldown' && !c.in_cooldown) return false
     if (filterCountry.value !== 'ALL' && c.country.toUpperCase() !== filterCountry.value) return false
     if (kw) {
-      const hay = `${c.node_id} ${c.host_name} ${c.ip} ${c.country} ${c.isp ?? ''}`.toLowerCase()
+      const hay = `${c.node_id} ${c.host_name} ${c.ip} ${c.country} ${c.isp ?? ''} ${c.favorite_note ?? ''}`.toLowerCase()
       if (!hay.includes(kw)) return false
     }
     return true
   })
-  if (props.maxRows > 0 && list.length > props.maxRows) {
-    list = list.slice(0, props.maxRows)
-  }
-  return list
+
+  return [...list].sort((a, b) => {
+    if (a.favorite !== b.favorite) return a.favorite ? -1 : 1
+    if (sortBy.value === 'latency') {
+      const la = a.l2_ttfb_ms || a.l1_rtt_ms || 999999
+      const lb = b.l2_ttfb_ms || b.l1_rtt_ms || 999999
+      return la - lb
+    }
+    if (sortBy.value === 'score') {
+      return b.quality_score - a.quality_score
+    }
+    if (sortBy.value === 'country') {
+      return (a.country || '').localeCompare(b.country || '') || b.quality_score - a.quality_score
+    }
+    if (sortBy.value === 'recent') {
+      return (b.last_seen_at || '').localeCompare(a.last_seen_at || '')
+    }
+    // residential_first
+    const ra = a.ip_class === 'residential' ? 0 : 1
+    const rb = b.ip_class === 'residential' ? 0 : 1
+    if (ra !== rb) return ra - rb
+    return b.quality_score - a.quality_score
+  })
 })
 
 function scoreBlocks(score: number): number {
   const s = Number.isFinite(score) ? Math.max(0, Math.min(100, score)) : 0
   return Math.round(s / 10)
 }
+
+function cooldownRemaining(until?: string | null): string {
+  if (!until) return '冷却中'
+  const diffSec = Math.floor((new Date(until).getTime() - Date.now()) / 1000)
+  if (!Number.isFinite(diffSec) || diffSec <= 0) return '即将解除'
+  const mins = Math.ceil(diffSec / 60)
+  return mins >= 60 ? `剩余 ${Math.floor(mins / 60)}h${mins % 60}m` : `剩余 ${mins}m`
+}
 </script>
 
 <template>
-  <!-- 方案一：全宽单列紧凑数据表（不使用双列展示） -->
+  <!-- 全宽单列紧凑数据表：工具栏所有控件统一 h-8 像素级上下对称对齐 -->
   <section class="hud-card overflow-hidden">
+    <!-- 顶部主栏：标题 + 补充国家 + 刷新节点池 -->
     <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[#00F0FF]/18 px-5 py-3.5">
-      <div class="flex items-center gap-2.5">
-        <h2 class="text-sm font-semibold tracking-wide text-[#EAF6FF]">住宅候选节点池</h2>
-        <span class="tabular-nums rounded-full border border-[#00F0FF]/25 bg-[#00F0FF]/10 px-2 py-0.5 text-xs text-[#00F0FF]">
+      <div class="flex flex-wrap items-center gap-2.5">
+        <h2 class="text-sm font-semibold tracking-wide text-[#EAF6FF]">候选节点池</h2>
+        <span class="tabular-nums inline-flex h-6 items-center rounded-full border border-[#00F0FF]/25 bg-[#00F0FF]/10 px-2.5 text-xs text-[#00F0FF]">
           共 {{ candidates.length }} 条
         </span>
+        <button
+          v-if="countryStats.length > 0"
+          type="button"
+          class="inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border border-[#00F0FF]/20 bg-[#040814]/80 px-2.5 text-[11px] text-[#8EA9C9] transition hover:border-[#00F0FF]/50 hover:text-[#EAF6FF]"
+          @click="showCountryDetails = !showCountryDetails"
+        >
+          <ChevronDown v-if="showCountryDetails" class="h-3 w-3" />
+          <ChevronRight v-else class="h-3 w-3" />
+          <span>国家可用性明细（{{ countryStats.length }} 国）</span>
+        </button>
       </div>
 
+      <!-- 统一 h-8 工具控件排 -->
+      <div class="flex flex-wrap items-center gap-2">
+        <!-- 补充国家定向拉取 -->
+        <select
+          v-model="supplementCountry"
+          aria-label="选择要补充拉取的国家"
+          class="h-8 cursor-pointer rounded-lg border border-[#00F0FF]/22 bg-[#040814]/85 px-2.5 text-xs text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+        >
+          <option value="">补充国家（定向拉取）</option>
+          <option v-for="st in countryStats" :key="st.code" :value="st.code">
+            {{ countryLabel(st.code) }} · 官方 {{ st.official_count }}
+          </option>
+        </select>
+
+        <button
+          type="button"
+          :disabled="refreshing || !supplementCountry"
+          class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00FF9D]/38 bg-[#00FF9D]/12 px-3 text-xs font-medium leading-none text-[#00FF9D] transition hover:bg-[#00FF9D]/22 disabled:cursor-not-allowed disabled:opacity-45"
+          @click="emit('refresh', supplementCountry)"
+        >
+          <Globe2 class="h-3.5 w-3.5" />
+          <span>补充该国节点</span>
+        </button>
+
+        <button
+          type="button"
+          class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#FFB84D]/35 bg-[#FFB84D]/10 px-3 text-xs font-medium leading-none text-[#FFB84D] transition hover:bg-[#FFB84D]/20"
+          @click="emit('openFavorites')"
+        >
+          <Star class="h-3.5 w-3.5 fill-[#FFB84D]" />
+          <span>收藏管理 ({{ favoritesCount }})</span>
+        </button>
+
+        <button
+          type="button"
+          :disabled="refreshing"
+          class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-3 text-xs font-medium leading-none text-[#00F0FF] transition hover:bg-[#00F0FF]/25 disabled:opacity-50"
+          @click="emit('refresh')"
+        >
+          <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': refreshing }" />
+          <span>{{ refreshing ? '采集中…' : '刷新节点池' }}</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 第二排筛选条：全部控件严格固定 h-8 上下对称 -->
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#00F0FF]/12 bg-[#040814]/45 px-5 py-2.5">
       <div class="flex flex-wrap items-center gap-2">
         <!-- 搜索框 -->
         <div class="relative">
@@ -87,28 +187,29 @@ function scoreBlocks(score: number): number {
           <input
             v-model="keyword"
             type="text"
-            placeholder="搜索 IP / ISP / 地区"
-            class="w-44 rounded-lg border border-[#00F0FF]/20 bg-[#040814]/80 py-1.5 pr-2.5 pl-8 text-xs text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+            placeholder="搜索 IP / 运营商 / 备注"
+            class="h-8 w-48 rounded-lg border border-[#00F0FF]/20 bg-[#040814]/85 pr-2.5 pl-8 text-xs text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
           />
         </div>
 
-        <!-- 类型筛选 -->
-        <div class="flex rounded-lg border border-[#00F0FF]/20 bg-[#040814]/75 p-0.5 text-xs">
+        <!-- 类型筛选胶囊（h-8 外框，按钮 h-full） -->
+        <div class="inline-flex h-8 items-center rounded-lg border border-[#00F0FF]/20 bg-[#040814]/85 p-0.5 text-xs">
           <button
             v-for="opt in [
               { k: 'all', l: '全部' },
               { k: 'residential', l: '仅住宅' },
               { k: 'favorite', l: '仅收藏' },
+              { k: 'cooldown', l: `冷却中 (${cooldownCount})` },
             ]"
             :key="opt.k"
             type="button"
-            class="cursor-pointer rounded-md px-2.5 py-1 transition"
+            class="inline-flex h-full cursor-pointer items-center rounded-md px-2.5 leading-none transition"
             :class="
               filterClass === opt.k
                 ? 'bg-[#00F0FF]/20 font-medium text-[#00F0FF]'
                 : 'text-[#8EA9C9] hover:text-[#EAF6FF]'
             "
-            @click="filterClass = opt.k as 'all' | 'residential' | 'favorite'"
+            @click="filterClass = opt.k as 'all' | 'residential' | 'favorite' | 'cooldown'"
           >
             {{ opt.l }}
           </button>
@@ -118,41 +219,102 @@ function scoreBlocks(score: number): number {
         <select
           v-model="filterCountry"
           aria-label="按地区筛选候选节点"
-          class="cursor-pointer rounded-lg border border-[#00F0FF]/20 bg-[#040814]/85 px-2.5 py-1.5 text-xs text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+          class="h-8 cursor-pointer rounded-lg border border-[#00F0FF]/20 bg-[#040814]/85 px-2.5 text-xs text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
         >
           <option value="ALL">全部地区</option>
-          <option v-for="code in countries" :key="code" :value="code">
+          <option v-for="code in poolCountries" :key="code" :value="code">
             {{ countryLabel(code) }}
           </option>
         </select>
 
-        <!-- 目标分配槽位 -->
+        <!-- 多维排序 -->
+        <select
+          v-model="sortBy"
+          aria-label="候选节点排序方式"
+          class="h-8 cursor-pointer rounded-lg border border-[#00F0FF]/20 bg-[#040814]/85 px-2.5 text-xs text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+        >
+          <option value="residential_first">排序：住宅优先</option>
+          <option value="score">排序：质量评分</option>
+          <option value="latency">排序：延迟最低</option>
+          <option value="country">排序：按国家</option>
+          <option value="recent">排序：最近检测</option>
+        </select>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          v-if="cooldownCount > 0"
+          type="button"
+          class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#FF4D7D]/35 bg-[#FF4D7D]/10 px-2.5 text-xs font-medium leading-none text-[#FF4D7D] transition hover:bg-[#FF4D7D]/20"
+          @click="emit('clearCooldown', '')"
+        >
+          <ShieldOff class="h-3.5 w-3.5" />
+          <span>一键清空冷却</span>
+        </button>
+
+        <!-- 目标分配槽位（去#） -->
         <select
           v-model="selectedTargetSlot"
-          aria-label="指定替换的目标出口槽位"
-          class="cursor-pointer rounded-lg border border-[#00F0FF]/20 bg-[#040814]/85 px-2.5 py-1.5 text-xs text-[#00F0FF] outline-none focus:border-[#00F0FF]"
+          aria-label="指定替换的目标出口"
+          class="h-8 cursor-pointer rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-2.5 text-xs text-[#00F0FF] outline-none focus:border-[#00F0FF]"
         >
           <option v-for="sid in slotIds" :key="sid" :value="sid">
-            目标：{{ sid.replace('slot-', '出口 #') }}
+            目标：{{ slotDisplayLabel(sid) }}
           </option>
         </select>
+      </div>
+    </div>
 
-        <!-- 刷新池 -->
-        <button
-          type="button"
-          :disabled="refreshing"
-          class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-3 py-1.5 text-xs font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/25 disabled:opacity-50"
-          @click="emit('refresh')"
-        >
-          <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': refreshing }" />
-          {{ refreshing ? '采集中…' : '刷新节点池' }}
-        </button>
+    <!-- 可折叠：国家可用性明细 -->
+    <div v-if="showCountryDetails && countryStats.length > 0" class="border-b border-[#00F0FF]/14 bg-[#040814]/65 px-5 py-3">
+      <div class="mb-2 flex items-center justify-between text-[11px] text-[#8EA9C9]">
+        <span>以下为上游实时官方节点分布与本地探测入池统计，点击任意国家可快速筛选或定向补充：</span>
+      </div>
+      <div class="max-h-52 overflow-auto rounded-lg border border-[#00F0FF]/12">
+        <table class="w-full border-collapse text-left text-xs">
+          <thead>
+            <tr class="border-b border-[#00F0FF]/12 bg-[#071124] text-[11px] text-[#8EA9C9]">
+              <th class="px-3 py-2">国家 / 地区</th>
+              <th class="px-3 py-2">官方候选</th>
+              <th class="px-3 py-2">可拨号入池</th>
+              <th class="px-3 py-2">住宅 / 机房</th>
+              <th class="px-3 py-2">已验真</th>
+              <th class="px-3 py-2 text-right">快捷操作</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-[#00F0FF]/10">
+            <tr v-for="st in countryStats" :key="st.code" class="hover:bg-[#00F0FF]/[0.04]">
+              <td class="px-3 py-1.5">
+                <div class="flex items-center gap-2">
+                  <CountryFlag :code="st.code" />
+                  <span class="font-medium text-[#EAF6FF]">{{ countryLabel(st.code) }}</span>
+                </div>
+              </td>
+              <td class="tabular-nums px-3 py-1.5 text-[#EAF6FF]">{{ st.official_count }}</td>
+              <td class="tabular-nums px-3 py-1.5 text-[#00F0FF]">{{ st.dialable_count }}</td>
+              <td class="tabular-nums px-3 py-1.5 text-[#8EA9C9]">
+                <span class="text-[#00FF9D]">{{ st.residential_count }}</span> / {{ st.datacenter_count }}
+              </td>
+              <td class="tabular-nums px-3 py-1.5 text-[#00FF9D]">{{ st.verified_count }}</td>
+              <td class="px-3 py-1.5 text-right">
+                <button
+                  type="button"
+                  :disabled="refreshing"
+                  class="inline-flex h-6 cursor-pointer items-center rounded border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2 text-[11px] text-[#00FF9D] transition hover:bg-[#00FF9D]/20 disabled:opacity-45"
+                  @click="emit('refresh', st.code)"
+                >
+                  定向补充
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </div>
 
     <!-- 单列全宽数据表 -->
     <div class="overflow-x-auto">
-      <table class="w-full min-w-[780px] border-collapse text-left text-xs">
+      <table class="w-full min-w-[820px] border-collapse text-left text-xs">
         <thead>
           <tr class="border-b border-[#00F0FF]/14 bg-[#040814]/60 text-[11px] font-medium text-[#8EA9C9]">
             <th class="w-12 px-4 py-2.5">收藏</th>
@@ -160,7 +322,7 @@ function scoreBlocks(score: number): number {
             <th class="px-3 py-2.5">线路属性</th>
             <th class="px-3 py-2.5">质量评分</th>
             <th class="px-3 py-2.5">传输协议</th>
-            <th class="px-3 py-2.5">实测延迟</th>
+            <th class="px-3 py-2.5">实测延迟与速率</th>
             <th class="px-4 py-2.5 text-right">快捷操作</th>
           </tr>
         </thead>
@@ -175,6 +337,7 @@ function scoreBlocks(score: number): number {
                 type="button"
                 class="cursor-pointer rounded p-1 transition hover:bg-[#00F0FF]/10"
                 :aria-label="node.favorite ? '取消收藏' : '加入收藏'"
+                :title="node.favorite_note ? `已收藏：${node.favorite_note}` : (node.favorite ? '点击取消收藏' : '加入收藏')"
                 @click="emit('toggleFavorite', node)"
               >
                 <Star
@@ -185,7 +348,8 @@ function scoreBlocks(score: number): number {
             </td>
 
             <td class="px-3 py-2.5">
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <CountryFlag :code="node.country" />
                 <span class="font-medium text-[#EAF6FF]">{{ countryLabel(node.country) }}</span>
                 <span class="tabular-nums text-[#8EA9C9]">{{ node.ip }}</span>
                 <span
@@ -196,13 +360,15 @@ function scoreBlocks(score: number): number {
                 </span>
                 <span
                   v-if="node.in_cooldown"
+                  :title="node.cooldown_reason || '失败退避冷却中'"
                   class="rounded border border-[#FF4D7D]/40 bg-[#FF4D7D]/15 px-1.5 py-0.5 text-[10px] text-[#FF4D7D]"
                 >
-                  冷却中
+                  {{ cooldownRemaining(node.cooldown_until) }}
                 </span>
               </div>
-              <div class="mt-0.5 max-w-xs truncate text-[11px] text-[#5B7699]">
-                {{ node.isp || node.host_name || '志愿者线路' }}
+              <div class="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[#5B7699]">
+                <span class="max-w-xs truncate">{{ node.isp || node.host_name || '志愿者线路' }}</span>
+                <span v-if="node.favorite_note" class="text-[#FFB84D]">· {{ node.favorite_note }}</span>
               </div>
             </td>
 
@@ -262,16 +428,36 @@ function scoreBlocks(score: number): number {
               <div class="tabular-nums font-medium text-[#EAF6FF]">
                 {{ formatMs(node.l2_ttfb_ms || node.l1_rtt_ms) }}
               </div>
-              <div v-if="speedtests[node.node_id]" class="tabular-nums text-[10px] text-[#00FF9D]">
-                {{ formatMbps(speedtests[node.node_id].download_mbps) }}
+              <div
+                v-if="speedtests[node.node_id] && isSpeedVisible(node.node_id, speedtests[node.node_id])"
+                class="mt-0.5 inline-flex items-center gap-1 rounded border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-1.5 py-0.5 text-[10px] text-[#00FF9D]"
+              >
+                <span class="tabular-nums">{{ formatMbps(speedtests[node.node_id].download_mbps) }}</span>
+                <button
+                  type="button"
+                  aria-label="关闭测速结果"
+                  title="关闭测速结果（刷新后不再显示）"
+                  class="inline-flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded hover:bg-[#00FF9D]/20"
+                  @click="emit('dismissSpeedtest', node.node_id, speedtests[node.node_id])"
+                >
+                  <X class="h-2.5 w-2.5" />
+                </button>
               </div>
             </td>
 
             <td class="px-4 py-2.5 text-right">
               <div class="inline-flex items-center gap-1.5">
                 <button
+                  v-if="node.in_cooldown"
                   type="button"
-                  class="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[#00F0FF]/25 bg-[#040814]/80 px-2.5 py-1 text-[11px] text-[#EAF6FF] transition hover:border-[#00F0FF] hover:text-[#00F0FF]"
+                  class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-[#FF4D7D]/35 bg-[#FF4D7D]/10 px-2 text-[11px] text-[#FF4D7D] transition hover:bg-[#FF4D7D]/20"
+                  @click="emit('clearCooldown', node.node_id)"
+                >
+                  解封
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-[#00F0FF]/25 bg-[#040814]/80 px-2.5 text-[11px] text-[#EAF6FF] transition hover:border-[#00F0FF] hover:text-[#00F0FF]"
                   @click="emit('speedtest', node.node_id)"
                 >
                   <Gauge class="h-3 w-3" />
@@ -279,10 +465,10 @@ function scoreBlocks(score: number): number {
                 </button>
                 <button
                   type="button"
-                  class="cursor-pointer rounded-md border border-[#00FF9D]/35 bg-[#00FF9D]/12 px-2.5 py-1 text-[11px] font-medium text-[#00FF9D] transition hover:bg-[#00FF9D]/25"
+                  class="inline-flex h-7 cursor-pointer items-center rounded-md border border-[#00FF9D]/35 bg-[#00FF9D]/12 px-2.5 text-[11px] font-medium text-[#00FF9D] transition hover:bg-[#00FF9D]/25"
                   @click="emit('assignSlot', selectedTargetSlot, node.node_id)"
                 >
-                  设为{{ selectedTargetSlot.replace('slot-', '出口#') }}
+                  设为{{ slotDisplayLabel(selectedTargetSlot) }}
                 </button>
               </div>
             </td>
@@ -290,7 +476,7 @@ function scoreBlocks(score: number): number {
 
           <tr v-if="filtered.length === 0">
             <td colspan="7" class="px-4 py-10 text-center text-xs text-[#8EA9C9]">
-              当前筛选条件下暂无候选节点，可点击右上角「刷新节点池」执行 L0/L1/L2 住宅采集。
+              当前筛选条件下暂无候选节点，可点击右上角「刷新节点池」或「补充该国节点」执行采集。
             </td>
           </tr>
         </tbody>

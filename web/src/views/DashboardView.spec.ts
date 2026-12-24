@@ -13,10 +13,10 @@ const mockOverview: OverviewPayload = {
     mem_used_mib: 108,
     swap_total_mib: 512,
     swap_used_mib: 0,
-    process_rss_mib: 58.4,
+    process_rss_mib: 39.5,
     process_swap_mib: 0,
-    heap_inuse_mib: 14.2,
-    goroutines: 42,
+    heap_inuse_mib: 7.7,
+    goroutines: 36,
     load1: 0.12,
     uptime_seconds: 7200,
   },
@@ -24,11 +24,15 @@ const mockOverview: OverviewPayload = {
     standby_mode: 'shared',
     shared_standby_size: 2,
     active_slot_count: 4,
+    max_session_age_min: 45,
     slots: [
       {
         slot_id: 'slot-1',
+        desired_country: 'JP',
         health: 'healthy',
         consec_failures: 0,
+        tx_bytes: 1048576,
+        rx_bytes: 5242880,
         active: {
           generation: 2,
           node_id: 'n1',
@@ -89,12 +93,22 @@ const mockOverview: OverviewPayload = {
     updated_at: '2026-12-24T06:10:00Z',
   },
   inbound_by_slot: {
-    'slot-1': { slot_id: 'slot-1', protocol: 'vless_reality', public_port: 24001, enabled: true },
-    'slot-2': { slot_id: 'slot-2', protocol: 'hysteria2', public_port: 24002, enabled: true },
-    'slot-3': { slot_id: 'slot-3', protocol: 'vless_reality', public_port: 24003, enabled: true },
-    'slot-4': { slot_id: 'slot-4', protocol: 'vless_reality', public_port: 24004, enabled: true },
+    'slot-1': { slot_id: 'slot-1', protocol: 'vless_reality', public_port: 24001, socks_port: 25001, enabled: true },
+    'slot-2': { slot_id: 'slot-2', protocol: 'hysteria2', public_port: 24002, socks_port: 25002, enabled: true },
+    'slot-3': { slot_id: 'slot-3', protocol: 'vless_reality', public_port: 24003, socks_port: 25003, enabled: true },
+    'slot-4': { slot_id: 'slot-4', protocol: 'vless_reality', public_port: 24004, socks_port: 25004, enabled: true },
   },
   candidate_stats: { total: 2, residential: 1, favorites: 1, verified_l2: 1 },
+  slot_speedtests: {
+    'slot-1': {
+      exit_ip: '126.34.160.86',
+      download_mbps: 14.52,
+      bytes_read: 1500000,
+      ttfb_ms: 180,
+      checked_at: '2026-12-24T06:12:00Z',
+      diagnosis: '极速',
+    },
+  },
   has_acme: true,
   domain: 'xjp.zyhzyh.ccwu.cc',
   timestamp: '2026-12-24T06:10:00Z',
@@ -113,6 +127,7 @@ const mockCandidates: CandidateEntry[] = [
     l2_verified: true,
     recalled_home: true,
     favorite: true,
+    favorite_note: '晚高峰稳',
     quality_score: 94,
     recent_checks: 5,
     recent_ok: 5,
@@ -152,14 +167,37 @@ const mockSub: SubscriptionInfo = {
   node_count: 4,
 }
 
-describe('Aimili Gateway v2 中文科技风控制台', () => {
+describe('Aimili 网关中文控制台验收测试', () => {
+  const storageMap = new Map<string, string>()
+
   beforeEach(() => {
-    const { state } = useGateway()
+    storageMap.clear()
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storageMap.set(k, String(v))
+        },
+        removeItem: (k: string) => {
+          storageMap.delete(k)
+        },
+        clear: () => {
+          storageMap.clear()
+        },
+      },
+    })
+    const { state, recordOverview } = useGateway()
     state.authed = true
     state.authChecked = true
     state.username = 'admin'
-    state.overview = JSON.parse(JSON.stringify(mockOverview))
+    state.dismissedSpeeds = { slot: {}, standby: {}, candidate: {} }
+    state.slotSpeedtests = {}
+    recordOverview(JSON.parse(JSON.stringify(mockOverview)))
     state.candidates = JSON.parse(JSON.stringify(mockCandidates))
+    state.countries = [
+      { code: 'JP', official_count: 25, dialable_count: 10, residential_count: 8, datacenter_count: 2, verified_count: 4 },
+    ]
     state.subInfo = JSON.parse(JSON.stringify(mockSub))
   })
 
@@ -167,7 +205,7 @@ describe('Aimili Gateway v2 中文科技风控制台', () => {
     vi.restoreAllMocks()
   })
 
-  it('渲染 4 个活跃出口、三端订阅二维码与单列住宅候选池，且严禁出现 null/undefined/NaN', async () => {
+  it('去除 v2 与 # 字样，渲染国旗、流量、测速关闭持久化与换节点选择弹窗，且无 null/undefined/NaN', async () => {
     await router.push('/')
     await router.isReady()
     const wrapper = mount(DashboardView, {
@@ -176,31 +214,31 @@ describe('Aimili Gateway v2 中文科技风控制台', () => {
     await flushPromises()
 
     const text = wrapper.text()
-    expect(text).toContain('活跃住宅出口')
-    expect(text).toContain('出口 #1')
-    expect(text).toContain('出口 #4')
-    expect(text).toContain('一键三端订阅')
-    expect(text).toContain('ACME 证书复用')
-    expect(text).toContain('住宅候选节点池')
-    expect(text).toContain('48h稳态召回')
-    expect(text).toContain('共享热备池（省内存）')
-    expect(text).toContain('1:1 专属热备')
-    // 防 null / undefined / NaN 字面渲染
+    expect(text).toContain('活跃出口')
+    expect(text).toContain('出口 1')
+    expect(text).toContain('出口 4')
+    expect(text).toContain('SOCKS5H 代理池')
+    expect(text).toContain('候选节点池')
+    expect(text).toContain('补充该国节点')
+    expect(text).toContain('14.52 Mbps')
+    expect(text).toContain('极速')
+    expect(text).not.toContain('出口 #')
+    expect(text).not.toContain('住宅候选节点池')
+    expect(text).not.toMatch(/\bAimili 网关\s*v2\b/i)
     expect(text).not.toMatch(/\b(null|undefined|NaN)\b/)
 
-    // 切换 Clash 订阅标签应更新只读输入框与二维码
-    const clashBtn = wrapper.findAll('button').find((b) => b.text() === 'Clash')
-    expect(clashBtn).toBeTruthy()
-    await clashBtn!.trigger('click')
-    const subInput = wrapper.find('input[aria-label="订阅地址"]')
-    expect((subInput.element as HTMLInputElement).value).toContain('format=clash')
-    expect(wrapper.find('svg[aria-label="客户端订阅二维码"]').exists()).toBe(true)
+    // 手动关闭测速条后立即隐藏，并写入 localStorage 保证刷新不再显示
+    const dismissBtn = wrapper.find('button[aria-label="关闭测速结果"]')
+    expect(dismissBtn.exists()).toBe(true)
+    await dismissBtn.trigger('click')
+    expect(wrapper.text()).not.toContain('14.52 Mbps')
+    expect(window.localStorage.getItem('aimili-gateway:dismissed-speedtests:v1')).toContain('14.520')
 
-    // 单列候选池支持“仅住宅”筛选
-    const onlyHomeBtn = wrapper.findAll('button').find((b) => b.text() === '仅住宅')
-    await onlyHomeBtn!.trigger('click')
-    const rows = wrapper.findAll('tbody tr')
-    expect(rows.length).toBe(1)
-    expect(rows[0].text()).toContain('126.34.160.86')
+    // 点击“换节点”应弹出选择框而非盲换
+    const replaceBtn = wrapper.findAll('button').find((b) => b.text().trim() === '换节点')
+    expect(replaceBtn).toBeTruthy()
+    await replaceBtn!.trigger('click')
+    expect(wrapper.text()).toContain('为 出口 1 选择替换节点')
+    expect(wrapper.text()).toContain('智能推荐最优')
   })
 })

@@ -114,8 +114,13 @@ func BuildNodeDescriptors(slots []store.V2InboundSlot, subCfg store.V2Subscripti
 }
 
 func displayName(d NodeDescriptor) string {
-	slotLabel := strings.Replace(d.Slot.SlotID, "slot-", "出口", 1)
-	parts := []string{"Aimili", slotLabel}
+	slotLabel := strings.Replace(d.Slot.SlotID, "slot-", "出口 ", 1)
+	prefix := countryFlagEmoji(d.Country)
+	head := slotLabel
+	if prefix != "" {
+		head = prefix + " " + slotLabel
+	}
+	parts := []string{head}
 	if d.Country != "" {
 		parts = append(parts, countryCN(d.Country))
 	}
@@ -123,11 +128,21 @@ func displayName(d NodeDescriptor) string {
 	case "hysteria2":
 		parts = append(parts, "Hy2")
 	case "socks5":
-		parts = append(parts, "SOCKS5")
+		parts = append(parts, "SOCKS5H")
 	default:
 		parts = append(parts, "Vision")
 	}
 	return strings.Join(parts, " · ")
+}
+
+func countryFlagEmoji(code string) string {
+	c := strings.ToUpper(strings.TrimSpace(code))
+	if len(c) != 2 || c[0] < 'A' || c[0] > 'Z' || c[1] < 'A' || c[1] > 'Z' {
+		return ""
+	}
+	r1 := rune(0x1F1E6) + rune(c[0]-'A')
+	r2 := rune(0x1F1E6) + rune(c[1]-'A')
+	return string([]rune{r1, r2})
 }
 
 func countryCN(code string) string {
@@ -148,9 +163,49 @@ func countryCN(code string) string {
 		return "英国"
 	case "DE":
 		return "德国"
+	case "VN":
+		return "越南"
+	case "TH":
+		return "泰国"
+	case "FR":
+		return "法国"
+	case "CA":
+		return "加拿大"
+	case "AU":
+		return "澳大利亚"
+	case "NL":
+		return "荷兰"
+	case "ID":
+		return "印度尼西亚"
+	case "MY":
+		return "马来西亚"
+	case "PH":
+		return "菲律宾"
+	case "IN":
+		return "印度"
+	case "BR":
+		return "巴西"
+	case "RU":
+		return "俄罗斯"
 	default:
 		return strings.ToUpper(strings.TrimSpace(code))
 	}
+}
+
+// FormatSingleNodeURI returns the share URI for one NodeDescriptor (for single-slot copy & QR).
+func FormatSingleNodeURI(n NodeDescriptor, shadowrocket bool) string {
+	return formatURI(n, shadowrocket)
+}
+
+// FormatSocks5HURI builds a standard socks5h://user:pass@host:port URI for a slot.
+func FormatSocks5HURI(host string, port int, user, pass string) string {
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	if user != "" {
+		return fmt.Sprintf("socks5h://%s:%s@%s:%d", url.QueryEscape(user), url.QueryEscape(pass), host, port)
+	}
+	return fmt.Sprintf("socks5h://%s:%d", host, port)
 }
 
 // Render generates the subscription payload and HTTP Content-Type for the requested client format.
@@ -310,10 +365,19 @@ func renderClashYAML(nodes []NodeDescriptor) string {
 	for _, nm := range names {
 		fmt.Fprintf(&b, "      - %q\n", nm)
 	}
+	b.WriteString("  - name: \"Aimili 故障转移\"\n")
+	b.WriteString("    type: fallback\n")
+	b.WriteString("    url: http://www.gstatic.com/generate_204\n")
+	b.WriteString("    interval: 120\n")
+	b.WriteString("    proxies:\n")
+	for _, nm := range names {
+		fmt.Fprintf(&b, "      - %q\n", nm)
+	}
 	b.WriteString("  - name: \"Aimili 手动选择\"\n")
 	b.WriteString("    type: select\n")
 	b.WriteString("    proxies:\n")
 	b.WriteString("      - \"Aimili 自动优选\"\n")
+	b.WriteString("      - \"Aimili 故障转移\"\n")
 	for _, nm := range names {
 		fmt.Fprintf(&b, "      - %q\n", nm)
 	}

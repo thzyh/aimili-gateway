@@ -29,6 +29,23 @@ type CandidateSupplier interface {
 	PickCandidate(ctx context.Context, preferredCountry string, excludeIDs map[string]bool) (tunnel.CandidateNode, error)
 }
 
+// RuntimeEvent captures structured gateway routing/failover/refresh events for the monitor timeline.
+type RuntimeEvent struct {
+	Timestamp time.Time `json:"timestamp"`
+	Severity  string    `json:"severity"` // info | success | warning | error
+	Target    string    `json:"target"`
+	Phase     string    `json:"phase"`
+	Message   string    `json:"message"`
+}
+
+// RecoveryPolicy holds dynamically tunable anti-aging & failover thresholds.
+type RecoveryPolicy struct {
+	MaxSessionAgeMin    int `json:"max_session_age_min"`
+	HealthyIntervalSec  int `json:"healthy_interval_sec"`
+	DegradedIntervalSec int `json:"degraded_interval_sec"`
+	FailThreshold       int `json:"fail_threshold"`
+}
+
 // Options configures SlotRouter behavior and timers.
 type Options struct {
 	DefaultSlotCount  int
@@ -71,6 +88,8 @@ type SlotSnapshot struct {
 	Health           SlotHealthState `json:"health"`
 	ConsecFailures   int             `json:"consec_failures"`
 	LastError        string          `json:"last_error,omitempty"`
+	TxBytes          int64           `json:"tx_bytes"`
+	RxBytes          int64           `json:"rx_bytes"`
 	Active           *TunnelSnapshot `json:"active,omitempty"`
 	DedicatedStandby *TunnelSnapshot `json:"dedicated_standby,omitempty"`
 }
@@ -80,6 +99,7 @@ type RouterSnapshot struct {
 	StandbyMode       StandbyMode      `json:"standby_mode"`
 	SharedStandbySize int              `json:"shared_standby_size"`
 	ActiveSlotCount   int              `json:"active_slot_count"`
+	MaxSessionAgeMin  int              `json:"max_session_age_min"`
 	Slots             []SlotSnapshot   `json:"slots"`
 	SharedStandbys    []TunnelSnapshot `json:"shared_standbys"`
 	DrainingCount     int64            `json:"draining_count"`

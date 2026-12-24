@@ -1,9 +1,22 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
-import { KeyRound, Save, Server } from 'lucide-vue-next'
+import {
+  ChevronDown,
+  ChevronRight,
+  CloudDownload,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Server,
+  SlidersHorizontal,
+} from 'lucide-vue-next'
 import CyberShell from '../components/CyberShell.vue'
 import { useGateway } from '../composables/useGateway'
-import { v2Api } from '../api/v2'
+import { v2Api, type RecoveryPolicyPayload, type UpdateStatusPayload } from '../api/v2'
 
 const { state, loadAll, pushNotice, recordOverview } = useGateway()
 
@@ -16,6 +29,33 @@ const savingRouter = ref(false)
 const domain = ref('')
 const publicHost = ref('')
 const savingSub = ref(false)
+
+// 修改管理员密码
+const curPass = ref('')
+const newPass = ref('')
+const confirmPass = ref('')
+const showPassFields = ref(false)
+const savingPass = ref(false)
+
+// 检查更新与在线升级
+const updStatus = ref<UpdateStatusPayload | null>(null)
+const updRepo = ref('thzyh/aimili-gateway')
+const updToken = ref('')
+const showUpdConfig = ref(false)
+const checkingUpd = ref(false)
+const applyingUpd = ref(false)
+const savingUpdCfg = ref(false)
+
+// 高级恢复与防老化策略（默认折叠）
+const showAdvanced = ref(false)
+const recovery = ref<RecoveryPolicyPayload>({
+  max_session_age_min: 45,
+  healthy_interval_sec: 90,
+  degraded_interval_sec: 20,
+  fail_threshold: 2,
+  cooldown_base_min: 15,
+})
+const savingRecovery = ref(false)
 
 function syncFromState() {
   const r = state.overview?.router
@@ -37,6 +77,15 @@ onMounted(async () => {
     await loadAll()
   }
   syncFromState()
+  const [rec, upd] = await Promise.all([
+    v2Api.getRecovery().catch(() => null),
+    v2Api.updatesStatus().catch(() => null),
+  ])
+  if (rec) recovery.value = rec
+  if (upd) {
+    updStatus.value = upd
+    updRepo.value = upd.repo || 'thzyh/aimili-gateway'
+  }
 })
 
 async function saveRouterSettings() {
@@ -74,6 +123,110 @@ async function saveSubSettings(rotateToken = false) {
     savingSub.value = false
   }
 }
+
+async function submitChangePassword() {
+  if (!curPass.value || !newPass.value) {
+    pushNotice('error', '请填写当前密码与新密码')
+    return
+  }
+  if (newPass.value.length < 8) {
+    pushNotice('error', '新密码长度不能少于 8 位')
+    return
+  }
+  if (newPass.value !== confirmPass.value) {
+    pushNotice('error', '两次输入的新密码不一致')
+    return
+  }
+  savingPass.value = true
+  try {
+    await v2Api.changePassword(curPass.value, newPass.value)
+    curPass.value = ''
+    newPass.value = ''
+    confirmPass.value = ''
+    pushNotice('success', '管理员密码已修改，其他终端会话已失效')
+  } catch (err) {
+    pushNotice('error', err instanceof Error ? err.message : '修改密码失败')
+  } finally {
+    savingPass.value = false
+  }
+}
+
+async function handleCheckUpdates() {
+  checkingUpd.value = true
+  try {
+    const res = await v2Api.checkUpdates()
+    updStatus.value = res
+    if (res.last_error) {
+      pushNotice('info', res.last_error)
+    } else if (res.has_update) {
+      pushNotice('success', `发现新版本 ${res.latest_version}，可点击「立即在线升级」`)
+    } else {
+      pushNotice('success', `当前已是最新版本 ${res.current_version}`)
+    }
+  } catch (err) {
+    pushNotice('error', err instanceof Error ? err.message : '检查更新失败')
+  } finally {
+    checkingUpd.value = false
+  }
+}
+
+async function handleApplyUpdate() {
+  applyingUpd.value = true
+  pushNotice('info', '正在下载、校验 SHA256 并冒烟自检新版本，请勿刷新页面…')
+  try {
+    const res = await v2Api.applyUpdate()
+    updStatus.value = res
+    pushNotice('success', '新版本已安装，网关将在 2 秒内自动重启，请稍后刷新页面')
+  } catch (err) {
+    pushNotice('error', err instanceof Error ? err.message : '在线升级失败，当前版本未受影响')
+  } finally {
+    applyingUpd.value = false
+  }
+}
+
+async function handleRollbackUpdate() {
+  applyingUpd.value = true
+  try {
+    const res = await v2Api.rollbackUpdate()
+    updStatus.value = res
+    pushNotice('success', '已回滚至上一版本，网关即将自动重启生效')
+  } catch (err) {
+    pushNotice('error', err instanceof Error ? err.message : '回滚失败')
+  } finally {
+    applyingUpd.value = false
+  }
+}
+
+async function saveUpdaterConfig(clearToken = false) {
+  savingUpdCfg.value = true
+  try {
+    const res = await v2Api.updateUpdaterConfig({
+      repo: updRepo.value.trim(),
+      token: clearToken ? '' : updToken.value.trim(),
+      clear_token: clearToken,
+    })
+    updStatus.value = res
+    updToken.value = ''
+    pushNotice('success', clearToken ? '已清除 GitHub Token' : '更新仓库配置已保存')
+  } catch (err) {
+    pushNotice('error', err instanceof Error ? err.message : '保存更新配置失败')
+  } finally {
+    savingUpdCfg.value = false
+  }
+}
+
+async function saveRecoveryPolicy() {
+  savingRecovery.value = true
+  try {
+    recovery.value = await v2Api.updateRecovery(recovery.value)
+    recordOverview(await v2Api.overview())
+    pushNotice('success', '高级恢复与防老化参数已保存并生效')
+  } catch (err) {
+    pushNotice('error', err instanceof Error ? err.message : '保存高级参数失败')
+  } finally {
+    savingRecovery.value = false
+  }
+}
 </script>
 
 <template>
@@ -82,11 +235,11 @@ async function saveSubSettings(rotateToken = false) {
       <div>
         <h1 class="text-base font-semibold text-[#EAF6FF]">系统设置</h1>
         <p class="mt-0.5 text-xs text-[#8EA9C9]">
-          调整活跃出口数量、热备架构以及原生 ACME 域名与三端订阅出口（零 3x-ui、零 Caddy）
+          调整出口容量、热备架构、HTTPS 订阅域名、管理员安全密码及单二进制在线更新
         </p>
       </div>
 
-      <!-- 出口容量与热备设置 -->
+      <!-- 1. 出口容量与热备设置 -->
       <section class="hud-card p-5">
         <div class="mb-4 flex items-center gap-2">
           <Server class="h-4 w-4 text-[#00F0FF]" />
@@ -101,7 +254,7 @@ async function saveSubSettings(rotateToken = false) {
               type="number"
               min="1"
               max="8"
-              class="tabular-nums rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 py-2 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
             />
           </label>
 
@@ -109,7 +262,7 @@ async function saveSubSettings(rotateToken = false) {
             <span class="text-[#8EA9C9]">热备运行模式</span>
             <select
               v-model="standbyMode"
-              class="cursor-pointer rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 py-2 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+              class="h-10 cursor-pointer rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
             >
               <option value="shared">共享热备池（最省内存，推荐）</option>
               <option value="dedicated">1:1 专属热备（每条出口独立热备）</option>
@@ -123,7 +276,7 @@ async function saveSubSettings(rotateToken = false) {
               type="number"
               min="1"
               max="4"
-              class="tabular-nums rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 py-2 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
             />
           </label>
 
@@ -134,7 +287,7 @@ async function saveSubSettings(rotateToken = false) {
               type="number"
               min="16"
               max="200"
-              class="tabular-nums rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 py-2 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
             />
           </label>
 
@@ -142,7 +295,7 @@ async function saveSubSettings(rotateToken = false) {
             <button
               type="submit"
               :disabled="savingRouter"
-              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#00FF9D]/45 bg-[#00FF9D]/15 px-4 py-2 text-xs font-semibold text-[#00FF9D] transition hover:bg-[#00FF9D]/25 disabled:opacity-50"
+              class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00FF9D]/45 bg-[#00FF9D]/15 px-4 text-xs font-semibold text-[#00FF9D] transition hover:bg-[#00FF9D]/25 disabled:opacity-50"
             >
               <Save class="h-3.5 w-3.5" />
               {{ savingRouter ? '保存中…' : '保存并立即生效' }}
@@ -151,7 +304,7 @@ async function saveSubSettings(rotateToken = false) {
         </form>
       </section>
 
-      <!-- 域名与三端订阅配置 -->
+      <!-- 2. 域名与三端订阅配置 -->
       <section class="hud-card p-5">
         <div class="mb-4 flex items-center gap-2">
           <KeyRound class="h-4 w-4 text-[#00F0FF]" />
@@ -165,7 +318,7 @@ async function saveSubSettings(rotateToken = false) {
               v-model="domain"
               type="text"
               placeholder="例如 xjp.zyhzyh.ccwu.cc"
-              class="tabular-nums rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 py-2 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
             />
           </label>
 
@@ -175,7 +328,7 @@ async function saveSubSettings(rotateToken = false) {
               v-model="publicHost"
               type="text"
               placeholder="例如 VPS 公网 IPv4"
-              class="tabular-nums rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 py-2 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
             />
           </label>
 
@@ -183,7 +336,7 @@ async function saveSubSettings(rotateToken = false) {
             <button
               type="submit"
               :disabled="savingSub"
-              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/45 bg-[#00F0FF]/15 px-4 py-2 text-xs font-semibold text-[#00F0FF] transition hover:bg-[#00F0FF]/25 disabled:opacity-50"
+              class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/45 bg-[#00F0FF]/15 px-4 text-xs font-semibold text-[#00F0FF] transition hover:bg-[#00F0FF]/25 disabled:opacity-50"
             >
               <Save class="h-3.5 w-3.5" />
               {{ savingSub ? '保存中…' : '保存域名配置' }}
@@ -192,10 +345,287 @@ async function saveSubSettings(rotateToken = false) {
             <button
               type="button"
               :disabled="savingSub"
-              class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#FFB84D]/40 bg-[#FFB84D]/12 px-4 py-2 text-xs font-medium text-[#FFB84D] transition hover:bg-[#FFB84D]/22 disabled:opacity-50"
+              class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#FFB84D]/40 bg-[#FFB84D]/12 px-4 text-xs font-medium text-[#FFB84D] transition hover:bg-[#FFB84D]/22 disabled:opacity-50"
               @click="saveSubSettings(true)"
             >
               轮换订阅密钥
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <!-- 3. 修改管理员密码 -->
+      <section class="hud-card p-5">
+        <div class="mb-4 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <Lock class="h-4 w-4 text-[#00F0FF]" />
+            <h2 class="text-sm font-semibold text-[#EAF6FF]">修改管理员密码</h2>
+          </div>
+          <button
+            type="button"
+            class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-[#00F0FF]/20 bg-[#040814]/80 px-2.5 text-[11px] text-[#8EA9C9] transition hover:border-[#00F0FF]/50 hover:text-[#00F0FF]"
+            @click="showPassFields = !showPassFields"
+          >
+            <EyeOff v-if="showPassFields" class="h-3.5 w-3.5" />
+            <Eye v-else class="h-3.5 w-3.5" />
+            <span>{{ showPassFields ? '隐藏明文' : '显示明文' }}</span>
+          </button>
+        </div>
+
+        <form class="grid grid-cols-1 gap-4 sm:grid-cols-3" @submit.prevent="submitChangePassword">
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">当前密码</span>
+            <input
+              v-model="curPass"
+              :type="showPassFields ? 'text' : 'password'"
+              autocomplete="current-password"
+              placeholder="输入当前登录密码"
+              class="h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">新密码（至少 8 位）</span>
+            <input
+              v-model="newPass"
+              :type="showPassFields ? 'text' : 'password'"
+              autocomplete="new-password"
+              placeholder="输入新密码"
+              class="h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">确认新密码</span>
+            <input
+              v-model="confirmPass"
+              :type="showPassFields ? 'text' : 'password'"
+              autocomplete="new-password"
+              placeholder="再次输入新密码"
+              class="h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+
+          <div class="sm:col-span-3">
+            <button
+              type="submit"
+              :disabled="savingPass"
+              class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/45 bg-[#00F0FF]/15 px-4 text-xs font-semibold text-[#00F0FF] transition hover:bg-[#00F0FF]/25 disabled:opacity-50"
+            >
+              <Lock class="h-3.5 w-3.5" />
+              {{ savingPass ? '更新中…' : '更新登录密码' }}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <!-- 4. 检查更新与在线升级/回滚 -->
+      <section class="hud-card p-5">
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-2">
+            <CloudDownload class="h-4 w-4 text-[#00F0FF]" />
+            <h2 class="text-sm font-semibold text-[#EAF6FF]">检查更新与在线升级</h2>
+            <span class="tabular-nums inline-flex h-6 items-center rounded-full border border-[#00F0FF]/30 bg-[#00F0FF]/10 px-2.5 text-[11px] font-medium text-[#00F0FF]">
+              {{ updStatus?.current_version || 'dev' }}
+            </span>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              :disabled="checkingUpd || applyingUpd"
+              class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-3.5 text-xs font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/25 disabled:opacity-50"
+              @click="handleCheckUpdates"
+            >
+              <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': checkingUpd }" />
+              {{ checkingUpd ? '检查中…' : '检查更新' }}
+            </button>
+
+            <button
+              v-if="updStatus?.has_update && updStatus?.asset_name"
+              type="button"
+              :disabled="applyingUpd || !updStatus?.writable"
+              class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00FF9D]/45 bg-[#00FF9D]/15 px-3.5 text-xs font-semibold text-[#00FF9D] transition hover:bg-[#00FF9D]/25 disabled:opacity-45"
+              @click="handleApplyUpdate"
+            >
+              <CloudDownload class="h-3.5 w-3.5" />
+              {{ applyingUpd ? '升级中…' : `升级到 ${updStatus.latest_version}` }}
+            </button>
+
+            <button
+              v-if="updStatus?.can_rollback"
+              type="button"
+              :disabled="applyingUpd || !updStatus?.writable"
+              class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#FFB84D]/40 bg-[#FFB84D]/12 px-3.5 text-xs font-medium text-[#FFB84D] transition hover:bg-[#FFB84D]/22 disabled:opacity-45"
+              @click="handleRollbackUpdate"
+            >
+              <RotateCcw class="h-3.5 w-3.5" />
+              回滚至 {{ updStatus.prev_version || '上一版本' }}
+            </button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
+          <div class="rounded-lg border border-[#00F0FF]/14 bg-[#040814]/65 p-3">
+            <div class="text-[11px] text-[#8EA9C9]">当前提交 / 构建时间</div>
+            <div class="tabular-nums mt-1 truncate font-medium text-[#EAF6FF]">
+              {{ updStatus?.current_commit || 'dev' }} · {{ updStatus?.build_time || '—' }}
+            </div>
+          </div>
+          <div class="rounded-lg border border-[#00F0FF]/14 bg-[#040814]/65 p-3">
+            <div class="text-[11px] text-[#8EA9C9]">最新发布版本</div>
+            <div class="tabular-nums mt-1 font-semibold" :class="updStatus?.has_update ? 'text-[#00FF9D]' : 'text-[#EAF6FF]'">
+              {{ updStatus?.latest_version || '尚未检查' }}
+            </div>
+          </div>
+          <div class="rounded-lg border border-[#00F0FF]/14 bg-[#040814]/65 p-3">
+            <div class="text-[11px] text-[#8EA9C9]">自更新目录状态</div>
+            <div class="mt-1 font-medium" :class="updStatus?.writable ? 'text-[#00FF9D]' : 'text-[#FFB84D]'">
+              {{ updStatus?.writable ? '可安全原子替换' : '只读（需目录权限）' }}
+            </div>
+          </div>
+        </div>
+
+        <p v-if="updStatus?.writable_note" class="mt-2.5 text-[11px] text-[#FFB84D]">
+          {{ updStatus.writable_note }}
+        </p>
+        <p v-if="updStatus?.last_error" class="mt-2.5 rounded-lg border border-[#FFB84D]/30 bg-[#FFB84D]/10 px-3 py-2 text-xs text-[#FFB84D]">
+          {{ updStatus.last_error }}
+        </p>
+
+        <div
+          v-if="updStatus?.release_notes"
+          class="mt-3 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg border border-[#00F0FF]/14 bg-[#040814]/70 p-3 text-xs text-[#8EA9C9]"
+        >
+          {{ updStatus.release_notes }}
+        </div>
+
+        <!-- 折叠：更新源仓库与私有仓 Token 配置 -->
+        <div class="mt-4 border-t border-[#00F0FF]/12 pt-3">
+          <button
+            type="button"
+            class="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[#8EA9C9] transition hover:text-[#00F0FF]"
+            @click="showUpdConfig = !showUpdConfig"
+          >
+            <ChevronDown v-if="showUpdConfig" class="h-3.5 w-3.5" />
+            <ChevronRight v-else class="h-3.5 w-3.5" />
+            <span>更新源仓库与私有仓库 Token 配置（{{ updStatus?.has_token ? '已配置 Token' : '未配置 Token' }}）</span>
+          </button>
+
+          <form
+            v-if="showUpdConfig"
+            class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2"
+            @submit.prevent="saveUpdaterConfig(false)"
+          >
+            <label class="flex flex-col gap-1.5 text-xs">
+              <span class="text-[#8EA9C9]">GitHub 仓库（owner/repo）</span>
+              <input
+                v-model="updRepo"
+                type="text"
+                placeholder="thzyh/aimili-gateway"
+                class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+              />
+            </label>
+            <label class="flex flex-col gap-1.5 text-xs">
+              <span class="text-[#8EA9C9]">只读 GitHub Token（私有仓库必填，留空保持不变）</span>
+              <input
+                v-model="updToken"
+                type="password"
+                placeholder="ghp_... / github_pat_..."
+                class="h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+              />
+            </label>
+            <div class="flex flex-wrap items-center gap-2 sm:col-span-2">
+              <button
+                type="submit"
+                :disabled="savingUpdCfg"
+                class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-4 text-xs font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/25 disabled:opacity-50"
+              >
+                <Save class="h-3.5 w-3.5" />
+                保存更新源
+              </button>
+              <button
+                v-if="updStatus?.has_token"
+                type="button"
+                :disabled="savingUpdCfg"
+                class="inline-flex h-9 cursor-pointer items-center rounded-lg border border-[#FF4D7D]/35 bg-[#FF4D7D]/10 px-3.5 text-xs text-[#FF4D7D] transition hover:bg-[#FF4D7D]/20 disabled:opacity-50"
+                @click="saveUpdaterConfig(true)"
+              >
+                清除 Token
+              </button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- 5. 高级恢复与防老化参数（默认折叠，符合任务减法原则） -->
+      <section class="hud-card p-5">
+        <button
+          type="button"
+          class="flex w-full cursor-pointer items-center justify-between text-left"
+          @click="showAdvanced = !showAdvanced"
+        >
+          <div class="flex items-center gap-2">
+            <SlidersHorizontal class="h-4 w-4 text-[#00F0FF]" />
+            <h2 class="text-sm font-semibold text-[#EAF6FF]">高级恢复与防老化策略</h2>
+            <span class="text-xs text-[#5B7699]">（默认参数已针对 512 MiB VPS 优化）</span>
+          </div>
+          <ChevronDown v-if="showAdvanced" class="h-4 w-4 text-[#8EA9C9]" />
+          <ChevronRight v-else class="h-4 w-4 text-[#8EA9C9]" />
+        </button>
+
+        <form
+          v-if="showAdvanced"
+          class="mt-4 grid grid-cols-1 gap-4 border-t border-[#00F0FF]/14 pt-4 sm:grid-cols-2"
+          @submit.prevent="saveRecoveryPolicy"
+        >
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">主动防老化刷新周期（分钟，15～120，默认 45）</span>
+            <input
+              v-model.number="recovery.max_session_age_min"
+              type="number"
+              min="15"
+              max="120"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">健康出口巡检间隔（秒，30～600，默认 90）</span>
+            <input
+              v-model.number="recovery.healthy_interval_sec"
+              type="number"
+              min="30"
+              max="600"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">异常波动重检间隔（秒，10～180，默认 20）</span>
+            <input
+              v-model.number="recovery.degraded_interval_sec"
+              type="number"
+              min="10"
+              max="180"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">连续失败切换阈值（次，1～10，默认 2）</span>
+            <input
+              v-model.number="recovery.fail_threshold"
+              type="number"
+              min="1"
+              max="10"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+
+          <div class="sm:col-span-2">
+            <button
+              type="submit"
+              :disabled="savingRecovery"
+              class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00FF9D]/45 bg-[#00FF9D]/15 px-4 text-xs font-semibold text-[#00FF9D] transition hover:bg-[#00FF9D]/25 disabled:opacity-50"
+            >
+              <Save class="h-3.5 w-3.5" />
+              {{ savingRecovery ? '保存中…' : '保存高级策略' }}
             </button>
           </div>
         </form>

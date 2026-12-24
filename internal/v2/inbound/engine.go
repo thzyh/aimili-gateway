@@ -33,19 +33,23 @@ import (
 
 // EngineOptions configures the thin embedded sing-box inbound manager.
 type EngineOptions struct {
-	ListenAddr string // Defaults to "0.0.0.0" (override to "127.0.0.1" in local tests).
-	SocksUser  string
-	SocksPass  string
-	CertMgr    *tlsutil.CertManager
+	ListenAddr         string // Defaults to "0.0.0.0" (override to "127.0.0.1" in local tests).
+	SocksUser          string
+	SocksPass          string
+	SocksPublicEnabled bool
+	SocksAllowlist     string
+	CertMgr            *tlsutil.CertManager
 }
 
 // Engine manages one ultra-thin sing-box instance per active exit slot so that:
 // 1) Exit node swaps happen inside SlotRouter (<1us) with zero listener restarts;
 // 2) Per-slot protocol switches (VLESS+REALITY <-> Hysteria2) only reload that single slot,
-//    leaving all other active exit slots completely untouched.
+//    leaving all other active exit slots completely untouched;
+// 3) Dedicated SOCKS5H ports run behind SocksGateManager for zero-downtime credential & IP allowlist updates.
 type Engine struct {
 	slotRouter *v2router.SlotRouter
 	opts       EngineOptions
+	socksGate  *SocksGateManager
 
 	mu    sync.Mutex
 	boxes map[string]*box.Box
@@ -57,12 +61,43 @@ func NewEngine(sr *v2router.SlotRouter, opts EngineOptions) *Engine {
 	if strings.TrimSpace(opts.ListenAddr) == "" {
 		opts.ListenAddr = "0.0.0.0"
 	}
+	gate := NewSocksGateManager(sr, opts.ListenAddr, SocksPolicy{
+		Username:      opts.SocksUser,
+		Password:      opts.SocksPass,
+		PublicEnabled: opts.SocksPublicEnabled,
+		AllowlistRaw:  opts.SocksAllowlist,
+	})
 	return &Engine{
 		slotRouter: sr,
 		opts:       opts,
+		socksGate:  gate,
 		boxes:      make(map[string]*box.Box),
 		specs:      make(map[string]store.V2InboundSlot),
 	}
+}
+
+// UpdateSocksPolicy hot-updates SOCKS5H credentials, public exposure, and source IP allowlist.
+func (e *Engine) UpdateSocksPolicy(policy SocksPolicy) error {
+	if err := e.socksGate.UpdatePolicy(policy); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.opts.SocksUser = policy.Username
+	e.opts.SocksPass = policy.Password
+	e.opts.SocksPublicEnabled = policy.PublicEnabled
+	e.opts.SocksAllowlist = policy.AllowlistRaw
+	e.mu.Unlock()
+	return nil
+}
+
+// SocksPolicy returns the live SOCKS5H access policy.
+func (e *Engine) SocksPolicy() SocksPolicy {
+	return e.socksGate.Policy()
+}
+
+// SocksBlockedCount returns the count of connections rejected by the SOCKS5H source IP allowlist.
+func (e *Engine) SocksBlockedCount() int64 {
+	return e.socksGate.BlockedCount()
 }
 
 // ApplySlots synchronizes all active slot inbounds, creating/updating changed slots and closing removed ones.
@@ -119,12 +154,19 @@ func (e *Engine) ReloadSlot(ctx context.Context, spec store.V2InboundSlot) error
 	}
 
 	if !spec.Enabled {
+		e.socksGate.StopSlot(spec.SlotID)
 		return nil
 	}
 
 	inst, err := e.buildAndStartSlotBox(ctx, spec)
 	if err != nil {
 		return err
+	}
+	if spec.SocksPort > 0 && spec.SocksPort <= 65535 && spec.SocksPort != spec.PublicPort {
+		if serr := e.socksGate.EnsureSlot(spec.SlotID, spec.SocksPort); serr != nil {
+			_ = inst.Close()
+			return serr
+		}
 	}
 	e.boxes[spec.SlotID] = inst
 	e.specs[spec.SlotID] = spec
@@ -135,6 +177,7 @@ func (e *Engine) ReloadSlot(ctx context.Context, spec store.V2InboundSlot) error
 func (e *Engine) StopSlot(slotID string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.socksGate.StopSlot(slotID)
 	if b, ok := e.boxes[slotID]; ok {
 		_ = b.Close()
 		delete(e.boxes, slotID)
@@ -155,6 +198,7 @@ func (e *Engine) ActiveSlotIDs() []string {
 
 // Close shuts down all embedded sing-box slot listeners cleanly.
 func (e *Engine) Close() error {
+	e.socksGate.Close()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var firstErr error
@@ -196,16 +240,12 @@ func (e *Engine) buildAndStartSlotBox(ctx context.Context, spec store.V2InboundS
 	listenAddr := badoption.Addr(parsedAddr)
 	outboundTag := "agw-out-" + spec.SlotID
 
-	inbounds := make([]option.Inbound, 0, 2)
+	inbounds := make([]option.Inbound, 0, 1)
 	pubInbound, err := e.buildPublicInbound(spec, &listenAddr)
 	if err != nil {
 		return nil, err
 	}
 	inbounds = append(inbounds, pubInbound)
-
-	if spec.SocksPort > 0 && spec.SocksPort <= 65535 && spec.SocksPort != spec.PublicPort {
-		inbounds = append(inbounds, e.buildSocksInbound(spec.SlotID+"-socks", &listenAddr, uint16(spec.SocksPort)))
-	}
 
 	opts := option.Options{
 		Log: &option.LogOptions{

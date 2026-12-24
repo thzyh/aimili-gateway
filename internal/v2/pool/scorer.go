@@ -28,29 +28,43 @@ func CooldownDurationForFailures(failCount int) time.Duration {
 	return TieredCooldownDurations[idx]
 }
 
+// CountryAvailability summarizes official upstream counts and local probe results per country.
+type CountryAvailability struct {
+	Code             string `json:"code"`
+	OfficialCount    int    `json:"official_count"`
+	DialableCount    int    `json:"dialable_count"`
+	ResidentialCount int    `json:"residential_count"`
+	DatacenterCount  int    `json:"datacenter_count"`
+	VerifiedCount    int    `json:"verified_count"`
+}
+
 // CandidateEntry is an enriched, scored candidate node held inside the pool.
 type CandidateEntry struct {
-	NodeID       string    `json:"node_id"`
-	HostName     string    `json:"host_name"`
-	IP           string    `json:"ip"`
-	Country      string    `json:"country"`
-	ISP          string    `json:"isp,omitempty"`
-	IPClass      IPClass   `json:"ip_class"`
-	OVPNConfig   string    `json:"-"`
-	OVPNProto    string    `json:"ovpn_proto,omitempty"`
-	OVPNPort     int       `json:"ovpn_port,omitempty"`
-	SEPort       int       `json:"se_port,omitempty"`
-	L1RTTMs      int64     `json:"l1_rtt_ms,omitempty"`
-	L2TTFBMs     int64     `json:"l2_ttfb_ms,omitempty"`
-	L2Verified   bool      `json:"l2_verified"`
-	RecalledHome bool      `json:"recalled_home,omitempty"`
-	Favorite     bool      `json:"favorite"`
-	QualityScore int       `json:"quality_score"`
-	RecentChecks int       `json:"recent_checks"`
-	RecentOK     int       `json:"recent_ok"`
-	LastTwoOK    bool      `json:"last_two_ok"`
-	InCooldown   bool      `json:"in_cooldown"`
-	LastSeenAt   time.Time `json:"last_seen_at"`
+	NodeID         string     `json:"node_id"`
+	HostName       string     `json:"host_name"`
+	IP             string     `json:"ip"`
+	Country        string     `json:"country"`
+	ISP            string     `json:"isp,omitempty"`
+	IPClass        IPClass    `json:"ip_class"`
+	OVPNConfig     string     `json:"-"`
+	OVPNProto      string     `json:"ovpn_proto,omitempty"`
+	OVPNPort       int        `json:"ovpn_port,omitempty"`
+	SEPort         int        `json:"se_port,omitempty"`
+	L1RTTMs        int64      `json:"l1_rtt_ms,omitempty"`
+	L2TTFBMs       int64      `json:"l2_ttfb_ms,omitempty"`
+	L2Verified     bool       `json:"l2_verified"`
+	RecalledHome   bool       `json:"recalled_home,omitempty"`
+	Favorite       bool       `json:"favorite"`
+	FavoriteNote   string     `json:"favorite_note,omitempty"`
+	QualityScore   int        `json:"quality_score"`
+	RecentChecks   int        `json:"recent_checks"`
+	RecentOK       int        `json:"recent_ok"`
+	LastTwoOK      bool       `json:"last_two_ok"`
+	InCooldown     bool       `json:"in_cooldown"`
+	CooldownUntil  *time.Time `json:"cooldown_until,omitempty"`
+	CooldownReason string     `json:"cooldown_reason,omitempty"`
+	FailCount      int        `json:"fail_count,omitempty"`
+	LastSeenAt     time.Time  `json:"last_seen_at"`
 }
 
 // ToTunnelCandidate converts a pool entry into the lightweight tunnel dial descriptor.

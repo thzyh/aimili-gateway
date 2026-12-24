@@ -35,14 +35,25 @@ export interface SlotSnapshot {
   health: 'healthy' | 'degraded' | 'offline'
   consec_failures: number
   last_error?: string
+  tx_bytes?: number
+  rx_bytes?: number
   active?: TunnelSnapshot | null
   dedicated_standby?: TunnelSnapshot | null
+}
+
+export interface RuntimeEvent {
+  timestamp: string
+  severity: 'info' | 'success' | 'warning' | 'error' | string
+  target: string
+  phase: string
+  message: string
 }
 
 export interface RouterSnapshot {
   standby_mode: 'shared' | 'dedicated'
   shared_standby_size: number
   active_slot_count: number
+  max_session_age_min?: number
   slots: SlotSnapshot[]
   shared_standbys: TunnelSnapshot[]
   draining_count: number
@@ -64,13 +75,30 @@ export interface CandidateStats {
   verified_l2: number
 }
 
+export interface SpeedtestResult {
+  exit_ip: string
+  ttfb?: number
+  ttfb_ms?: number
+  download_mbps: number
+  bytes_read: number
+  duration?: number
+  measured_at?: string
+  checked_at?: string
+  diagnosis?: string
+}
+
 export interface OverviewPayload {
   host: HostTelemetry
   router: RouterSnapshot
   inbound_by_slot: Record<string, InboundPublic>
   candidate_stats: CandidateStats
+  slot_speedtests?: Record<string, SpeedtestResult>
+  standby_speedtests?: Record<string, SpeedtestResult>
+  candidate_speedtests?: Record<string, SpeedtestResult>
+  events?: RuntimeEvent[]
   has_acme: boolean
   domain?: string
+  version?: string
   timestamp: string
 }
 
@@ -89,21 +117,36 @@ export interface CandidateEntry {
   l2_verified: boolean
   recalled_home?: boolean
   favorite: boolean
+  favorite_note?: string
   quality_score: number
   recent_checks: number
   recent_ok: number
   last_two_ok: boolean
   in_cooldown: boolean
+  cooldown_until?: string | null
+  cooldown_reason?: string
+  fail_count?: number
   last_seen_at: string
 }
 
-export interface SpeedtestResult {
-  exit_ip: string
-  ttfb: number
-  download_mbps: number
-  bytes_read: number
-  duration: number
-  checked_at: string
+export interface CountryAvailability {
+  code: string
+  official_count: number
+  dialable_count: number
+  residential_count: number
+  datacenter_count: number
+  verified_count: number
+}
+
+export interface FavoriteView {
+  node_id: string
+  ip: string
+  host_name: string
+  country: string
+  note: string
+  online: boolean
+  quality_score: number
+  created_at: string
 }
 
 export interface SubscriptionInfo {
@@ -116,6 +159,70 @@ export interface SubscriptionInfo {
     shadowrocket: string
   }
   node_count: number
+}
+
+export interface SlotShareInfo {
+  slot_id: string
+  protocol: string
+  public_port: number
+  country: string
+  uri: string
+  shadowrocket_uri: string
+}
+
+export interface SocksPoolItem {
+  slot_id: string
+  port: number
+  country: string
+  exit_ip: string
+  health: string
+  ttfb_ms: number
+  uri: string
+}
+
+export interface SocksPoolPayload {
+  public_enabled: boolean
+  allowlist: string
+  host: string
+  username: string
+  password: string
+  client_ip: string
+  blocked_count: number
+  items: SocksPoolItem[]
+}
+
+export interface RecoveryPolicyPayload {
+  max_session_age_min: number
+  healthy_interval_sec: number
+  degraded_interval_sec: number
+  fail_threshold: number
+  cooldown_base_min: number
+}
+
+export interface UpdateStatusPayload {
+  current_version: string
+  current_commit: string
+  build_time: string
+  repo: string
+  has_token: boolean
+  binary_path: string
+  writable: boolean
+  writable_note?: string
+  checking: boolean
+  updating: boolean
+  last_checked_at?: string | null
+  last_error?: string
+  has_update: boolean
+  latest_version?: string
+  release_name?: string
+  release_notes?: string
+  published_at?: string
+  release_url?: string
+  asset_name?: string
+  asset_size?: number
+  has_checksum: boolean
+  can_rollback: boolean
+  prev_version?: string
 }
 
 export class ApiError extends Error {
@@ -154,6 +261,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T
 }
 
+async function requestText(path: string): Promise<string> {
+  const res = await fetch(path, { credentials: 'same-origin' })
+  if (!res.ok) {
+    throw new ApiError(res.status, `导出失败（HTTP ${res.status}）`)
+  }
+  return res.text()
+}
+
 export const v2Api = {
   me: () => request<{ username: string }>('/api/v2/auth/me'),
   login: (username: string, password: string) =>
@@ -162,8 +277,14 @@ export const v2Api = {
       body: JSON.stringify({ username, password }),
     }),
   logout: () => request<{ status: string }>('/api/v2/auth/logout', { method: 'POST' }),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<{ status: string }>('/api/v2/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    }),
 
   overview: () => request<OverviewPayload>('/api/v2/overview'),
+  eventsLog: () => request<RuntimeEvent[]>('/api/v2/events/log'),
 
   replaceSlot: (slotId: string, payload: { node_id?: string; country?: string }) =>
     request<TunnelSnapshot>(`/api/v2/slots/${encodeURIComponent(slotId)}/replace`, {
@@ -176,6 +297,25 @@ export const v2Api = {
       method: 'POST',
     }),
 
+  checkSlot: (slotId: string) =>
+    request<TunnelSnapshot>(`/api/v2/slots/${encodeURIComponent(slotId)}/check`, {
+      method: 'POST',
+    }),
+
+  refreshSlot: (slotId: string) =>
+    request<TunnelSnapshot>(`/api/v2/slots/${encodeURIComponent(slotId)}/refresh`, {
+      method: 'POST',
+    }),
+
+  setSlotCountry: (slotId: string, country: string) =>
+    request<{ slot_id: string; desired_country: string }>(
+      `/api/v2/slots/${encodeURIComponent(slotId)}/country`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ country }),
+      },
+    ),
+
   setSlotProtocol: (slotId: string, protocol: 'vless_reality' | 'hysteria2' | 'socks5') =>
     request<InboundPublic>(`/api/v2/slots/${encodeURIComponent(slotId)}/protocol`, {
       method: 'POST',
@@ -184,6 +324,31 @@ export const v2Api = {
 
   speedtestSlot: (slotId: string) =>
     request<SpeedtestResult>(`/api/v2/slots/${encodeURIComponent(slotId)}/speedtest`, {
+      method: 'POST',
+    }),
+
+  speedtestAllSlots: () =>
+    request<{ results: Record<string, SpeedtestResult>; errors: Record<string, string> }>(
+      '/api/v2/slots/speedtest-all',
+      { method: 'POST' },
+    ),
+
+  slotShare: (slotId: string) =>
+    request<SlotShareInfo>(`/api/v2/slots/${encodeURIComponent(slotId)}/share`),
+
+  assignDedicatedStandby: (slotId: string, payload: { node_id?: string; country?: string }) =>
+    request<TunnelSnapshot>(`/api/v2/slots/${encodeURIComponent(slotId)}/standby/assign`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  speedtestDedicatedStandby: (slotId: string) =>
+    request<SpeedtestResult>(`/api/v2/slots/${encodeURIComponent(slotId)}/standby/speedtest`, {
+      method: 'POST',
+    }),
+
+  retryDedicatedStandby: (slotId: string) =>
+    request<TunnelSnapshot>(`/api/v2/slots/${encodeURIComponent(slotId)}/standby/retry`, {
       method: 'POST',
     }),
 
@@ -204,12 +369,20 @@ export const v2Api = {
     }),
 
   candidates: () => request<CandidateEntry[]>('/api/v2/candidates'),
-  refreshCandidates: () =>
-    request<{ count: number; candidates: CandidateEntry[] }>('/api/v2/candidates/refresh', {
+  candidateCountries: () => request<CountryAvailability[]>('/api/v2/candidates/countries'),
+  refreshCandidates: (country?: string) =>
+    request<{
+      count: number
+      added: number
+      country: string
+      candidates: CandidateEntry[]
+      countries: CountryAvailability[]
+    }>('/api/v2/candidates/refresh', {
       method: 'POST',
+      body: JSON.stringify(country ? { country } : {}),
     }),
 
-  toggleFavorite: (node: CandidateEntry, enabled: boolean) =>
+  toggleFavorite: (node: { node_id: string; ip: string; host_name?: string; country?: string; note?: string }, enabled: boolean) =>
     request<{ node_id: string; favorite: boolean }>(
       `/api/v2/candidates/${encodeURIComponent(node.node_id)}/favorite`,
       {
@@ -217,15 +390,63 @@ export const v2Api = {
         body: JSON.stringify({
           enabled,
           ip: node.ip,
-          host_name: node.host_name,
-          country: node.country,
+          host_name: node.host_name ?? '',
+          country: node.country ?? '',
+          note: node.note ?? '',
         }),
       },
     ),
 
+  favorites: () => request<FavoriteView[]>('/api/v2/favorites'),
+  updateFavoriteNote: (nodeId: string, note: string) =>
+    request<{ node_id: string; note: string }>(`/api/v2/favorites/${encodeURIComponent(nodeId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ note }),
+    }),
+
+  clearCooldown: (nodeId = '') =>
+    request<{ status: string; candidates: CandidateEntry[] }>('/api/v2/cooldowns/clear', {
+      method: 'POST',
+      body: JSON.stringify({ node_id: nodeId }),
+    }),
+
   speedtestCandidate: (nodeId: string) =>
     request<SpeedtestResult>(`/api/v2/candidates/${encodeURIComponent(nodeId)}/speedtest`, {
       method: 'POST',
+    }),
+
+  socksPool: () => request<SocksPoolPayload>('/api/v2/socks5h'),
+  socksExport: () => requestText('/api/v2/socks5h/export'),
+  updateSocksPolicy: (payload: { public_enabled: boolean; allowlist: string }) =>
+    request<{ public_enabled: boolean; allowlist: string }>('/api/v2/socks5h/policy', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  authorizeCurrentSocks: () =>
+    request<{ public_enabled: boolean; allowlist: string; client_ip: string }>(
+      '/api/v2/socks5h/authorize-current',
+      { method: 'POST' },
+    ),
+  rotateSocksCreds: () =>
+    request<{ username: string; password: string }>('/api/v2/socks5h/rotate-credentials', {
+      method: 'POST',
+    }),
+
+  getRecovery: () => request<RecoveryPolicyPayload>('/api/v2/recovery'),
+  updateRecovery: (payload: RecoveryPolicyPayload) =>
+    request<RecoveryPolicyPayload>('/api/v2/recovery', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  updatesStatus: () => request<UpdateStatusPayload>('/api/v2/updates'),
+  checkUpdates: () => request<UpdateStatusPayload>('/api/v2/updates/check', { method: 'POST' }),
+  applyUpdate: () => request<UpdateStatusPayload>('/api/v2/updates/apply', { method: 'POST' }),
+  rollbackUpdate: () => request<UpdateStatusPayload>('/api/v2/updates/rollback', { method: 'POST' }),
+  updateUpdaterConfig: (payload: { repo?: string; token?: string; clear_token?: boolean }) =>
+    request<UpdateStatusPayload>('/api/v2/updates/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
     }),
 
   subscriptionInfo: () => request<SubscriptionInfo>('/api/v2/subscriptions/info'),
@@ -238,6 +459,12 @@ export const v2Api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+}
+
+export function slotDisplayLabel(slotId: string | null | undefined): string {
+  const raw = (slotId ?? '').trim()
+  if (!raw) return '出口'
+  return raw.replace(/^slot-/i, '出口 ')
 }
 
 export function formatMs(ms: number | null | undefined): string {
@@ -255,6 +482,18 @@ export function formatMbps(val: number | null | undefined): string {
   return `${val.toFixed(2)} Mbps`
 }
 
+export function formatBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let val = bytes
+  let idx = 0
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx++
+  }
+  return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`
+}
+
 export function formatDurationCN(seconds: number | null | undefined): string {
   if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '—'
   const s = Math.floor(seconds)
@@ -267,7 +506,12 @@ export function formatDurationCN(seconds: number | null | undefined): string {
   return `${s}秒`
 }
 
-const COUNTRY_NAMES: Record<string, string> = {
+export function speedtestFingerprint(rec: SpeedtestResult | null | undefined): string {
+  if (!rec) return ''
+  return `${rec.measured_at || rec.checked_at || ''}|${rec.exit_ip || ''}|${Number(rec.download_mbps ?? 0).toFixed(3)}`
+}
+
+export const COUNTRY_NAMES: Record<string, string> = {
   JP: '日本',
   KR: '韩国',
   HK: '中国香港',
@@ -284,6 +528,39 @@ const COUNTRY_NAMES: Record<string, string> = {
   VN: '越南',
   TH: '泰国',
   ID: '印度尼西亚',
+  MY: '马来西亚',
+  PH: '菲律宾',
+  IN: '印度',
+  BR: '巴西',
+  RU: '俄罗斯',
+  UA: '乌克兰',
+  PL: '波兰',
+  SE: '瑞典',
+  CH: '瑞士',
+  IT: '意大利',
+  ES: '西班牙',
+  MX: '墨西哥',
+  TR: '土耳其',
+  AE: '阿联酋',
+  ZA: '南非',
+  FI: '芬兰',
+  NO: '挪威',
+  DK: '丹麦',
+  AT: '奥地利',
+  BE: '比利时',
+  CZ: '捷克',
+  RO: '罗马尼亚',
+  BG: '保加利亚',
+  CO: '哥伦比亚',
+  CL: '智利',
+  AR: '阿根廷',
+  CN: '中国',
+}
+
+export function countryNameOnly(code: string | null | undefined): string {
+  const c = (code ?? '').trim().toUpperCase()
+  if (!c) return '未知区域'
+  return COUNTRY_NAMES[c] || c
 }
 
 export function countryLabel(code: string | null | undefined): string {

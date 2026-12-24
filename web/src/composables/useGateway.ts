@@ -1,7 +1,10 @@
 import { reactive } from 'vue'
 import {
   ApiError,
+  speedtestFingerprint,
   type CandidateEntry,
+  type CountryAvailability,
+  type FavoriteView,
   type OverviewPayload,
   type SpeedtestResult,
   type SubscriptionInfo,
@@ -14,19 +17,58 @@ export interface ToastNotice {
   text: string
 }
 
+interface DismissedSpeedMap {
+  slot: Record<string, string>
+  standby: Record<string, string>
+  candidate: Record<string, string>
+}
+
+const DISMISSED_SPEED_KEY = 'aimili-gateway:dismissed-speedtests:v1'
+const TOAST_AUTO_CLOSE_MS = 8000
+
+function loadDismissedSpeeds(): DismissedSpeedMap {
+  const empty: DismissedSpeedMap = { slot: {}, standby: {}, candidate: {} }
+  if (typeof window === 'undefined' || !window.localStorage) return empty
+  try {
+    const raw = window.localStorage.getItem(DISMISSED_SPEED_KEY)
+    if (!raw) return empty
+    const parsed = JSON.parse(raw) as Partial<DismissedSpeedMap>
+    return {
+      slot: parsed.slot && typeof parsed.slot === 'object' ? parsed.slot : {},
+      standby: parsed.standby && typeof parsed.standby === 'object' ? parsed.standby : {},
+      candidate: parsed.candidate && typeof parsed.candidate === 'object' ? parsed.candidate : {},
+    }
+  } catch {
+    return empty
+  }
+}
+
+function saveDismissedSpeeds(map: DismissedSpeedMap) {
+  if (typeof window === 'undefined' || !window.localStorage) return
+  try {
+    window.localStorage.setItem(DISMISSED_SPEED_KEY, JSON.stringify(map))
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 interface GatewayState {
   authed: boolean
   authChecked: boolean
   username: string
   overview: OverviewPayload | null
   candidates: CandidateEntry[]
+  countries: CountryAvailability[]
+  favorites: FavoriteView[]
   subInfo: SubscriptionInfo | null
   sseConnected: boolean
   loadingOverview: boolean
   refreshingPool: boolean
   latencyHistory: Record<string, number[]>
   slotSpeedtests: Record<string, SpeedtestResult>
+  standbySpeedtests: Record<string, SpeedtestResult>
   candidateSpeedtests: Record<string, SpeedtestResult>
+  dismissedSpeeds: DismissedSpeedMap
   notices: ToastNotice[]
 }
 
@@ -36,27 +78,84 @@ const state = reactive<GatewayState>({
   username: '',
   overview: null,
   candidates: [],
+  countries: [],
+  favorites: [],
   subInfo: null,
   sseConnected: false,
   loadingOverview: false,
   refreshingPool: false,
   latencyHistory: {},
   slotSpeedtests: {},
+  standbySpeedtests: {},
   candidateSpeedtests: {},
+  dismissedSpeeds: loadDismissedSpeeds(),
   notices: [],
 })
 
 let eventSource: EventSource | null = null
 let noticeSeq = 1
 let visibilityBound = false
+const noticeTimers = new Map<number, ReturnType<typeof setTimeout>>()
+
+function dismissNotice(id: number) {
+  const t = noticeTimers.get(id)
+  if (t) {
+    clearTimeout(t)
+    noticeTimers.delete(id)
+  }
+  const idx = state.notices.findIndex((n) => n.id === id)
+  if (idx >= 0) state.notices.splice(idx, 1)
+}
+
+function scheduleNoticeClose(id: number) {
+  const prev = noticeTimers.get(id)
+  if (prev) clearTimeout(prev)
+  const timer = setTimeout(() => {
+    dismissNotice(id)
+  }, TOAST_AUTO_CLOSE_MS)
+  noticeTimers.set(id, timer)
+}
+
+function pauseNotice(id: number) {
+  const t = noticeTimers.get(id)
+  if (t) {
+    clearTimeout(t)
+    noticeTimers.delete(id)
+  }
+}
+
+function resumeNotice(id: number) {
+  if (state.notices.some((n) => n.id === id)) {
+    scheduleNoticeClose(id)
+  }
+}
 
 function pushNotice(kind: ToastNotice['kind'], text: string) {
   const id = noticeSeq++
   state.notices.push({ id, kind, text })
-  setTimeout(() => {
-    const idx = state.notices.findIndex((n) => n.id === id)
-    if (idx >= 0) state.notices.splice(idx, 1)
-  }, 4200)
+  // Keep at most 4 stacked notices to avoid obscuring the viewport
+  while (state.notices.length > 4) {
+    const oldest = state.notices[0]
+    if (oldest) dismissNotice(oldest.id)
+  }
+  scheduleNoticeClose(id)
+}
+
+function dismissSpeedtest(scope: 'slot' | 'standby' | 'candidate', key: string, rec?: SpeedtestResult) {
+  const fp = speedtestFingerprint(rec)
+  if (!fp) return
+  state.dismissedSpeeds[scope] = {
+    ...state.dismissedSpeeds[scope],
+    [key]: fp,
+  }
+  saveDismissedSpeeds(state.dismissedSpeeds)
+}
+
+function isSpeedtestVisible(scope: 'slot' | 'standby' | 'candidate', key: string, rec?: SpeedtestResult): boolean {
+  if (!rec) return false
+  const fp = speedtestFingerprint(rec)
+  if (!fp) return false
+  return state.dismissedSpeeds[scope][key] !== fp
 }
 
 function recordOverview(ov: OverviewPayload) {
@@ -69,6 +168,15 @@ function recordOverview(ov: OverviewPayload) {
       if (arr.length > 16) arr.shift()
       state.latencyHistory[sl.slot_id] = arr
     }
+  }
+  if (ov.slot_speedtests) {
+    Object.assign(state.slotSpeedtests, ov.slot_speedtests)
+  }
+  if (ov.standby_speedtests) {
+    Object.assign(state.standbySpeedtests, ov.standby_speedtests)
+  }
+  if (ov.candidate_speedtests) {
+    Object.assign(state.candidateSpeedtests, ov.candidate_speedtests)
   }
 }
 
@@ -134,17 +242,29 @@ async function checkAuth(): Promise<boolean> {
   }
 }
 
+async function loadFavorites(): Promise<void> {
+  try {
+    state.favorites = await v2Api.favorites()
+  } catch {
+    // Ignore transient failure
+  }
+}
+
 async function loadAll(): Promise<void> {
   if (!state.authed) return
   state.loadingOverview = true
   try {
-    const [ov, cands, sub] = await Promise.all([
+    const [ov, cands, countries, sub, favs] = await Promise.all([
       v2Api.overview(),
       v2Api.candidates(),
+      v2Api.candidateCountries().catch(() => [] as CountryAvailability[]),
       v2Api.subscriptionInfo().catch(() => null),
+      v2Api.favorites().catch(() => [] as FavoriteView[]),
     ])
     recordOverview(ov)
     state.candidates = Array.isArray(cands) ? cands : []
+    state.countries = Array.isArray(countries) ? countries : []
+    state.favorites = Array.isArray(favs) ? favs : []
     if (sub) state.subInfo = sub
     startSSE()
   } catch (err) {
@@ -159,12 +279,19 @@ async function loadAll(): Promise<void> {
   }
 }
 
-async function refreshPool(): Promise<void> {
+async function refreshPool(country?: string): Promise<void> {
   state.refreshingPool = true
   try {
-    const res = await v2Api.refreshCandidates()
+    const res = await v2Api.refreshCandidates(country)
     state.candidates = Array.isArray(res.candidates) ? res.candidates : []
-    pushNotice('success', `节点池刷新完成，当前入库 ${res.count} 个候选节点`)
+    if (Array.isArray(res.countries)) {
+      state.countries = res.countries
+    }
+    if (country) {
+      pushNotice('success', `已完成 ${country} 定向补充探测，入池 ${res.added} 条节点`)
+    } else {
+      pushNotice('success', `节点池刷新完成，当前入库 ${res.count} 条候选节点`)
+    }
     const ov = await v2Api.overview().catch(() => null)
     if (ov) recordOverview(ov)
   } catch (err) {
@@ -190,8 +317,14 @@ export function useGateway() {
   return {
     state,
     pushNotice,
+    dismissNotice,
+    pauseNotice,
+    resumeNotice,
+    dismissSpeedtest,
+    isSpeedtestVisible,
     checkAuth,
     loadAll,
+    loadFavorites,
     refreshPool,
     startSSE,
     stopSSE,

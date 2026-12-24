@@ -117,8 +117,25 @@ func (lt *liveTunnel) snapshot(now time.Time) TunnelSnapshot {
 type trackedConn struct {
 	net.Conn
 	lt        *liveTunnel
+	slot      *exitSlot
 	releaseFl func()
 	once      sync.Once
+}
+
+func (c *trackedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.slot != nil {
+		c.slot.rxBytes.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *trackedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && c.slot != nil {
+		c.slot.txBytes.Add(int64(n))
+	}
+	return n, err
 }
 
 func (c *trackedConn) Close() error {
@@ -142,6 +159,8 @@ type exitSlot struct {
 	consecFailures int
 	lastError      string
 	lastCheckAt    time.Time
+	txBytes        atomic.Int64
+	rxBytes        atomic.Int64
 }
 
 // SlotRouter manages active exit slots, hot-standby pools, atomic pointer swaps,
@@ -156,6 +175,9 @@ type SlotRouter struct {
 	slots             map[string]*exitSlot
 	slotOrder         []string
 	sharedStandbys    []*liveTunnel
+
+	eventMu sync.RWMutex
+	events  []RuntimeEvent
 
 	genSeq        atomic.Uint64
 	drainingCount atomic.Int64
@@ -233,7 +255,7 @@ func (r *SlotRouter) RouteDialContext(ctx context.Context, slotID, network, addr
 		releaseFlow()
 		return nil, err
 	}
-	return &trackedConn{Conn: conn, lt: lt, releaseFl: releaseFlow}, nil
+	return &trackedConn{Conn: conn, lt: lt, slot: slot, releaseFl: releaseFlow}, nil
 }
 
 // RouteListenPacket opens a UDP packet socket inside the slot's current active userspace tunnel (fail-closed).
@@ -255,14 +277,31 @@ func (r *SlotRouter) RouteListenPacket(ctx context.Context, slotID string) (net.
 		releaseFlow()
 		return nil, err
 	}
-	return &trackedPacketConn{PacketConn: pc, lt: lt, releaseFl: releaseFlow}, nil
+	return &trackedPacketConn{PacketConn: pc, lt: lt, slot: slot, releaseFl: releaseFlow}, nil
 }
 
 type trackedPacketConn struct {
 	net.PacketConn
 	lt        *liveTunnel
+	slot      *exitSlot
 	releaseFl func()
 	once      sync.Once
+}
+
+func (c *trackedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if n > 0 && c.slot != nil {
+		c.slot.rxBytes.Add(int64(n))
+	}
+	return n, addr, err
+}
+
+func (c *trackedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n, err := c.PacketConn.WriteTo(p, addr)
+	if n > 0 && c.slot != nil {
+		c.slot.txBytes.Add(int64(n))
+	}
+	return n, err
 }
 
 func (c *trackedPacketConn) Close() error {
@@ -353,7 +392,10 @@ func (r *SlotRouter) ReplaceSlot(ctx context.Context, slotID string, candidate t
 	slot.mu.Unlock()
 
 	r.retireTunnel(oldLT)
-	return newLT.snapshot(r.now()), nil
+	snap := newLT.snapshot(r.now())
+	r.RecordEvent("success", slotDisplayID(slotID), "切换出口",
+		fmt.Sprintf("已先建后拆切换至 %s (%s，%dms)", snap.ExitIP, snap.Country, snap.TTFBMs))
+	return snap, nil
 }
 
 // SetDedicatedStandby dials and assigns a 1:1 dedicated standby tunnel to a slot (Make-Before-Break).
@@ -375,7 +417,10 @@ func (r *SlotRouter) SetDedicatedStandby(ctx context.Context, slotID string, can
 	slot.mu.Unlock()
 
 	r.retireTunnel(oldStandby)
-	return newLT.snapshot(r.now()), nil
+	snap := newLT.snapshot(r.now())
+	r.RecordEvent("info", slotDisplayID(slotID), "专属热备",
+		fmt.Sprintf("已就绪专属热备 %s (%s，%dms)", snap.ExitIP, snap.Country, snap.TTFBMs))
+	return snap, nil
 }
 
 // AddSharedStandby dials and appends a pre-warmed standby tunnel to the shared standby pool.
@@ -418,7 +463,10 @@ func (r *SlotRouter) SwapWithStandby(slotID string) (TunnelSnapshot, error) {
 		slot.consecFailures = 0
 		slot.lastError = ""
 		slot.lastCheckAt = r.now()
-		return st.snapshot(r.now()), nil
+		snap := st.snapshot(r.now())
+		r.RecordEvent("success", slotDisplayID(slotID), "互换热备",
+			fmt.Sprintf("零拨号切换至专属热备 %s (%s)", snap.ExitIP, snap.Country))
+		return snap, nil
 	}
 
 	// Fallback to shared standby pool.
@@ -432,7 +480,10 @@ func (r *SlotRouter) SwapWithStandby(slotID string) (TunnelSnapshot, error) {
 	slot.lastError = ""
 	slot.lastCheckAt = r.now()
 	r.retireTunnel(oldActive)
-	return promoted.snapshot(r.now()), nil
+	snap := promoted.snapshot(r.now())
+	r.RecordEvent("success", slotDisplayID(slotID), "共享接替",
+		fmt.Sprintf("已由共享热备池即时接替 %s (%s)", snap.ExitIP, snap.Country))
+	return snap, nil
 }
 
 func (r *SlotRouter) popSharedStandby(preferredCountry string) *liveTunnel {
@@ -632,12 +683,33 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 	}
 
 	// Check proactive anti-aging refresh (45m default) before hitting 60m/120m server stall windows.
-	if now.Sub(active.establishedAt) >= r.opts.MaxSessionAge {
-		// Prefer seamless same-node session refresh to preserve exit IP & country.
-		if _, err := r.ReplaceSlot(ctx, slotID, active.node); err == nil {
-			return
+	r.mu.RLock()
+	maxAge := r.opts.MaxSessionAge
+	healthyInt := r.opts.HealthyInterval
+	degradedInt := r.opts.DegradedInterval
+	failThresh := r.opts.FailThreshold
+	r.mu.RUnlock()
+
+	if now.Sub(active.establishedAt) >= maxAge {
+		// Prefer seamless same-node session refresh to preserve exit IP & country unless desired country changed.
+		slot.mu.Lock()
+		desired := slot.desiredCountry
+		slot.mu.Unlock()
+		if desired == "" || strings.EqualFold(active.node.Country, desired) {
+			if _, err := r.ReplaceSlot(ctx, slotID, active.node); err == nil {
+				r.RecordEvent("info", slotDisplayID(slotID), "防老化刷新",
+					fmt.Sprintf("已触发 %d 分钟主动无感刷新，保留原出口 %s", int(maxAge.Minutes()), active.exitIP))
+				return
+			}
 		}
-		// Fallback to hot standby if same-node re-dial failed.
+		// Fallback to matching candidate or hot standby if same-node re-dial failed.
+		if r.opts.Supplier != nil && desired != "" {
+			if cand, err := r.opts.Supplier.PickCandidate(ctx, desired, r.UsedNodeIDs()); err == nil {
+				if _, err := r.ReplaceSlot(ctx, slotID, cand); err == nil {
+					return
+				}
+			}
+		}
 		if _, err := r.SwapWithStandby(slotID); err == nil {
 			return
 		}
@@ -645,9 +717,9 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 
 	// Adaptive health check cadence.
 	slot.mu.Lock()
-	interval := r.opts.HealthyInterval
+	interval := healthyInt
 	if slot.health != HealthHealthy {
-		interval = r.opts.DegradedInterval
+		interval = degradedInt
 	}
 	due := slot.lastCheckAt.IsZero() || now.Sub(slot.lastCheckAt) >= interval
 	slot.mu.Unlock()
@@ -676,14 +748,18 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 	slot.lastError = err.Error()
 	slot.lastCheckAt = now
 	slot.health = HealthDegraded
-	needFailover := isHardDead || slot.consecFailures >= r.opts.FailThreshold
+	needFailover := isHardDead || slot.consecFailures >= failThresh
 	desired := slot.desiredCountry
 	failedNodeID := active.node.ID
 	slot.mu.Unlock()
 
 	if !needFailover {
+		r.RecordEvent("warning", slotDisplayID(slotID), "健康波动",
+			fmt.Sprintf("出口探测波动 (%d/%d): %s", slot.consecFailures, failThresh, err.Error()))
 		return
 	}
+	r.RecordEvent("error", slotDisplayID(slotID), "故障切换",
+		fmt.Sprintf("节点 %s 判定失效，启动自动接替", failedNodeID))
 	if r.opts.OnNodeFailed != nil && failedNodeID != "" {
 		r.opts.OnNodeFailed(failedNodeID, "healthcheck: "+err.Error())
 	}
@@ -800,6 +876,7 @@ func (r *SlotRouter) Snapshot() RouterSnapshot {
 		StandbyMode:       r.standbyMode,
 		SharedStandbySize: r.sharedStandbySize,
 		ActiveSlotCount:   len(r.slotOrder),
+		MaxSessionAgeMin:  int(r.opts.MaxSessionAge.Minutes()),
 		Slots:             make([]SlotSnapshot, 0, len(r.slotOrder)),
 		SharedStandbys:    make([]TunnelSnapshot, 0, len(r.sharedStandbys)),
 		DrainingCount:     r.drainingCount.Load(),
@@ -814,6 +891,8 @@ func (r *SlotRouter) Snapshot() RouterSnapshot {
 			Health:         slot.health,
 			ConsecFailures: slot.consecFailures,
 			LastError:      slot.lastError,
+			TxBytes:        slot.txBytes.Load(),
+			RxBytes:        slot.rxBytes.Load(),
 		}
 		if a := slot.active.Load(); a != nil {
 			as := a.snapshot(now)
@@ -860,4 +939,186 @@ func (r *SlotRouter) Close() {
 		lt.closeSession()
 	}
 	r.drainWG.Wait()
+}
+
+func slotDisplayID(slotID string) string {
+	return strings.Replace(slotID, "slot-", "出口 ", 1)
+}
+
+// RecordEvent appends an operational event to the bounded 100-entry ring buffer.
+func (r *SlotRouter) RecordEvent(severity, target, phase, message string) {
+	ev := RuntimeEvent{
+		Timestamp: r.now(),
+		Severity:  severity,
+		Target:    target,
+		Phase:     phase,
+		Message:   message,
+	}
+	r.eventMu.Lock()
+	r.events = append(r.events, ev)
+	if len(r.events) > 100 {
+		r.events = r.events[len(r.events)-100:]
+	}
+	r.eventMu.Unlock()
+}
+
+// Events returns recent operational events in newest-first order.
+func (r *SlotRouter) Events(limit int) []RuntimeEvent {
+	r.eventMu.RLock()
+	defer r.eventMu.RUnlock()
+	n := len(r.events)
+	if n == 0 {
+		return []RuntimeEvent{}
+	}
+	if limit <= 0 || limit > n {
+		limit = n
+	}
+	out := make([]RuntimeEvent, 0, limit)
+	for i := n - 1; i >= n-limit; i-- {
+		out = append(out, r.events[i])
+	}
+	return out
+}
+
+// CheckSlot runs an on-demand lightweight connectivity verification without replacing the tunnel.
+func (r *SlotRouter) CheckSlot(ctx context.Context, slotID string) (TunnelSnapshot, error) {
+	r.mu.RLock()
+	slot, ok := r.slots[slotID]
+	r.mu.RUnlock()
+	if !ok {
+		return TunnelSnapshot{}, fmt.Errorf("%w: %s", ErrSlotNotFound, slotID)
+	}
+	active := slot.active.Load()
+	if active == nil {
+		return TunnelSnapshot{}, fmt.Errorf("%w: %s", ErrSlotUnavailable, slotID)
+	}
+	probe, err := r.provider.VerifyExit(ctx, active.session)
+	now := r.now()
+	if err != nil {
+		slot.mu.Lock()
+		slot.consecFailures++
+		slot.lastError = err.Error()
+		slot.lastCheckAt = now
+		slot.health = HealthDegraded
+		slot.mu.Unlock()
+		r.RecordEvent("warning", slotDisplayID(slotID), "快速检测", "连通性检测失败："+err.Error())
+		return TunnelSnapshot{}, err
+	}
+	slot.mu.Lock()
+	active.exitIP = probe.ExitIP
+	active.ttfb = probe.TTFB
+	active.lastCheckedAt = probe.CheckedAt
+	slot.health = HealthHealthy
+	slot.consecFailures = 0
+	slot.lastError = ""
+	slot.lastCheckAt = now
+	slot.mu.Unlock()
+	snap := active.snapshot(now)
+	r.RecordEvent("success", slotDisplayID(slotID), "快速检测",
+		fmt.Sprintf("出口连通正常：%s（%dms）", snap.ExitIP, snap.TTFBMs))
+	return snap, nil
+}
+
+// ForceRefreshSlot proactively executes a Make-Before-Break session refresh on the slot.
+func (r *SlotRouter) ForceRefreshSlot(ctx context.Context, slotID string) (TunnelSnapshot, error) {
+	r.mu.RLock()
+	slot, ok := r.slots[slotID]
+	r.mu.RUnlock()
+	if !ok {
+		return TunnelSnapshot{}, fmt.Errorf("%w: %s", ErrSlotNotFound, slotID)
+	}
+	active := slot.active.Load()
+	if active != nil {
+		if snap, err := r.ReplaceSlot(ctx, slotID, active.node); err == nil {
+			return snap, nil
+		}
+	}
+	if r.opts.Supplier != nil {
+		slot.mu.Lock()
+		desired := slot.desiredCountry
+		slot.mu.Unlock()
+		cand, err := r.opts.Supplier.PickCandidate(ctx, desired, r.UsedNodeIDs())
+		if err == nil {
+			return r.ReplaceSlot(ctx, slotID, cand)
+		}
+	}
+	return r.SwapWithStandby(slotID)
+}
+
+// SpeedtestDedicatedStandby runs a speedtest directly over a slot's 1:1 dedicated standby tunnel.
+func (r *SlotRouter) SpeedtestDedicatedStandby(ctx context.Context, slotID string) (tunnel.SpeedtestResult, error) {
+	r.mu.RLock()
+	slot, ok := r.slots[slotID]
+	r.mu.RUnlock()
+	if !ok {
+		return tunnel.SpeedtestResult{}, fmt.Errorf("%w: %s", ErrSlotNotFound, slotID)
+	}
+	st := slot.standby.Load()
+	if st == nil {
+		return tunnel.SpeedtestResult{}, ErrNoStandbyAvailable
+	}
+	res, err := r.provider.Speedtest(ctx, st.session, 1500000)
+	if err != nil {
+		r.RecordEvent("warning", slotDisplayID(slotID), "热备测速", "专属热备测速失败："+err.Error())
+		return tunnel.SpeedtestResult{}, err
+	}
+	st.ttfb = res.TTFB
+	st.lastCheckedAt = res.CheckedAt
+	r.RecordEvent("success", slotDisplayID(slotID), "热备测速",
+		fmt.Sprintf("专属热备测速 %.2f Mbps（%dms）", res.DownloadMbps, res.TTFB.Milliseconds()))
+	return res, nil
+}
+
+// RetryDedicatedStandby refills or replaces a slot's 1:1 dedicated standby tunnel immediately.
+func (r *SlotRouter) RetryDedicatedStandby(ctx context.Context, slotID string) (TunnelSnapshot, error) {
+	r.mu.RLock()
+	slot, ok := r.slots[slotID]
+	r.mu.RUnlock()
+	if !ok {
+		return TunnelSnapshot{}, fmt.Errorf("%w: %s", ErrSlotNotFound, slotID)
+	}
+	if r.opts.Supplier == nil {
+		return TunnelSnapshot{}, errors.New("candidate supplier is unavailable")
+	}
+	slot.mu.Lock()
+	desired := slot.desiredCountry
+	slot.mu.Unlock()
+	cand, err := r.opts.Supplier.PickCandidate(ctx, desired, r.UsedNodeIDs())
+	if err != nil {
+		return TunnelSnapshot{}, err
+	}
+	return r.SetDedicatedStandby(ctx, slotID, cand)
+}
+
+// UpdateRecoveryPolicy updates anti-aging & health check thresholds at runtime.
+func (r *SlotRouter) UpdateRecoveryPolicy(p RecoveryPolicy) {
+	r.mu.Lock()
+	if p.MaxSessionAgeMin >= 15 && p.MaxSessionAgeMin <= 120 {
+		r.opts.MaxSessionAge = time.Duration(p.MaxSessionAgeMin) * time.Minute
+	}
+	if p.HealthyIntervalSec >= 30 && p.HealthyIntervalSec <= 600 {
+		r.opts.HealthyInterval = time.Duration(p.HealthyIntervalSec) * time.Second
+	}
+	if p.DegradedIntervalSec >= 10 && p.DegradedIntervalSec <= 180 {
+		r.opts.DegradedInterval = time.Duration(p.DegradedIntervalSec) * time.Second
+	}
+	if p.FailThreshold >= 1 && p.FailThreshold <= 10 {
+		r.opts.FailThreshold = p.FailThreshold
+	}
+	r.mu.Unlock()
+	r.RecordEvent("info", "路由器", "恢复策略",
+		fmt.Sprintf("已更新高级策略：防老化 %d 分钟 / 检测 %ds / 故障阈值 %d 次",
+			int(r.opts.MaxSessionAge.Minutes()), int(r.opts.HealthyInterval.Seconds()), r.opts.FailThreshold))
+}
+
+// RecoveryPolicy returns the active recovery/anti-aging policy.
+func (r *SlotRouter) RecoveryPolicy() RecoveryPolicy {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return RecoveryPolicy{
+		MaxSessionAgeMin:    int(r.opts.MaxSessionAge.Minutes()),
+		HealthyIntervalSec:  int(r.opts.HealthyInterval.Seconds()),
+		DegradedIntervalSec: int(r.opts.DegradedInterval.Seconds()),
+		FailThreshold:       r.opts.FailThreshold,
+	}
 }

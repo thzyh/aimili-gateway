@@ -1,13 +1,28 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ArrowLeftRight, Gauge, RefreshCw, Shield } from 'lucide-vue-next'
+import {
+  Activity,
+  ArrowDownUp,
+  ArrowLeftRight,
+  Copy,
+  Gauge,
+  QrCode,
+  RefreshCw,
+  RotateCw,
+  Shield,
+  SlidersHorizontal,
+  X,
+} from 'lucide-vue-next'
 import LatencySparkline from './LatencySparkline.vue'
+import CountryFlag from './CountryFlag.vue'
 import {
   countryLabel,
+  formatBytes,
   formatDurationCN,
   formatMbps,
   formatMs,
   protocolLabel,
+  slotDisplayLabel,
   type InboundPublic,
   type SlotSnapshot,
   type SpeedtestResult,
@@ -18,19 +33,33 @@ const props = defineProps<{
   inbound?: InboundPublic
   history: number[]
   speedtest?: SpeedtestResult
+  showSpeedtest?: boolean
+  standbySpeedtest?: SpeedtestResult
+  showStandbySpeedtest?: boolean
   standbyMode: 'shared' | 'dedicated'
+  maxSessionAgeMin?: number
+  countryOptions: string[]
 }>()
 
 const emit = defineEmits<{
   swap: [slotId: string]
-  replace: [slotId: string]
+  openReplace: [slotId: string]
+  openAssignStandby: [slotId: string]
   speedtest: [slotId: string]
+  dismissSpeedtest: [slotId: string, rec: SpeedtestResult]
+  speedtestStandby: [slotId: string]
+  dismissStandbySpeedtest: [slotId: string, rec: SpeedtestResult]
+  retryStandby: [slotId: string]
+  check: [slotId: string]
+  forceRefresh: [slotId: string]
+  copyLink: [slotId: string]
+  showQr: [slotId: string]
   changeProtocol: [slotId: string, protocol: 'vless_reality' | 'hysteria2' | 'socks5']
+  changeCountry: [slotId: string, country: string]
 }>()
 
-const busy = ref<'swap' | 'replace' | 'speedtest' | 'proto' | null>(null)
-
-const slotTitle = computed(() => props.slot.slot_id.replace('slot-', '出口 #'))
+const busyProto = ref(false)
+const slotTitle = computed(() => slotDisplayLabel(props.slot.slot_id))
 
 const healthMeta = computed(() => {
   if (props.slot.health === 'healthy' && props.slot.active) {
@@ -45,133 +74,285 @@ const healthMeta = computed(() => {
 const refreshCountdown = computed(() => {
   const age = props.slot.active?.age_seconds ?? 0
   if (!props.slot.active) return '—'
-  const remain = Math.max(45 * 60 - age, 0)
+  const limitMin = props.maxSessionAgeMin && props.maxSessionAgeMin > 0 ? props.maxSessionAgeMin : 45
+  const remain = Math.max(limitMin * 60 - age, 0)
   return formatDurationCN(remain)
+})
+
+const mergedCountryOptions = computed(() => {
+  const set = new Set<string>(['JP', 'KR', 'US', 'SG', 'HK', 'TW', 'VN', 'TH', 'GB', 'DE'])
+  for (const c of props.countryOptions) {
+    if (c) set.add(c.toUpperCase())
+  }
+  if (props.slot.desired_country) set.add(props.slot.desired_country.toUpperCase())
+  return Array.from(set).sort()
 })
 
 function onProtoChange(evt: Event) {
   const val = (evt.target as HTMLSelectElement).value as 'vless_reality' | 'hysteria2' | 'socks5'
-  busy.value = 'proto'
+  busyProto.value = true
   emit('changeProtocol', props.slot.slot_id, val)
   setTimeout(() => {
-    busy.value = null
+    busyProto.value = false
   }, 600)
+}
+
+function onCountryChange(evt: Event) {
+  const val = (evt.target as HTMLSelectElement).value
+  emit('changeCountry', props.slot.slot_id, val)
 }
 </script>
 
 <template>
-  <article class="hud-card hud-card-interactive flex flex-col justify-between p-4">
-    <!-- 顶部：出口编号、状态、底层协议与大号延迟 -->
-    <div class="flex items-start justify-between gap-2">
-      <div class="min-w-0">
-        <div class="flex items-center gap-2">
-          <span class="h-2 w-2 rounded-full" :class="healthMeta.dot" />
-          <h3 class="text-sm font-semibold text-[#EAF6FF]">{{ slotTitle }}</h3>
-          <span class="rounded-md border border-[#00F0FF]/25 bg-[#00F0FF]/10 px-1.5 py-0.5 text-[11px] font-medium text-[#00F0FF]">
-            {{ slot.active ? protocolLabel(slot.active.protocol) : '待分配' }}
+  <!-- h-full flex-col 保证同排两张出口卡片上下高度严格对齐 -->
+  <article class="hud-card hud-card-interactive flex h-full flex-col justify-between p-4">
+    <div>
+      <!-- 顶部：出口编号（无#）、状态、协议与右侧延迟 + 单条复制/扫码快捷按钮 -->
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0 flex-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="h-2 w-2 shrink-0 rounded-full" :class="healthMeta.dot" />
+            <h3 class="text-sm font-semibold text-[#EAF6FF]">{{ slotTitle }}</h3>
+            <span class="inline-flex h-5 items-center rounded-md border border-[#00F0FF]/25 bg-[#00F0FF]/10 px-1.5 text-[11px] font-medium text-[#00F0FF]">
+              {{ slot.active ? protocolLabel(slot.active.protocol) : '待分配' }}
+            </span>
+          </div>
+
+          <div class="mt-1.5 flex items-center gap-1.5 text-xs text-[#8EA9C9]">
+            <template v-if="slot.active">
+              <CountryFlag :code="slot.active.country" />
+              <span class="truncate font-medium text-[#EAF6FF]">{{ countryLabel(slot.active.country) }}</span>
+              <span class="text-[#5B7699]">·</span>
+              <span class="tabular-nums truncate text-[#8EA9C9]">{{ slot.active.exit_ip || slot.active.ip }}</span>
+            </template>
+            <template v-else>
+              <span>尚未绑定活跃出口隧道</span>
+            </template>
+          </div>
+        </div>
+
+        <div class="flex shrink-0 flex-col items-end">
+          <div
+            class="tabular-nums text-xl font-bold leading-none"
+            :class="slot.health === 'healthy' ? 'text-[#00FF9D]' : 'text-[#FFB84D]'"
+          >
+            {{ formatMs(slot.active?.ttfb_ms) }}
+          </div>
+          <div class="mt-1 flex items-center gap-1.5">
+            <span class="text-[11px]" :class="healthMeta.text">{{ healthMeta.label }}</span>
+            <button
+              type="button"
+              title="复制单条出口节点链接"
+              aria-label="复制单条出口节点链接"
+              class="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded border border-[#00F0FF]/20 bg-[#040814]/80 text-[#8EA9C9] transition hover:border-[#00F0FF]/60 hover:text-[#00F0FF]"
+              @click="emit('copyLink', slot.slot_id)"
+            >
+              <Copy class="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              title="查看单条出口二维码"
+              aria-label="查看单条出口二维码"
+              class="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded border border-[#00F0FF]/20 bg-[#040814]/80 text-[#8EA9C9] transition hover:border-[#00F0FF]/60 hover:text-[#00F0FF]"
+              @click="emit('showQr', slot.slot_id)"
+            >
+              <QrCode class="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 中部：实时延迟波形面积图 -->
+      <div class="my-3 rounded-lg border border-[#00F0FF]/10 bg-[#040814]/50 px-2 pt-2">
+        <LatencySparkline :points="history" :healthy="slot.health === 'healthy'" :height="38" />
+      </div>
+
+      <!-- 入站协议切换 + 国家锁定（统一 h-7 且严格单行防换行） -->
+      <div class="mb-2.5 flex items-center justify-between gap-2 text-[11px] text-[#8EA9C9]">
+        <div class="flex min-w-0 items-center gap-1.5">
+          <Shield class="h-3.5 w-3.5 shrink-0 text-[#00F0FF]" />
+          <select
+            :value="inbound?.protocol || 'vless_reality'"
+            :disabled="busyProto"
+            aria-label="切换公网入站协议"
+            class="h-7 min-w-0 cursor-pointer rounded-md border border-[#00F0FF]/28 bg-[#040814]/90 px-1.5 text-[11px] font-medium text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+            @change="onProtoChange"
+          >
+            <option value="vless_reality">VLESS REALITY</option>
+            <option value="hysteria2">Hysteria2</option>
+            <option value="socks5">SOCKS5H</option>
+          </select>
+          <span class="tabular-nums shrink-0 text-[#00F0FF]">:{{ inbound?.public_port ?? '—' }}</span>
+        </div>
+
+        <select
+          :value="slot.desired_country || ''"
+          aria-label="设置出口偏好国家"
+          title="设置自动刷新与故障切换时的优先锁定国家"
+          class="h-7 max-w-[116px] shrink-0 cursor-pointer truncate rounded-md border border-[#00F0FF]/22 bg-[#040814]/90 px-1.5 text-[11px] text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+          @change="onCountryChange"
+        >
+          <option value="">不限国家</option>
+          <option v-for="code in mergedCountryOptions" :key="code" :value="code">
+            {{ countryLabel(code) }}
+          </option>
+        </select>
+      </div>
+
+      <!-- Hysteria2 UDP 放行温馨提示 -->
+      <div
+        v-if="inbound?.protocol === 'hysteria2'"
+        class="mb-2.5 rounded-md border border-[#FFB84D]/30 bg-[#FFB84D]/8 px-2.5 py-1 text-[10px] text-[#FFB84D]"
+      >
+        提示：Hysteria2 基于 QUIC，请确保 VPS 防火墙已放行 UDP :{{ inbound.public_port }} 端口。
+      </div>
+
+      <!-- 实时流量统计 + 防老化倒计时 -->
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8EA9C9]">
+        <div class="inline-flex items-center gap-1.5">
+          <ArrowDownUp class="h-3 w-3 text-[#00F0FF]" />
+          <span class="tabular-nums">↑ {{ formatBytes(slot.tx_bytes) }}</span>
+          <span class="text-[#5B7699]">/</span>
+          <span class="tabular-nums">↓ {{ formatBytes(slot.rx_bytes) }}</span>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <span class="tabular-nums">防老化 {{ refreshCountdown }}</span>
+          <button
+            type="button"
+            title="立即执行先建后拆防老化刷新"
+            aria-label="立即执行防老化刷新"
+            class="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[#8EA9C9] transition hover:bg-[#00F0FF]/12 hover:text-[#00F0FF]"
+            @click="emit('forceRefresh', slot.slot_id)"
+          >
+            <RotateCw class="h-3 w-3" />
+          </button>
+        </div>
+      </div>
+
+      <!-- 测速结果内联条（含诊断标签 + 手动关闭 ×，关闭后刷新不再显示） -->
+      <div
+        v-if="speedtest && showSpeedtest"
+        class="mb-3 flex items-center justify-between gap-2 rounded-lg border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2.5 py-1.5 text-[11px] text-[#00FF9D]"
+      >
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="rounded bg-[#00FF9D]/20 px-1.5 py-0.5 text-[10px] font-semibold">
+            {{ speedtest.diagnosis || '测速' }}
+          </span>
+          <span class="tabular-nums font-semibold">{{ formatMbps(speedtest.download_mbps) }}</span>
+          <span v-if="speedtest.ttfb_ms" class="tabular-nums text-[#C9FFE8]/85">
+            · 首包 {{ speedtest.ttfb_ms }} ms
           </span>
         </div>
-        <p class="mt-1 truncate text-xs text-[#8EA9C9]">
-          <template v-if="slot.active">
-            {{ countryLabel(slot.active.country) }} · 出口 IP
-            <span class="tabular-nums text-[#EAF6FF]">{{ slot.active.exit_ip || slot.active.ip }}</span>
-          </template>
-          <template v-else>
-            尚未绑定活跃住宅隧道
-          </template>
-        </p>
+        <button
+          type="button"
+          title="关闭测速结果（刷新后不再显示）"
+          aria-label="关闭测速结果"
+          class="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded hover:bg-[#00FF9D]/20"
+          @click="emit('dismissSpeedtest', slot.slot_id, speedtest)"
+        >
+          <X class="h-3.5 w-3.5" />
+        </button>
       </div>
 
-      <div class="shrink-0 text-right">
+      <!-- 专属热备模式下的内联热备控制条 -->
+      <div
+        v-if="standbyMode === 'dedicated'"
+        class="mb-3 flex flex-col gap-1.5 rounded-lg border border-[#00F0FF]/18 bg-[#040814]/65 px-2.5 py-2 text-[11px]"
+      >
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex min-w-0 items-center gap-1.5">
+            <span class="shrink-0 text-[#8EA9C9]">专属热备</span>
+            <template v-if="slot.dedicated_standby">
+              <CountryFlag :code="slot.dedicated_standby.country" />
+              <span class="truncate text-[#00F0FF]">{{ countryLabel(slot.dedicated_standby.country) }}</span>
+              <span class="tabular-nums shrink-0 text-[#EAF6FF]">{{ formatMs(slot.dedicated_standby.ttfb_ms) }}</span>
+            </template>
+            <span v-else class="text-[#5B7699]">后台补位中…</span>
+          </div>
+
+          <div class="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              title="手动指定专属热备节点"
+              class="inline-flex h-6 cursor-pointer items-center gap-1 rounded border border-[#00F0FF]/25 bg-[#040814] px-1.5 text-[10px] text-[#8EA9C9] transition hover:border-[#00F0FF] hover:text-[#00F0FF]"
+              @click="emit('openAssignStandby', slot.slot_id)"
+            >
+              <SlidersHorizontal class="h-2.5 w-2.5" />
+              指定
+            </button>
+            <button
+              v-if="slot.dedicated_standby"
+              type="button"
+              title="对专属热备单独测速"
+              class="inline-flex h-6 cursor-pointer items-center gap-1 rounded border border-[#00FF9D]/25 bg-[#040814] px-1.5 text-[10px] text-[#00FF9D] transition hover:bg-[#00FF9D]/15"
+              @click="emit('speedtestStandby', slot.slot_id)"
+            >
+              测速
+            </button>
+            <button
+              type="button"
+              title="重新补位专属热备"
+              class="inline-flex h-6 cursor-pointer items-center rounded border border-[#00F0FF]/20 bg-[#040814] px-1.5 text-[10px] text-[#8EA9C9] transition hover:text-[#EAF6FF]"
+              @click="emit('retryStandby', slot.slot_id)"
+            >
+              重试
+            </button>
+          </div>
+        </div>
+
         <div
-          class="tabular-nums text-xl font-bold leading-none"
-          :class="slot.health === 'healthy' ? 'text-[#00FF9D]' : 'text-[#FFB84D]'"
+          v-if="standbySpeedtest && showStandbySpeedtest"
+          class="flex items-center justify-between rounded border border-[#00F0FF]/25 bg-[#00F0FF]/10 px-2 py-1 text-[10px] text-[#00F0FF]"
         >
-          {{ formatMs(slot.active?.ttfb_ms) }}
+          <span class="tabular-nums">
+            热备测速：{{ formatMbps(standbySpeedtest.download_mbps) }}（{{ standbySpeedtest.diagnosis || '可用' }}）
+          </span>
+          <button
+            type="button"
+            aria-label="关闭热备测速结果"
+            class="inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded hover:bg-[#00F0FF]/20"
+            @click="emit('dismissStandbySpeedtest', slot.slot_id, standbySpeedtest)"
+          >
+            <X class="h-3 w-3" />
+          </button>
         </div>
-        <div class="mt-1 text-[11px]" :class="healthMeta.text">
-          {{ healthMeta.label }}
-        </div>
       </div>
     </div>
 
-    <!-- 中部：实时延迟波形面积图 -->
-    <div class="my-3 rounded-lg border border-[#00F0FF]/10 bg-[#040814]/50 px-2 pt-2">
-      <LatencySparkline :points="history" :healthy="slot.health === 'healthy'" :height="42" />
-    </div>
-
-    <!-- 公网入站协议切换 + 45m 防老化提示 + 测速回显 -->
-    <div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8EA9C9]">
-      <div class="flex items-center gap-1.5">
-        <Shield class="h-3.5 w-3.5 text-[#00F0FF]" />
-        <span>入站</span>
-        <select
-          :value="inbound?.protocol || 'vless_reality'"
-          :disabled="busy === 'proto'"
-          aria-label="切换公网入站协议"
-          class="cursor-pointer rounded border border-[#00F0FF]/30 bg-[#040814]/90 px-1.5 py-0.5 text-[11px] font-medium text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
-          @change="onProtoChange"
-        >
-          <option value="vless_reality">VLESS REALITY</option>
-          <option value="hysteria2">Hysteria2</option>
-          <option value="socks5">SOCKS5H</option>
-        </select>
-        <span class="tabular-nums text-[#00F0FF]">:{{ inbound?.public_port ?? '—' }}</span>
-      </div>
-
-      <div class="tabular-nums">
-        距自动刷新 {{ refreshCountdown }}
-      </div>
-    </div>
-
-    <!-- 测速结果内联条（如有） -->
-    <div
-      v-if="speedtest"
-      class="mb-3 flex items-center justify-between rounded-lg border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2.5 py-1.5 text-[11px] text-[#00FF9D]"
-    >
-      <span>最新测速</span>
-      <span class="tabular-nums font-semibold">
-        {{ formatMbps(speedtest.download_mbps) }} · 出口 {{ speedtest.exit_ip }}
-      </span>
-    </div>
-
-    <!-- 专属热备模式下的内联热备状态条 -->
-    <div
-      v-if="standbyMode === 'dedicated'"
-      class="mb-3 flex items-center justify-between rounded-lg border border-[#00F0FF]/18 bg-[#040814]/65 px-2.5 py-1.5 text-[11px]"
-    >
-      <span class="text-[#8EA9C9]">专属热备</span>
-      <span v-if="slot.dedicated_standby" class="tabular-nums text-[#00F0FF]">
-        {{ countryLabel(slot.dedicated_standby.country) }} · {{ formatMs(slot.dedicated_standby.ttfb_ms) }}
-      </span>
-      <span v-else class="text-[#5B7699]">后台补位中…</span>
-    </div>
-
-    <!-- 底部：三项核心快捷操作 -->
-    <div class="grid grid-cols-3 gap-2">
+    <!-- 底部：四项核心快捷操作（统一 h-8，紧凑防截断，始终沉底对齐） -->
+    <div class="mt-auto grid grid-cols-4 gap-1.5 pt-1">
       <button
         type="button"
-        class="inline-flex cursor-pointer items-center justify-center gap-1 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/75 px-2 py-1.5 text-xs font-medium text-[#EAF6FF] transition hover:border-[#00F0FF]/60 hover:text-[#00F0FF]"
+        class="inline-flex h-8 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-[#00F0FF]/25 bg-[#040814]/75 px-1 text-[11px] font-medium text-[#EAF6FF] transition hover:border-[#00F0FF]/60 hover:text-[#00F0FF]"
         @click="emit('swap', slot.slot_id)"
       >
-        <ArrowLeftRight class="h-3.5 w-3.5" />
-        互换热备
+        <ArrowLeftRight class="h-3 w-3 shrink-0" />
+        <span>互换</span>
       </button>
       <button
         type="button"
-        class="inline-flex cursor-pointer items-center justify-center gap-1 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/75 px-2 py-1.5 text-xs font-medium text-[#EAF6FF] transition hover:border-[#00F0FF]/60 hover:text-[#00F0FF]"
-        @click="emit('replace', slot.slot_id)"
+        class="inline-flex h-8 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-[#00F0FF]/25 bg-[#040814]/75 px-1 text-[11px] font-medium text-[#EAF6FF] transition hover:border-[#00F0FF]/60 hover:text-[#00F0FF]"
+        @click="emit('openReplace', slot.slot_id)"
       >
-        <RefreshCw class="h-3.5 w-3.5" />
-        换节点
+        <RefreshCw class="h-3 w-3 shrink-0" />
+        <span>换节点</span>
       </button>
       <button
         type="button"
-        class="inline-flex cursor-pointer items-center justify-center gap-1 rounded-lg border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2 py-1.5 text-xs font-medium text-[#00FF9D] transition hover:bg-[#00FF9D]/20"
+        title="1 秒快速验证真实连通性（不换节点）"
+        class="inline-flex h-8 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-[#00F0FF]/25 bg-[#040814]/75 px-1 text-[11px] font-medium text-[#EAF6FF] transition hover:border-[#00F0FF]/60 hover:text-[#00F0FF]"
+        @click="emit('check', slot.slot_id)"
+      >
+        <Activity class="h-3 w-3 shrink-0" />
+        <span>检测</span>
+      </button>
+      <button
+        type="button"
+        class="inline-flex h-8 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-1 text-[11px] font-medium text-[#00FF9D] transition hover:bg-[#00FF9D]/20"
         @click="emit('speedtest', slot.slot_id)"
       >
-        <Gauge class="h-3.5 w-3.5" />
-        测速
+        <Gauge class="h-3 w-3 shrink-0" />
+        <span>测速</span>
       </button>
     </div>
   </article>
