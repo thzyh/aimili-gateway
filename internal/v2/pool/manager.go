@@ -375,6 +375,9 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 			if prev.L2Verified {
 				entry.L2Verified = true
 			}
+			if entry.ExitIP == "" && prev.ExitIP != "" {
+				entry.ExitIP = prev.ExitIP
+			}
 			if entry.ISP == "" && prev.ISP != "" {
 				entry.ISP = prev.ISP
 			}
@@ -576,10 +579,15 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 		mergedMap[c.NodeID] = c
 	}
 	for _, c := range probed {
-		if prev, exists := mergedMap[c.NodeID]; exists && prev.L2Verified && !c.L2Verified {
-			c.L2Verified = true
-			if c.L2TTFBMs == 0 {
-				c.L2TTFBMs = prev.L2TTFBMs
+		if prev, exists := mergedMap[c.NodeID]; exists {
+			if prev.L2Verified && !c.L2Verified {
+				c.L2Verified = true
+				if c.L2TTFBMs == 0 {
+					c.L2TTFBMs = prev.L2TTFBMs
+				}
+			}
+			if c.ExitIP == "" && prev.ExitIP != "" {
+				c.ExitIP = prev.ExitIP
 			}
 		}
 		mergedMap[c.NodeID] = c
@@ -834,6 +842,9 @@ func (m *Manager) runL2Verify(ctx context.Context, list []CandidateEntry, now ti
 			cancel()
 			if perr == nil {
 				list[i].L2Verified = true
+				if strings.TrimSpace(probe.ExitIP) != "" {
+					list[i].ExitIP = strings.TrimSpace(probe.ExitIP)
+				}
 				list[i].L2TTFBMs = probe.TTFB.Milliseconds()
 				if list[i].L2TTFBMs <= 0 {
 					list[i].L2TTFBMs = 1
@@ -906,6 +917,10 @@ func (m *Manager) recordProbeOutcome(ctx context.Context, entry CandidateEntry, 
 		for i := range m.candidates {
 			if m.candidates[i].NodeID == entry.NodeID {
 				if !m.candidates[i].L2Verified {
+					updatedCand = true
+				}
+				if strings.TrimSpace(entry.ExitIP) != "" && m.candidates[i].ExitIP != strings.TrimSpace(entry.ExitIP) {
+					m.candidates[i].ExitIP = strings.TrimSpace(entry.ExitIP)
 					updatedCand = true
 				}
 				m.candidates[i].L2Verified = true
@@ -1150,6 +1165,9 @@ func (m *Manager) RecordSuccess(ctx context.Context, nodeID string, exitIP strin
 	}
 	m.mu.RUnlock()
 	if found != nil {
+		if strings.TrimSpace(exitIP) != "" {
+			found.ExitIP = strings.TrimSpace(exitIP)
+		}
 		m.recordProbeOutcome(ctx, *found, true, ttfb, "", now, false)
 	}
 }

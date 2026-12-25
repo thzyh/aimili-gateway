@@ -457,8 +457,17 @@ func TestCooldownVisibilityAutoExpiryResetAndLowWater(t *testing.T) {
 		}
 	}
 
-	// RecordSuccess must reset consecutive FailCount back to 0 (so next failure is 10m, not 1h).
-	mgr.RecordSuccess(context.Background(), "126.34.160.1", "126.34.160.1", 45*time.Millisecond)
+	// RecordSuccess must reset consecutive FailCount back to 0 and record verified ExitIP when distinct from dial IP.
+	mgr.RecordSuccess(context.Background(), "126.34.160.1", "114.163.101.144", 45*time.Millisecond)
+	foundExit := false
+	for _, c := range mgr.Candidates() {
+		if c.NodeID == "126.34.160.1" && c.IP == "126.34.160.1" && c.ExitIP == "114.163.101.144" {
+			foundExit = true
+		}
+	}
+	if !foundExit {
+		t.Fatalf("expected RecordSuccess to persist distinct ExitIP on candidate entry")
+	}
 	cd := mgr.RecordFailure(context.Background(), "126.34.160.1", "second separate hiccup")
 	if cd.FailCount != 1 || cd.CooldownUntil.Sub(now) != 10*time.Minute {
 		t.Fatalf("expected RecordSuccess to reset FailCount to 0 -> next failure=1 (10m), got %+v", cd)

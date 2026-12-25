@@ -84,23 +84,32 @@ const healthSummary = computed(() => {
 })
 
 const nodeUsageMap = computed<
-  Record<string, { kind: 'active' | 'shared_standby' | 'dedicated_standby'; label: string }>
+  Record<string, { kind: 'active' | 'shared_standby' | 'dedicated_standby'; label: string; exit_ip?: string }>
 >(() => {
-  const map: Record<string, { kind: 'active' | 'shared_standby' | 'dedicated_standby'; label: string }> = {}
+  const map: Record<string, { kind: 'active' | 'shared_standby' | 'dedicated_standby'; label: string; exit_ip?: string }> = {}
   for (const sl of slots.value) {
     if (sl.active?.node_id) {
-      map[sl.active.node_id] = { kind: 'active', label: slotDisplayLabel(sl.slot_id) }
+      map[sl.active.node_id] = {
+        kind: 'active',
+        label: slotDisplayLabel(sl.slot_id),
+        exit_ip: sl.active.exit_ip || sl.active.ip,
+      }
     }
     if (sl.dedicated_standby?.node_id && !map[sl.dedicated_standby.node_id]) {
       map[sl.dedicated_standby.node_id] = {
         kind: 'dedicated_standby',
         label: `${slotDisplayLabel(sl.slot_id)}热备`,
+        exit_ip: sl.dedicated_standby.exit_ip || sl.dedicated_standby.ip,
       }
     }
   }
   sharedStandbys.value.forEach((st, idx) => {
     if (st.node_id && !map[st.node_id]) {
-      map[st.node_id] = { kind: 'shared_standby', label: `热备 ${idx + 1}` }
+      map[st.node_id] = {
+        kind: 'shared_standby',
+        label: `热备 ${idx + 1}`,
+        exit_ip: st.exit_ip || st.ip,
+      }
     }
   })
   return map

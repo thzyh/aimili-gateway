@@ -44,6 +44,7 @@ type CandidateEntry struct {
 	NodeID         string     `json:"node_id"`
 	HostName       string     `json:"host_name"`
 	IP             string     `json:"ip"`
+	ExitIP         string     `json:"exit_ip,omitempty"`
 	Country        string     `json:"country"`
 	ISP            string     `json:"isp,omitempty"`
 	IPClass        IPClass    `json:"ip_class"`

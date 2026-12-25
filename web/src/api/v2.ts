@@ -110,6 +110,7 @@ export interface CandidateEntry {
   node_id: string
   host_name: string
   ip: string
+  exit_ip?: string
   country: string
   isp?: string
   ip_class: 'residential' | 'datacenter' | 'public_shared' | 'unknown'

@@ -159,14 +159,21 @@ function onCountryChange(evt: Event) {
         </div>
       </div>
 
-      <!-- 独立通栏国旗 + 国家 + 出口 IP（不再与右侧延迟争抢宽度，彻底杜绝截断） -->
+      <!-- 独立通栏国旗 + 国家 + 出口 IP（入口与出口分离的多线/NAT 节点附带入口标示） -->
       <div class="mt-2 flex items-center justify-between gap-2 text-xs text-[#8EA9C9]">
         <div class="flex min-w-0 items-center gap-1.5">
           <template v-if="slot.active">
             <CountryFlag :code="slot.active.country" />
             <span class="shrink-0 font-medium text-[#EAF6FF]">{{ countryLabel(slot.active.country) }}</span>
             <span class="text-[#5B7699]">·</span>
-            <span class="tabular-nums truncate text-[#8EA9C9]">{{ slot.active.exit_ip || slot.active.ip }}</span>
+            <span class="tabular-nums truncate text-[#EAF6FF]">{{ slot.active.exit_ip || slot.active.ip }}</span>
+            <span
+              v-if="slot.active.exit_ip && slot.active.ip && slot.active.exit_ip !== slot.active.ip"
+              :title="`该节点为多线 / NAT 线路：拨号入口 IP ${slot.active.ip} → 实际公网出口 IP ${slot.active.exit_ip}`"
+              class="tabular-nums hidden shrink-0 rounded border border-[#00F0FF]/20 bg-[#040814]/80 px-1 py-0.5 text-[10px] text-[#5B7699] 2xl:inline"
+            >
+              入口 {{ slot.active.ip }}
+            </span>
           </template>
           <template v-else>
             <span>尚未绑定活跃出口隧道</span>

@@ -19,7 +19,7 @@ const props = withDefaults(
     currentNodeId?: string
     desiredCountry?: string
     candidates: CandidateEntry[]
-    nodeUsage?: Record<string, { kind: 'active' | 'shared_standby' | 'dedicated_standby'; label: string }>
+    nodeUsage?: Record<string, { kind: 'active' | 'shared_standby' | 'dedicated_standby'; label: string; exit_ip?: string }>
     speedtests?: Record<string, SpeedtestResult>
     testingNodeIds?: Record<string, boolean>
     isSpeedVisible?: (nodeId: string, rec?: SpeedtestResult) => boolean
@@ -56,6 +56,10 @@ const countries = computed(() => {
   return Array.from(set).sort()
 })
 
+function effectiveExitIp(node: CandidateEntry): string {
+  return props.nodeUsage[node.node_id]?.exit_ip || node.exit_ip || node.ip
+}
+
 const filtered = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
   return props.candidates.filter((c) => {
@@ -64,7 +68,7 @@ const filtered = computed(() => {
     if (filterClass.value === 'favorite' && !c.favorite) return false
     if (filterCountry.value !== 'ALL' && c.country.toUpperCase() !== filterCountry.value) return false
     if (kw) {
-      const hay = `${c.ip} ${c.country} ${c.isp ?? ''} ${c.host_name} ${c.favorite_note ?? ''}`.toLowerCase()
+      const hay = `${c.ip} ${effectiveExitIp(c)} ${c.country} ${c.isp ?? ''} ${c.host_name} ${c.favorite_note ?? ''}`.toLowerCase()
       if (!hay.includes(kw)) return false
     }
     return true
@@ -205,7 +209,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
               <div class="flex flex-wrap items-center gap-2">
                 <CountryFlag :code="node.country" />
                 <span class="text-xs font-semibold text-[#EAF6FF]">{{ countryLabel(node.country) }}</span>
-                <span class="tabular-nums text-xs text-[#8EA9C9]">{{ node.ip }}</span>
+                <span class="tabular-nums text-xs text-[#EAF6FF]">{{ effectiveExitIp(node) }}</span>
+                <span
+                  v-if="effectiveExitIp(node) !== node.ip"
+                  :title="`该节点为多线 / NAT 线路：拨号入口 IP ${node.ip} → 实际公网出口 IP ${effectiveExitIp(node)}`"
+                  class="tabular-nums rounded border border-[#00F0FF]/18 bg-[#040814]/80 px-1.5 py-0.5 text-[10px] text-[#8EA9C9]"
+                >
+                  入口 {{ node.ip }}
+                </span>
                 <Star v-if="node.favorite" class="h-3.5 w-3.5 fill-[#FFB84D] text-[#FFB84D]" />
                 <span
                   class="rounded border px-1.5 py-0.5 text-[10px] font-medium"

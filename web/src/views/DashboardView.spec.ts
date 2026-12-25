@@ -41,7 +41,7 @@ const mockOverview: OverviewPayload = {
           country: 'JP',
           protocol: 'softether',
           remote_port: 1376,
-          exit_ip: '126.34.160.86',
+          exit_ip: '114.163.101.144',
           ttfb_ms: 42,
           active_conns: 3,
           established_at: '2026-12-24T06:00:00Z',
@@ -249,6 +249,8 @@ describe('Aimili 网关中文控制台验收测试', () => {
     expect(text).toContain('48h稳态召回')
     const tableHtml = wrapper.find('table').text()
     expect(tableHtml).toContain('出口 1')
+    expect(tableHtml).toContain('114.163.101.144')
+    expect(tableHtml).toContain('入口 126.34.160.86')
     expect(tableHtml).toContain('热备 1')
     expect(tableHtml).toContain('48h稳态召回')
     expect(text).not.toContain('网关进程内存 (RSS)')

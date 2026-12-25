@@ -16,6 +16,7 @@ import {
 export interface NodeUsageBadge {
   kind: 'active' | 'shared_standby' | 'dedicated_standby'
   label: string
+  exit_ip?: string
 }
 
 const props = withDefaults(
@@ -67,6 +68,15 @@ const poolCountries = computed(() => {
 
 const cooldownCount = computed(() => props.candidates.filter((c) => c.in_cooldown).length)
 
+function effectiveExitIp(node: CandidateEntry): string {
+  return props.nodeUsage[node.node_id]?.exit_ip || node.exit_ip || node.ip
+}
+
+function hasDistinctEntryIp(node: CandidateEntry): boolean {
+  const exitIp = effectiveExitIp(node)
+  return Boolean(exitIp && node.ip && exitIp !== node.ip)
+}
+
 const filtered = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
   const list = props.candidates.filter((c) => {
@@ -75,7 +85,7 @@ const filtered = computed(() => {
     if (filterClass.value === 'cooldown' && !c.in_cooldown) return false
     if (filterCountry.value !== 'ALL' && c.country.toUpperCase() !== filterCountry.value) return false
     if (kw) {
-      const hay = `${c.node_id} ${c.host_name} ${c.ip} ${c.country} ${c.isp ?? ''} ${c.favorite_note ?? ''}`.toLowerCase()
+      const hay = `${c.node_id} ${c.host_name} ${c.ip} ${effectiveExitIp(c)} ${c.country} ${c.isp ?? ''} ${c.favorite_note ?? ''}`.toLowerCase()
       if (!hay.includes(kw)) return false
     }
     return true
@@ -360,7 +370,14 @@ function cooldownRemaining(until?: string | null): string {
               <div class="flex flex-wrap items-center gap-2">
                 <CountryFlag :code="node.country" />
                 <span class="font-medium text-[#EAF6FF]">{{ countryLabel(node.country) }}</span>
-                <span class="tabular-nums text-[#8EA9C9]">{{ node.ip }}</span>
+                <span class="tabular-nums text-[#EAF6FF]">{{ effectiveExitIp(node) }}</span>
+                <span
+                  v-if="hasDistinctEntryIp(node)"
+                  :title="`该节点为多线 / NAT 线路：拨号入口 IP ${node.ip} → 实际公网出口 IP ${effectiveExitIp(node)}`"
+                  class="tabular-nums rounded border border-[#00F0FF]/18 bg-[#040814]/80 px-1.5 py-0.5 text-[10px] text-[#8EA9C9]"
+                >
+                  入口 {{ node.ip }}
+                </span>
                 <span
                   v-if="nodeUsage[node.node_id]"
                   class="rounded border px-1.5 py-0.5 text-[10px] font-semibold"
@@ -483,7 +500,7 @@ function cooldownRemaining(until?: string | null): string {
                   type="button"
                   title="多源交叉体检该节点 IP 的归属地、住宅属性与风控分"
                   class="inline-flex h-7 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border border-[#00F0FF]/25 bg-[#040814]/80 px-2 text-[11px] text-[#00F0FF] transition hover:border-[#00F0FF] hover:bg-[#00F0FF]/12"
-                  @click="emit('inspectIp', node.ip, `${countryLabel(node.country)} · ${node.ip}`)"
+                  @click="emit('inspectIp', effectiveExitIp(node), `${countryLabel(node.country)} · ${effectiveExitIp(node)}`)"
                 >
                   <ShieldCheck class="h-3 w-3 shrink-0" />
                   体检
