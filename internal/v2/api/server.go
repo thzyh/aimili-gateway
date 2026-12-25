@@ -44,6 +44,7 @@ type ServerConfig struct {
 	CertMgr     *tlsutil.CertManager
 	Updater     *updater.Manager
 	BuildInfo   updater.BuildInfo
+	DataDir     string
 	StaticUI    http.Handler
 	SSEInterval time.Duration
 	SecureCook  bool
@@ -72,6 +73,7 @@ type Server struct {
 
 	cfState        *cfPreferredState
 	ipInspectState *ipInspectState
+	loginGuard     *loginGuard
 }
 
 // NewServer constructs the v2 HTTP + SSE control-plane router.
@@ -92,6 +94,7 @@ func NewServer(cfg ServerConfig) *Server {
 		candSpeedtests:          make(map[string]SpeedtestRecord),
 		cfState:                 newCFPreferredState(),
 		ipInspectState:          newIPInspectState(),
+		loginGuard:              newLoginGuard(),
 	}
 	if cfg.Store != nil {
 		s.ipInspectState.loadFromStore(cfg.Store)
@@ -101,6 +104,15 @@ func NewServer(cfg ServerConfig) *Server {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !s.isRequestHostAllowed(r) {
+		http.NotFound(w, r)
+		return
+	}
+	hasACME := s.cfg.CertMgr != nil && s.cfg.CertMgr.HasACME()
+	applySecurityHeaders(w, hasACME)
+	if r.Body != nil && !strings.HasPrefix(r.URL.Path, "/ws/") && r.URL.Path != "/api/v2/nettest/up" {
+		r.Body = http.MaxBytesReader(w, r.Body, defaultMaxBody)
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -199,6 +211,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if err := verifySameOrigin(r); err != nil {
+			writeErr(w, http.StatusForbidden, err.Error())
+			return
+		}
 		if s.cfg.Store == nil {
 			next(w, r)
 			return
@@ -220,6 +236,16 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if err := verifySameOrigin(r); err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	clientIP := extractClientIP(r)
+	if ok, wait := s.loginGuard.checkAllowed(clientIP); !ok {
+		mins := int(wait.Minutes()) + 1
+		writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("登录失败次数过多，请 %d 分钟后再试", mins))
+		return
+	}
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -234,7 +260,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(body.Username), []byte(admin.Username)) != 1 {
+		s.loginGuard.recordFailure(clientIP)
 		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
+		return
+	}
+	// Serialize Argon2id verification to prevent concurrent 64 MiB spikes on 512 MiB VPS.
+	select {
+	case s.loginGuard.argonSem <- struct{}{}:
+		defer func() { <-s.loginGuard.argonSem }()
+	case <-r.Context().Done():
+		writeErr(w, http.StatusRequestTimeout, "登录验证超时，请重试")
 		return
 	}
 	ok, err := auth.VerifyPassword(string(admin.PasswordHash), []byte(body.Password))
@@ -244,9 +279,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		debug.FreeOSMemory()
 	}()
 	if err != nil || !ok {
+		s.loginGuard.recordFailure(clientIP)
 		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
+	s.loginGuard.recordSuccess(clientIP)
 
 	rawToken := make([]byte, 32)
 	rawCSRF := make([]byte, 32)
@@ -841,6 +878,13 @@ func (s *Server) handleSubscriptionSettings(w http.ResponseWriter, r *http.Reque
 	if err := s.cfg.Store.SaveV2SubscriptionConfig(r.Context(), cur); err != nil {
 		writeErr(w, http.StatusInternalServerError, "保存订阅配置失败："+humanizeTunnelError(err))
 		return
+	}
+	if s.cfg.CertMgr != nil {
+		cfDom := ""
+		if cur.CFEnabled {
+			cfDom = cur.CFDomain
+		}
+		s.cfg.CertMgr.UpdateDomains(cur.Domain, cfDom)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"public_host":   cur.PublicHost,

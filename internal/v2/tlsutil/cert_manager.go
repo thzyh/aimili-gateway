@@ -2,6 +2,7 @@ package tlsutil
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -28,11 +29,12 @@ import (
 // otherwise it generates and persists a reusable self-signed ECDSA P-256 certificate on disk.
 type CertManager struct {
 	dataDir    string
-	domain     string
 	publicHost string
-	acmeMgr    *autocert.Manager
 
 	mu               sync.RWMutex
+	domain           string
+	cfDomain         string
+	acmeMgr          *autocert.Manager
 	selfCert         *tls.Certificate
 	certPath         string
 	keyPath          string
@@ -69,7 +71,7 @@ func NewCertManager(dataDir, domain, publicHost string) (*CertManager, error) {
 	if domain != "" {
 		cm.acmeMgr = &autocert.Manager{
 			Prompt:     autocert.AcceptTOS,
-			HostPolicy: autocert.HostWhitelist(domain),
+			HostPolicy: cm.acmeHostPolicy,
 			Cache:      autocert.DirCache(filepath.Join(certDir, "acme")),
 		}
 		// Immediately hydrate already-exported ACME cert on boot so Hysteria2 starts with
@@ -77,6 +79,38 @@ func NewCertManager(dataDir, domain, publicHost string) (*CertManager, error) {
 		cm.loadExistingACMEFiles()
 	}
 	return cm, nil
+}
+
+func (cm *CertManager) acmeHostPolicy(_ context.Context, host string) error {
+	cm.mu.RLock()
+	dom := cm.domain
+	cm.mu.RUnlock()
+	if dom != "" && strings.EqualFold(strings.TrimSpace(host), dom) {
+		return nil
+	}
+	return fmt.Errorf("acme/autocert: host %q not configured", host)
+}
+
+// UpdateDomains hot-updates the allowed control-panel domain and optional Cloudflare CDN
+// origin domain (for /ws/ reverse-proxy), immediately enforcing TLS SNI restrictions without restart.
+func (cm *CertManager) UpdateDomains(domain, cfDomain string) {
+	dom := strings.TrimSpace(strings.ToLower(domain))
+	cf := strings.TrimSpace(strings.ToLower(cfDomain))
+	cm.mu.Lock()
+	changedDom := cm.domain != dom
+	cm.domain = dom
+	cm.cfDomain = cf
+	if dom != "" && cm.acmeMgr == nil {
+		cm.acmeMgr = &autocert.Manager{
+			Prompt:     autocert.AcceptTOS,
+			HostPolicy: cm.acmeHostPolicy,
+			Cache:      autocert.DirCache(filepath.Join(cm.dataDir, "acme")),
+		}
+	}
+	cm.mu.Unlock()
+	if changedDom && dom != "" {
+		cm.loadExistingACMEFiles()
+	}
 }
 
 // SetOnCertUpdated registers a callback fired whenever a new or renewed ACME certificate is exported to disk.
@@ -112,12 +146,23 @@ func (cm *CertManager) loadExistingACMEFiles() {
 
 // HasACME reports whether automated Let's Encrypt / ACME certificates are active for a domain.
 func (cm *CertManager) HasACME() bool {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
 	return cm.acmeMgr != nil && cm.domain != ""
 }
 
 // Domain returns the configured ACME domain, if any.
 func (cm *CertManager) Domain() string {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
 	return cm.domain
+}
+
+// CFDomain returns the configured Cloudflare CDN origin domain, if any.
+func (cm *CertManager) CFDomain() string {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return cm.cfDomain
 }
 
 // CertFiles returns on-disk PEM paths (cert, key) usable by sing-box Hysteria2 TLS config.
@@ -130,13 +175,18 @@ func (cm *CertManager) CertFiles() (certPath, keyPath string) {
 
 // HTTPHandler wraps an HTTP handler with ACME HTTP-01 challenge handling (for port 80).
 func (cm *CertManager) HTTPHandler(fallback http.Handler) http.Handler {
-	if cm.acmeMgr != nil {
-		return cm.acmeMgr.HTTPHandler(fallback)
-	}
-	if fallback != nil {
-		return fallback
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cm.mu.RLock()
+		mgr := cm.acmeMgr
+		cm.mu.RUnlock()
+		if mgr != nil {
+			mgr.HTTPHandler(fallback).ServeHTTP(w, r)
+			return
+		}
+		if fallback != nil {
+			fallback.ServeHTTP(w, r)
+			return
+		}
 		http.Error(w, "HTTPS required", http.StatusUpgradeRequired)
 	})
 }
@@ -146,30 +196,68 @@ func (cm *CertManager) TLSConfig() *tls.Config {
 	cfg := &tls.Config{
 		MinVersion:     tls.VersionTLS12,
 		GetCertificate: cm.GetCertificate,
-	}
-	if cm.acmeMgr != nil {
-		cfg.NextProtos = append([]string{"h2", "http/1.1"}, cm.acmeMgr.TLSConfig().NextProtos...)
+		NextProtos:     []string{"h2", "http/1.1", "acme-tls/1"},
 	}
 	return cfg
 }
 
-// GetCertificate serves the ACME certificate when matching the configured domain, falling back
-// cleanly to the persistent self-signed certificate for IP/reverse-proxy access.
-func (cm *CertManager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	if cm.acmeMgr != nil && hello != nil && strings.EqualFold(strings.TrimSpace(hello.ServerName), cm.domain) {
-		cert, err := cm.acmeMgr.GetCertificate(hello)
-		if err == nil && cert != nil {
-			// Best-effort sync to disk so Hysteria2 can share the exact same valid ACME certificate.
-			cm.exportCertIfNew(cert)
-			return cert, nil
-		}
+func isLoopbackConn(hello *tls.ClientHelloInfo) bool {
+	if hello == nil || hello.Conn == nil || hello.Conn.RemoteAddr() == nil {
+		return false
 	}
+	host, _, err := net.SplitHostPort(hello.Conn.RemoteAddr().String())
+	if err != nil {
+		host = hello.Conn.RemoteAddr().String()
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// GetCertificate enforces strict SNI isolation when a domain is configured:
+// - matching domain -> ACME certificate
+// - matching Cloudflare CDN domain or loopback health probe -> self-signed fallback (no domain SAN)
+// - any public bare-IP (empty SNI) or unknown host -> TLS handshake rejected cleanly
+// When no domain is configured yet (initial IP-only install), all clients receive the self-signed cert.
+func (cm *CertManager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	cm.mu.RLock()
-	defer cm.mu.RUnlock()
-	if cm.selfCert == nil {
+	dom := cm.domain
+	cfDom := cm.cfDomain
+	mgr := cm.acmeMgr
+	selfCert := cm.selfCert
+	cm.mu.RUnlock()
+
+	sni := ""
+	if hello != nil {
+		sni = strings.TrimSpace(strings.ToLower(hello.ServerName))
+	}
+
+	if dom != "" {
+		if mgr != nil && sni == dom {
+			cert, err := mgr.GetCertificate(hello)
+			if err == nil && cert != nil {
+				// Best-effort sync to disk so Hysteria2 can share the exact same valid ACME certificate.
+				cm.exportCertIfNew(cert)
+				return cert, nil
+			}
+			// If ACME is still provisioning on first boot, avoid breaking the configured domain itself.
+			if selfCert != nil {
+				return selfCert, nil
+			}
+			return nil, err
+		}
+		// Allow Cloudflare CDN origin TLS (Full mode) for configured CFDomain and local loopback probes.
+		if (cfDom != "" && sni == cfDom) || isLoopbackConn(hello) {
+			if selfCert != nil {
+				return selfCert, nil
+			}
+		}
+		return nil, errors.New("tls: unrecognized server name")
+	}
+
+	if selfCert == nil {
 		return nil, errors.New("no TLS certificate available")
 	}
-	return cm.selfCert, nil
+	return selfCert, nil
 }
 
 func (cm *CertManager) exportCertIfNew(cert *tls.Certificate) {
@@ -244,11 +332,9 @@ func (cm *CertManager) ensureSelfSigned() error {
 		DNSNames:              []string{"localhost", "aimili-gateway.local"},
 		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
 	}
-	for _, host := range []string{cm.domain, cm.publicHost} {
-		host = strings.TrimSpace(host)
-		if host == "" {
-			continue
-		}
+	// Never embed the private control-panel domain in the fallback self-signed certificate SAN
+	// so scanners cannot harvest the domain name from a fallback cert.
+	if host := strings.TrimSpace(cm.publicHost); host != "" && cm.domain == "" {
 		if ip := net.ParseIP(host); ip != nil {
 			tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
 		} else {

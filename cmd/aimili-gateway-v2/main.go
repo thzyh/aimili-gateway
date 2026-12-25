@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -107,6 +109,9 @@ func main() {
 	certMgr, err := tlsutil.NewCertManager(*dataDir, effectiveDomain, subCfg.PublicHost)
 	if err != nil {
 		log.Fatalf("init cert manager: %v", err)
+	}
+	if subCfg.CFEnabled && strings.TrimSpace(subCfg.CFDomain) != "" {
+		certMgr.UpdateDomains(effectiveDomain, subCfg.CFDomain)
 	}
 
 	limiter := tunnel.NewConcurrencyLimiter(2, 1, 32)
@@ -284,6 +289,7 @@ func main() {
 		CertMgr:     certMgr,
 		Updater:     updMgr,
 		BuildInfo:   bInfo,
+		DataDir:     *dataDir,
 		StaticUI:    uiHandler,
 		SSEInterval: 3 * time.Second,
 		SecureCook:  true,
@@ -303,6 +309,17 @@ func main() {
 		httpSrv = &http.Server{
 			Addr: *httpAddr,
 			Handler: certMgr.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reqHost := strings.ToLower(strings.TrimSpace(r.Host))
+				if h, _, err := net.SplitHostPort(reqHost); err == nil {
+					reqHost = h
+				}
+				dom := certMgr.Domain()
+				if dom != "" && reqHost != dom {
+					// When a domain is configured, reject bare-IP or unknown-host HTTP probes
+					// without redirecting so scanners cannot discover the configured domain.
+					http.NotFound(w, r)
+					return
+				}
 				target := "https://" + r.Host + r.URL.RequestURI()
 				http.Redirect(w, r, target, http.StatusMovedPermanently)
 			})),

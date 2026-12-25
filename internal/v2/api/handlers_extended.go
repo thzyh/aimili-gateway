@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -111,6 +113,9 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		writeErr(w, http.StatusConflict, "密码更新冲突，请重试")
 		return
+	}
+	if strings.TrimSpace(s.cfg.DataDir) != "" {
+		_ = os.Remove(filepath.Join(s.cfg.DataDir, "initial-admin.txt"))
 	}
 
 	// Re-issue a fresh session cookie so the current browser tab stays signed in smoothly.
@@ -408,11 +413,15 @@ func (s *Server) handleCooldownClear(w http.ResponseWriter, r *http.Request) {
 }
 
 func extractClientIP(r *http.Request) string {
-	for _, hdr := range []string{"CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"} {
-		if v := strings.TrimSpace(r.Header.Get(hdr)); v != "" {
-			first := strings.TrimSpace(strings.Split(v, ",")[0])
-			if addr, err := netip.ParseAddr(first); err == nil {
-				return addr.Unmap().String()
+	// Only trust forwarding headers when the direct TCP peer is loopback or an official Cloudflare edge IP;
+	// prevents public direct callers from spoofing X-Forwarded-For / CF-Connecting-IP.
+	if isTrustedProxyPeer(r) {
+		for _, hdr := range []string{"CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"} {
+			if v := strings.TrimSpace(r.Header.Get(hdr)); v != "" {
+				first := strings.TrimSpace(strings.Split(v, ",")[0])
+				if addr, err := netip.ParseAddr(first); err == nil {
+					return addr.Unmap().String()
+				}
 			}
 		}
 	}
