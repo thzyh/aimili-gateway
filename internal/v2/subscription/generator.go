@@ -82,7 +82,8 @@ type NodeDescriptor struct {
 }
 
 // BuildNodeDescriptors merges persisted inbound slot identities with live SlotRouter status.
-// When Cloudflare CDN acceleration is enabled, it appends VLESS+WS+TLS preferred-IP nodes alongside direct nodes.
+// When Cloudflare CDN acceleration is enabled, each slot switches its subscription node to
+// VLESS+WS+TLS preferred-IP (keeping the exact 1:1 slot count without duplicating entries).
 func BuildNodeDescriptors(slots []store.V2InboundSlot, subCfg store.V2SubscriptionConfig, snap router.RouterSnapshot, hasACME bool) []NodeDescriptor {
 	host := strings.TrimSpace(subCfg.Domain)
 	if host == "" {
@@ -105,32 +106,25 @@ func BuildNodeDescriptors(slots []store.V2InboundSlot, subCfg store.V2Subscripti
 		bySlot[ss.SlotID] = ss
 	}
 
-	out := make([]NodeDescriptor, 0, len(slots)*2)
+	useCF := subCfg.CFEnabled && strings.TrimSpace(subCfg.CFDomain) != ""
+	cfDom := strings.TrimSpace(subCfg.CFDomain)
+	cfServer := strings.TrimSpace(subCfg.CFCleanIP)
+	if cfServer == "" {
+		cfServer = cfDom
+	}
+
+	out := make([]NodeDescriptor, 0, len(slots))
 	for _, sl := range slots {
 		if !sl.Enabled {
 			continue
 		}
-		d := NodeDescriptor{
-			Slot:        sl,
-			Host:        host,
-			Hy2UpMbps:   hy2Up,
-			Hy2DownMbps: hy2Down,
-			HasValidTLS: hasACME && subCfg.Domain != "",
-			SocksUser:   subCfg.SocksUser,
-			SocksPass:   subCfg.SocksPass,
-		}
+		var country, egressProto string
 		if ss, ok := bySlot[sl.SlotID]; ok && ss.Active != nil {
-			d.Country = ss.Active.Country
-			d.EgressProto = string(ss.Active.Protocol)
+			country = ss.Active.Country
+			egressProto = string(ss.Active.Protocol)
 		}
-		out = append(out, d)
 
-		if subCfg.CFEnabled && strings.TrimSpace(subCfg.CFDomain) != "" && sl.UUID != "" {
-			cfDom := strings.TrimSpace(subCfg.CFDomain)
-			cfServer := strings.TrimSpace(subCfg.CFCleanIP)
-			if cfServer == "" {
-				cfServer = cfDom
-			}
+		if useCF && sl.UUID != "" {
 			cfSlot := sl
 			cfSlot.Protocol = "vless_ws_cf"
 			cfSlot.PublicPort = 443
@@ -140,10 +134,23 @@ func BuildNodeDescriptors(slots []store.V2InboundSlot, subCfg store.V2Subscripti
 				CFDomain:    cfDom,
 				WSPath:      "/ws/" + sl.SlotID,
 				HasValidTLS: true,
-				Country:     d.Country,
-				EgressProto: d.EgressProto,
+				Country:     country,
+				EgressProto: egressProto,
 			})
+			continue
 		}
+
+		out = append(out, NodeDescriptor{
+			Slot:        sl,
+			Host:        host,
+			Hy2UpMbps:   hy2Up,
+			Hy2DownMbps: hy2Down,
+			HasValidTLS: hasACME && subCfg.Domain != "",
+			Country:     country,
+			EgressProto: egressProto,
+			SocksUser:   subCfg.SocksUser,
+			SocksPass:   subCfg.SocksPass,
+		})
 	}
 	return out
 }

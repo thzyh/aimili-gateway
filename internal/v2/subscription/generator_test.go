@@ -95,3 +95,46 @@ func TestRealityKeypairAndMultiClientRender(t *testing.T) {
 		t.Fatalf("unexpected shadowrocket output: %q err=%v", string(srDecoded), err)
 	}
 }
+
+func TestBuildNodeDescriptorsCFPreferredKeepsSlotCount(t *testing.T) {
+	u1, _ := GenerateUUIDv4()
+	u2, _ := GenerateUUIDv4()
+	slots := []store.V2InboundSlot{
+		{SlotID: "slot-1", Protocol: "hysteria2", PublicPort: 24001, UUID: u1, Hy2Password: "p1", Enabled: true},
+		{SlotID: "slot-2", Protocol: "vless_reality", PublicPort: 24002, UUID: u2, Enabled: true},
+	}
+	subCfg := store.V2SubscriptionConfig{
+		Domain:    "gw.example.com",
+		CFEnabled: true,
+		CFDomain:  "cdn.example.com",
+		CFCleanIP: "172.64.147.35",
+	}
+	snap := router.RouterSnapshot{
+		Slots: []router.SlotSnapshot{
+			{SlotID: "slot-1", Active: &router.TunnelSnapshot{Country: "JP", Protocol: "softether"}},
+			{SlotID: "slot-2", Active: &router.TunnelSnapshot{Country: "VN", Protocol: "softether"}},
+		},
+	}
+
+	nodes := BuildNodeDescriptors(slots, subCfg, snap, true)
+	if len(nodes) != 2 {
+		t.Fatalf("expected 1:1 count (2 nodes) when CF preferred is enabled, got %d", len(nodes))
+	}
+	for i, n := range nodes {
+		if n.Slot.Protocol != "vless_ws_cf" || n.Slot.PublicPort != 443 || n.Host != "172.64.147.35" || n.CFDomain != "cdn.example.com" {
+			t.Fatalf("unexpected CF node[%d]: %+v", i, n)
+		}
+	}
+	v2Body, _ := Render(FormatV2Ray, nodes)
+	decoded, err := base64.StdEncoding.DecodeString(v2Body)
+	if err != nil {
+		t.Fatalf("decode v2ray: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(decoded)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 URI lines, got %d:\n%s", len(lines), string(decoded))
+	}
+	if !strings.Contains(lines[0], "@172.64.147.35:443") || !strings.Contains(lines[0], "sni=cdn.example.com") {
+		t.Fatalf("unexpected CF URI line: %s", lines[0])
+	}
+}
