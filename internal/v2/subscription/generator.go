@@ -82,8 +82,8 @@ type NodeDescriptor struct {
 }
 
 // BuildNodeDescriptors merges persisted inbound slot identities with live SlotRouter status.
-// When Cloudflare CDN acceleration is enabled, each slot switches its subscription node to
-// VLESS+WS+TLS preferred-IP (keeping the exact 1:1 slot count without duplicating entries).
+// When Cloudflare CDN acceleration is enabled, it appends VLESS+WS+TLS preferred-IP nodes
+// alongside the direct nodes (single subscription URL, 4 direct + 4 CF = 8 nodes).
 func BuildNodeDescriptors(slots []store.V2InboundSlot, subCfg store.V2SubscriptionConfig, snap router.RouterSnapshot, hasACME bool) []NodeDescriptor {
 	host := strings.TrimSpace(subCfg.Domain)
 	if host == "" {
@@ -113,7 +113,7 @@ func BuildNodeDescriptors(slots []store.V2InboundSlot, subCfg store.V2Subscripti
 		cfServer = cfDom
 	}
 
-	out := make([]NodeDescriptor, 0, len(slots))
+	out := make([]NodeDescriptor, 0, len(slots)*2)
 	for _, sl := range slots {
 		if !sl.Enabled {
 			continue
@@ -123,6 +123,18 @@ func BuildNodeDescriptors(slots []store.V2InboundSlot, subCfg store.V2Subscripti
 			country = ss.Active.Country
 			egressProto = string(ss.Active.Protocol)
 		}
+
+		out = append(out, NodeDescriptor{
+			Slot:        sl,
+			Host:        host,
+			Hy2UpMbps:   hy2Up,
+			Hy2DownMbps: hy2Down,
+			HasValidTLS: hasACME && subCfg.Domain != "",
+			Country:     country,
+			EgressProto: egressProto,
+			SocksUser:   subCfg.SocksUser,
+			SocksPass:   subCfg.SocksPass,
+		})
 
 		if useCF && sl.UUID != "" {
 			cfSlot := sl
@@ -137,20 +149,7 @@ func BuildNodeDescriptors(slots []store.V2InboundSlot, subCfg store.V2Subscripti
 				Country:     country,
 				EgressProto: egressProto,
 			})
-			continue
 		}
-
-		out = append(out, NodeDescriptor{
-			Slot:        sl,
-			Host:        host,
-			Hy2UpMbps:   hy2Up,
-			Hy2DownMbps: hy2Down,
-			HasValidTLS: hasACME && subCfg.Domain != "",
-			Country:     country,
-			EgressProto: egressProto,
-			SocksUser:   subCfg.SocksUser,
-			SocksPass:   subCfg.SocksPass,
-		})
 	}
 	return out
 }
@@ -324,6 +323,7 @@ func formatURI(n NodeDescriptor, shadowrocket bool) string {
 		q := url.Values{}
 		q.Set("encryption", "none")
 		q.Set("security", "tls")
+		q.Set("alpn", "http/1.1")
 		q.Set("sni", sni)
 		q.Set("fp", "chrome")
 		q.Set("type", "ws")
@@ -417,6 +417,8 @@ func renderClashYAML(nodes []NodeDescriptor) string {
 			fmt.Fprintf(&b, "    uuid: %q\n", n.Slot.UUID)
 			b.WriteString("    network: ws\n")
 			b.WriteString("    tls: true\n")
+			b.WriteString("    alpn:\n")
+			b.WriteString("      - http/1.1\n")
 			b.WriteString("    udp: false\n")
 			fmt.Fprintf(&b, "    servername: %q\n", sni)
 			b.WriteString("    client-fingerprint: chrome\n")

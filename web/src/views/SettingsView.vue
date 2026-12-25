@@ -718,8 +718,8 @@ async function saveRecoveryPolicy() {
 
         <p class="mb-4 rounded-lg border border-[#00F0FF]/15 bg-[#040814]/60 px-3 py-2 text-[11px] leading-relaxed text-[#8EA9C9]">
           推荐在 Cloudflare 为 VPS IP 单独解析一个橙云子域名（例如 <code class="text-[#EAF6FF]">cdn.你的域名</code>，SSL 模式选「完全 / Full」）。可点击右侧
-          <strong class="text-[#00F0FF]">「自动查询优选」</strong>一键获取经 Cloudflare 官方 IP 段校验的国内三网优选 IP 或免维护优选域名（如需针对本机宽带极限调优，也可手填 CloudflareST 实测 IP）。开启后，订阅将把活跃出口切换为
-          <strong class="text-[#00FF9D]">VLESS+WS (CF优选)</strong> 节点（仍保持 1:1 出口数量不翻倍，复用 443 端口；直连端口依然保留可用）。
+          <strong class="text-[#00F0FF]">「自动查询优选」</strong>一键获取经 Cloudflare 官方 IP 段校验的国内三网优选 IP 或免维护优选域名（如需针对本机宽带极限调优，也可手填 CloudflareST 实测 IP）。开启后，同一订阅将同时保留原有直连节点并附加
+          <strong class="text-[#00FF9D]">VLESS+WS (CF优选)</strong> 节点（共 8 条，同一订阅内自由切换，复用 443 端口且不冲突直连 REALITY / Hysteria2）。
         </p>
 
         <form class="grid grid-cols-1 gap-4 sm:grid-cols-2" @submit.prevent="saveAccelSettings">

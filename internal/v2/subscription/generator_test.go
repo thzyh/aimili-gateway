@@ -96,7 +96,7 @@ func TestRealityKeypairAndMultiClientRender(t *testing.T) {
 	}
 }
 
-func TestBuildNodeDescriptorsCFPreferredKeepsSlotCount(t *testing.T) {
+func TestBuildNodeDescriptorsCFPreferredAppendsWithHTTP11ALPN(t *testing.T) {
 	u1, _ := GenerateUUIDv4()
 	u2, _ := GenerateUUIDv4()
 	slots := []store.V2InboundSlot{
@@ -117,13 +117,12 @@ func TestBuildNodeDescriptorsCFPreferredKeepsSlotCount(t *testing.T) {
 	}
 
 	nodes := BuildNodeDescriptors(slots, subCfg, snap, true)
-	if len(nodes) != 2 {
-		t.Fatalf("expected 1:1 count (2 nodes) when CF preferred is enabled, got %d", len(nodes))
+	if len(nodes) != 4 {
+		t.Fatalf("expected 4 nodes (2 direct + 2 CF preferred), got %d", len(nodes))
 	}
-	for i, n := range nodes {
-		if n.Slot.Protocol != "vless_ws_cf" || n.Slot.PublicPort != 443 || n.Host != "172.64.147.35" || n.CFDomain != "cdn.example.com" {
-			t.Fatalf("unexpected CF node[%d]: %+v", i, n)
-		}
+	if nodes[0].Slot.Protocol != "hysteria2" || nodes[1].Slot.Protocol != "vless_ws_cf" ||
+		nodes[2].Slot.Protocol != "vless_reality" || nodes[3].Slot.Protocol != "vless_ws_cf" {
+		t.Fatalf("unexpected node order/protocols: %+v", nodes)
 	}
 	v2Body, _ := Render(FormatV2Ray, nodes)
 	decoded, err := base64.StdEncoding.DecodeString(v2Body)
@@ -131,10 +130,16 @@ func TestBuildNodeDescriptorsCFPreferredKeepsSlotCount(t *testing.T) {
 		t.Fatalf("decode v2ray: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(decoded)), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 URI lines, got %d:\n%s", len(lines), string(decoded))
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 URI lines, got %d:\n%s", len(lines), string(decoded))
 	}
-	if !strings.Contains(lines[0], "@172.64.147.35:443") || !strings.Contains(lines[0], "sni=cdn.example.com") {
-		t.Fatalf("unexpected CF URI line: %s", lines[0])
+	if !strings.Contains(lines[1], "@172.64.147.35:443") ||
+		!strings.Contains(lines[1], "sni=cdn.example.com") ||
+		!strings.Contains(lines[1], "alpn=http%2F1.1") {
+		t.Fatalf("unexpected CF URI line (missing alpn=http/1.1): %s", lines[1])
+	}
+	clashYAML, _ := Render(FormatClash, nodes)
+	if !strings.Contains(clashYAML, "alpn:\n      - http/1.1") {
+		t.Fatalf("expected Clash YAML CF node to specify alpn http/1.1:\n%s", clashYAML)
 	}
 }
