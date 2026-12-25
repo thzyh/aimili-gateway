@@ -170,31 +170,39 @@ const recovery = ref<RecoveryPolicyPayload>({
 })
 const savingRecovery = ref(false)
 
-function syncFromState() {
+const routerHydrated = ref(false)
+const subHydrated = ref(false)
+
+function syncRouterFromState(force = false) {
   const r = state.overview?.router
-  if (r) {
-    slotCount.value = r.active_slot_count || 4
-    standbyMode.value = r.standby_mode || 'shared'
-    sharedStandbySize.value = r.shared_standby_size || 2
-  }
-  if (state.subInfo) {
-    domain.value = state.subInfo.domain || ''
-    publicHost.value = state.subInfo.public_host || ''
-    cfEnabled.value = Boolean(state.subInfo.cf_enabled)
-    cfDomain.value = state.subInfo.cf_domain || ''
-    cfCleanIP.value = state.subInfo.cf_clean_ip || ''
-    hy2UpMbps.value = state.subInfo.hy2_up_mbps || 100
-    hy2DownMbps.value = state.subInfo.hy2_down_mbps || 100
-  }
+  if (!r || (!force && routerHydrated.value)) return
+  slotCount.value = r.active_slot_count || 4
+  standbyMode.value = r.standby_mode || 'shared'
+  sharedStandbySize.value = r.shared_standby_size || 2
+  routerHydrated.value = true
 }
 
-watch(() => [state.overview, state.subInfo], syncFromState, { immediate: true })
+function syncSubFromState(force = false) {
+  if (!state.subInfo || (!force && subHydrated.value)) return
+  domain.value = state.subInfo.domain || ''
+  publicHost.value = state.subInfo.public_host || ''
+  cfEnabled.value = Boolean(state.subInfo.cf_enabled)
+  cfDomain.value = state.subInfo.cf_domain || ''
+  cfCleanIP.value = state.subInfo.cf_clean_ip || ''
+  hy2UpMbps.value = state.subInfo.hy2_up_mbps || 100
+  hy2DownMbps.value = state.subInfo.hy2_down_mbps || 100
+  subHydrated.value = true
+}
+
+watch(() => state.overview, () => syncRouterFromState(false), { immediate: true })
+watch(() => state.subInfo, () => syncSubFromState(false), { immediate: true })
 
 onMounted(async () => {
   if (!state.overview) {
     await loadAll()
   }
-  syncFromState()
+  syncRouterFromState(false)
+  syncSubFromState(false)
   const [rec, upd] = await Promise.all([
     v2Api.getRecovery().catch(() => null),
     v2Api.updatesStatus().catch(() => null),
@@ -216,6 +224,7 @@ async function saveRouterSettings() {
       pool_capacity: poolCapacity.value,
     })
     recordOverview(await v2Api.overview())
+    syncRouterFromState(true)
     state.subInfo = await v2Api.subscriptionInfo().catch(() => state.subInfo)
     pushNotice('success', '出口容量与热备策略已保存并即时生效')
   } catch (err) {
@@ -234,6 +243,8 @@ async function saveSubSettings(rotateToken = false) {
       rotate_token: rotateToken,
     })
     state.subInfo = await v2Api.subscriptionInfo()
+    domain.value = state.subInfo.domain || ''
+    publicHost.value = state.subInfo.public_host || ''
     pushNotice('success', rotateToken ? '订阅密钥已轮换，请重新导入客户端订阅' : '域名与订阅地址配置已保存')
   } catch (err) {
     pushNotice('error', err instanceof Error ? err.message : '保存订阅配置失败')
@@ -257,6 +268,11 @@ async function saveAccelSettings() {
       hy2_down_mbps: hy2DownMbps.value,
     })
     state.subInfo = await v2Api.subscriptionInfo()
+    cfEnabled.value = Boolean(state.subInfo.cf_enabled)
+    cfDomain.value = state.subInfo.cf_domain || ''
+    cfCleanIP.value = state.subInfo.cf_clean_ip || ''
+    hy2UpMbps.value = state.subInfo.hy2_up_mbps || 100
+    hy2DownMbps.value = state.subInfo.hy2_down_mbps || 100
     pushNotice(
       'success',
       cfEnabled.value

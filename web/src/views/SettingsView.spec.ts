@@ -1,56 +1,59 @@
 import { describe, expect, it, vi } from 'vitest'
+import { nextTick, reactive } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import SettingsView from './SettingsView.vue'
 import { v2Api } from '../api/v2'
 
+const mockState = reactive({
+  overview: {
+    host: {
+      available: true,
+      mem_total_mib: 458,
+      mem_available_mib: 320,
+      mem_used_mib: 138,
+      swap_total_mib: 512,
+      swap_used_mib: 0,
+      process_rss_mib: 46.5,
+      process_swap_mib: 0,
+      heap_inuse_mib: 12.1,
+      goroutines: 82,
+      load1: 0.05,
+      uptime_seconds: 3600,
+    },
+    router: {
+      standby_mode: 'shared' as const,
+      shared_standby_size: 2,
+      active_slot_count: 4,
+      slots: [],
+      shared_standbys: [],
+      draining_count: 0,
+      updated_at: '2026-12-25T01:00:00Z',
+    },
+    inbound_by_slot: {},
+    candidate_stats: { total: 72, residential: 60, favorites: 0, verified_l2: 8 },
+    has_acme: true,
+    domain: 'xjp.zyhzyh.ccwu.cc',
+    timestamp: '2026-12-25T01:00:00Z',
+  },
+  subInfo: {
+    public_host: '206.189.147.96',
+    domain: 'xjp.zyhzyh.ccwu.cc',
+    has_acme: true,
+    cf_enabled: false,
+    cf_domain: '',
+    cf_clean_ip: '',
+    hy2_up_mbps: 100,
+    hy2_down_mbps: 100,
+    urls: { v2ray: '', clash: '', shadowrocket: '' },
+    node_count: 4,
+  },
+  notices: [],
+})
+
 vi.mock('../composables/useGateway', () => ({
   useGateway: () => ({
-    state: {
-      overview: {
-        host: {
-          available: true,
-          mem_total_mib: 458,
-          mem_available_mib: 320,
-          mem_used_mib: 138,
-          swap_total_mib: 512,
-          swap_used_mib: 0,
-          process_rss_mib: 46.5,
-          process_swap_mib: 0,
-          heap_inuse_mib: 12.1,
-          goroutines: 82,
-          load1: 0.05,
-          uptime_seconds: 3600,
-        },
-        router: {
-          standby_mode: 'shared',
-          shared_standby_size: 2,
-          active_slot_count: 4,
-          slots: [],
-          shared_standbys: [],
-          draining_count: 0,
-          updated_at: '2026-12-25T01:00:00Z',
-        },
-        inbound_by_slot: {},
-        candidate_stats: { total: 72, residential: 60, favorites: 0, verified_l2: 8 },
-        has_acme: true,
-        domain: 'xjp.zyhzyh.ccwu.cc',
-        timestamp: '2026-12-25T01:00:00Z',
-      },
-      subInfo: {
-        public_host: '206.189.147.96',
-        domain: 'xjp.zyhzyh.ccwu.cc',
-        has_acme: true,
-        cf_enabled: false,
-        cf_domain: '',
-        cf_clean_ip: '',
-        hy2_up_mbps: 100,
-        hy2_down_mbps: 100,
-        urls: { v2ray: '', clash: '', shadowrocket: '' },
-        node_count: 4,
-      },
-      notices: [],
-    },
+    state: mockState,
     loadAll: vi.fn(),
     pushNotice: vi.fn(),
     recordOverview: vi.fn(),
@@ -163,5 +166,16 @@ describe('SettingsView Cloudflare Preferred IP Picker', () => {
 
     const ipInput = wrapper.find('input[placeholder*="cf.090227.xyz"]')
     expect((ipInput.element as HTMLInputElement).value).toBe('cf.090227.xyz')
+
+    // 模拟 3 秒后 SSE 推送新 overview 快照，确认未保存的输入不会被重置清空
+    const domainInput = wrapper.find('input[placeholder*="cdn.zyhzyh.ccwu.cc"]')
+    await domainInput.setValue('fast.zyhzyh.ccwu.cc')
+    mockState.overview = {
+      ...mockState.overview,
+      timestamp: '2026-12-25T01:00:03Z',
+    }
+    await nextTick()
+    expect((ipInput.element as HTMLInputElement).value).toBe('cf.090227.xyz')
+    expect((domainInput.element as HTMLInputElement).value).toBe('fast.zyhzyh.ccwu.cc')
   })
 })
