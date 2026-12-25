@@ -30,11 +30,14 @@ curl -fsSL https://raw.githubusercontent.com/thzyh/aimili-gateway/main/deploy/vp
 ### 常用可选参数
 
 ```bash
-# 指定直连 HTTPS 域名（自动申请 Let's Encrypt 证书并复用于 Hysteria2）
+# 仅执行 512 MiB 小机 OS 层零成本瘦身（停用冗余系统服务 + journald 限流 + zswap + BBR + Swap，立刻多释放 ~80 MiB 物理内存）
+curl -fsSL https://raw.githubusercontent.com/thzyh/aimili-gateway/main/deploy/vps/install.sh | sudo bash -s -- --os-slim-only
+
+# 指定直连 HTTPS 域名（自动申请 Let's Encrypt 证书并复用于 Hysteria2；512 MiB 小机安装时默认自动执行 OS 瘦身）
 curl -fsSL https://raw.githubusercontent.com/thzyh/aimili-gateway/main/deploy/vps/install.sh | sudo bash -s -- --domain gw.example.com
 
 # 安装指定版本
-curl -fsSL https://raw.githubusercontent.com/thzyh/aimili-gateway/main/deploy/vps/install.sh | sudo bash -s -- --version v2.6.0
+curl -fsSL https://raw.githubusercontent.com/thzyh/aimili-gateway/main/deploy/vps/install.sh | sudo bash -s -- --version v2.6.1
 
 # 卸载（默认保留 /var/lib/aimili-gateway 数据目录；追加 --purge 彻底清除）
 curl -fsSL https://raw.githubusercontent.com/thzyh/aimili-gateway/main/deploy/vps/install.sh | sudo bash -s -- --uninstall

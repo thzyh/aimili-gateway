@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Aimili Gateway 一键安装 / 升级 / 卸载脚本（纯 Go 单二进制，零 root 运行）
+# Aimili Gateway 一键安装 / OS 零成本瘦身 / 卸载脚本（纯 Go 单二进制，零 root 运行）
 # 支持：Ubuntu 20.04+/Debian 11+ (linux/amd64, linux/arm64)
-# 用法：
+# 一键安装（512 MiB 小机默认自动完成 OS 层零成本瘦身 + BBR + Swap）：
 #   curl -fsSL https://raw.githubusercontent.com/thzyh/aimili-gateway/main/deploy/vps/install.sh | sudo bash
+# 仅执行 OS 层零成本瘦身（不安装程序）：
+#   curl -fsSL https://raw.githubusercontent.com/thzyh/aimili-gateway/main/deploy/vps/install.sh | sudo bash -s -- --os-slim-only
 # 可选参数：
 #   --domain <DOMAIN>          直连 HTTPS / ACME 域名（留空则使用自签证书 + 公网 IP）
 #   --public-host <IP_OR_HOST> 订阅回退公网 IP / 主机名（默认自动探测公网 IPv4）
-#   --version <TAG>            指定版本标签（默认拉取最新 Release，如 v2.6.0）
+#   --version <TAG>            指定版本标签（默认拉取最新 Release，如 v2.6.1）
 #   --repo <OWNER/REPO>        自定义 GitHub 仓库（默认 thzyh/aimili-gateway）
 #   --mem-limit-mib <N>        Go 运行时内存软上限 MiB（默认 95，适合 512 MiB VPS）
 #   --token <PAT>              可选 GitHub Token（私有仓库或避开 API 限流时使用）
+#   --os-slim-only             仅执行 OS 层零成本瘦身（含 BBR/zswap/Swap）后退出
+#   --os-slim                  强制执行 OS 层零成本瘦身（默认对 <=768 MiB 小机自动启用）
+#   --skip-os-slim             跳过 OS 层零成本瘦身
 #   --skip-bbr                 跳过 BBR 与小机 Swap 优化
 #   --skip-firewall            跳过 UFW 防火墙放行配置
 #   --uninstall                卸载服务与程序文件（默认保留 /var/lib/aimili-gateway 数据目录）
@@ -23,6 +28,9 @@ DOMAIN="${AIMILI_DOMAIN:-}"
 PUBLIC_HOST="${AIMILI_PUBLIC_HOST:-}"
 MEM_LIMIT_MIB="${AIMILI_MEM_LIMIT_MIB:-95}"
 GITHUB_TOKEN="${GITHUB_TOKEN:-}"
+OS_SLIM_ONLY=0
+FORCE_OS_SLIM=0
+SKIP_OS_SLIM=0
 SKIP_BBR=0
 SKIP_FIREWALL=0
 UNINSTALL=0
@@ -50,12 +58,15 @@ while [[ $# -gt 0 ]]; do
     --repo)          REPO="${2:-$REPO}"; shift 2 ;;
     --mem-limit-mib) MEM_LIMIT_MIB="${2:-95}"; shift 2 ;;
     --token)         GITHUB_TOKEN="${2:-}"; shift 2 ;;
+    --os-slim-only)  OS_SLIM_ONLY=1; FORCE_OS_SLIM=1; shift ;;
+    --os-slim)       FORCE_OS_SLIM=1; shift ;;
+    --skip-os-slim)  SKIP_OS_SLIM=1; shift ;;
     --skip-bbr)      SKIP_BBR=1; shift ;;
     --skip-firewall) SKIP_FIREWALL=1; shift ;;
     --uninstall)     UNINSTALL=1; shift ;;
     --purge)         PURGE=1; shift ;;
     -h|--help)
-      sed -n '3,19p' "$0" | sed 's/^# \?//'
+      sed -n '3,24p' "$0" | sed 's/^# \?//'
       exit 0
       ;;
     *) die "未知参数: $1（使用 --help 查看说明）" ;;
@@ -80,6 +91,132 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     warn "已保留数据目录 ${DATA_DIR}（如需彻底清理请附加 --purge）"
   fi
   ok "卸载完成"
+  exit 0
+fi
+
+setup_bbr_and_swap() {
+  if [[ "$SKIP_BBR" -eq 1 ]]; then
+    return 0
+  fi
+  if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+    cat >/etc/sysctl.d/99-aimili-bbr.conf <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+vm.swappiness = 20
+EOF
+    sysctl --system >/dev/null 2>&1 || true
+    ok "已启用 TCP BBR + fq 拥塞控制（vm.swappiness=20）"
+  fi
+
+  local mem_mb swap_mb
+  mem_mb="$(awk '/MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)"
+  swap_mb="$(awk '/SwapTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+  if [[ "$mem_mb" -le 768 && "$swap_mb" -lt 256 && ! -f /swapfile ]]; then
+    log "检测到小内存 VPS (${mem_mb} MiB)，创建 512 MiB Swap 安全兜底..."
+    if fallocate -l 512M /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=512 status=none; then
+      chmod 600 /swapfile
+      mkswap /swapfile >/dev/null
+      swapon /swapfile
+      grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+      ok "已启用 512 MiB Swap"
+    fi
+  fi
+
+  # 尝试启用内核 zswap 内存压缩池（零额外进程，显著降低小机真实磁盘换页）
+  if [[ -w /sys/module/zswap/parameters/enabled ]]; then
+    echo 1 >/sys/module/zswap/parameters/enabled 2>/dev/null || true
+    [[ -w /sys/module/zswap/parameters/max_pool_percent ]] && echo 20 >/sys/module/zswap/parameters/max_pool_percent 2>/dev/null || true
+    if [[ "$(cat /sys/module/zswap/parameters/enabled 2>/dev/null || echo N)" == "Y" ]]; then
+      ok "已启用内核 zswap 内存压缩（max_pool_percent=20）"
+    fi
+  fi
+}
+
+setup_os_slim() {
+  if [[ "$SKIP_OS_SLIM" -eq 1 ]]; then
+    return 0
+  fi
+  local mem_mb
+  mem_mb="$(awk '/MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)"
+  if [[ "$FORCE_OS_SLIM" -ne 1 && "$mem_mb" -gt 768 ]]; then
+    return 0
+  fi
+
+  local before_used before_avail
+  before_used="$(free -m | awk '/^Mem:/ {print $3}')"
+  before_avail="$(free -m | awk '/^Mem:/ {print $7}')"
+  log "开始执行 OS 层零成本瘦身（当前内存：已用 ${before_used} MiB / 可用 ${before_avail} MiB / 总计 ${mem_mb} MiB）..."
+
+  # 安全停用并屏蔽纯冗余后台服务（绝不触碰 ssh/networkd/resolved/timesyncd/ufw）
+  local slim_units=(
+    multipathd.service multipathd.socket
+    ModemManager.service
+    udisks2.service
+    unattended-upgrades.service
+    packagekit.service
+    fwupd.service fwupd-refresh.timer
+    snapd.service snapd.socket snapd.seeded.service
+    polkit.service
+    rsyslog.service syslog.socket
+    do-agent.service
+    apt-daily.timer apt-daily-upgrade.timer
+    motd-news.timer
+  )
+
+  local disabled_list=()
+  for unit in "${slim_units[@]}"; do
+    if systemctl list-unit-files "$unit" --no-legend 2>/dev/null | grep -q .; then
+      systemctl stop "$unit" >/dev/null 2>&1 || true
+      systemctl disable "$unit" >/dev/null 2>&1 || true
+      systemctl mask "$unit" >/dev/null 2>&1 || true
+      disabled_list+=("$unit")
+    fi
+  done
+
+  # 限制 systemd-journald 内存与磁盘占用，防止日志吃满小机内存与根分区
+  mkdir -p /etc/systemd/journald.conf.d
+  cat >/etc/systemd/journald.conf.d/99-aimili-slim.conf <<'EOF'
+[Journal]
+Storage=volatile
+RuntimeMaxUse=16M
+RuntimeMaxFileSize=4M
+EOF
+  systemctl restart systemd-journald >/dev/null 2>&1 || true
+  journalctl --vacuum-size=16M >/dev/null 2>&1 || true
+
+  # 持久化重启后继续生效的 zswap 启动项（通过 systemd tmpfiles 或 rc）
+  if [[ -w /sys/module/zswap/parameters/enabled ]]; then
+    cat >/etc/systemd/system/aimili-zswap.service <<'EOF'
+[Unit]
+Description=Enable Linux kernel zswap for low-memory VPS
+DefaultDependencies=no
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo 1 > /sys/module/zswap/parameters/enabled; echo 20 > /sys/module/zswap/parameters/max_pool_percent'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable aimili-zswap.service >/dev/null 2>&1 || true
+  fi
+
+  setup_bbr_and_swap
+  sleep 1
+
+  local after_used after_avail saved
+  after_used="$(free -m | awk '/^Mem:/ {print $3}')"
+  after_avail="$(free -m | awk '/^Mem:/ {print $7}')"
+  saved=$((before_used - after_used))
+  ok "OS 层零成本瘦身完成（已屏蔽 ${#disabled_list[@]} 项冗余单元）"
+  ok "内存对比：已用 ${before_used} MiB -> ${after_used} MiB（释放约 ${saved} MiB），可用 ${before_avail} MiB -> ${after_avail} MiB"
+}
+
+if [[ "$OS_SLIM_ONLY" -eq 1 ]]; then
+  setup_os_slim
   exit 0
 fi
 
@@ -131,34 +268,6 @@ detect_public_ip() {
   echo ""
 }
 
-setup_bbr_and_swap() {
-  if [[ "$SKIP_BBR" -eq 1 ]]; then
-    return 0
-  fi
-  if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
-    cat >/etc/sysctl.d/99-aimili-bbr.conf <<'EOF'
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-EOF
-    sysctl --system >/dev/null 2>&1 || true
-    ok "已启用 TCP BBR + fq 拥塞控制"
-  fi
-
-  local mem_mb swap_mb
-  mem_mb="$(awk '/MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)"
-  swap_mb="$(awk '/SwapTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
-  if [[ "$mem_mb" -le 768 && "$swap_mb" -lt 256 && ! -f /swapfile ]]; then
-    log "检测到小内存 VPS (${mem_mb} MiB)，创建 512 MiB Swap 安全兜底..."
-    if fallocate -l 512M /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=512 status=none; then
-      chmod 600 /swapfile
-      mkswap /swapfile >/dev/null
-      swapon /swapfile
-      grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
-      ok "已启用 512 MiB Swap"
-    fi
-  fi
-}
-
 setup_firewall() {
   if [[ "$SKIP_FIREWALL" -eq 1 ]]; then
     return 0
@@ -174,6 +283,10 @@ setup_firewall() {
 }
 
 ensure_deps
+# 先对小内存 VPS 做 OS 瘦身与 Swap 兜底，避免安装过程内存紧张
+setup_os_slim
+setup_bbr_and_swap
+
 ARCH="$(detect_arch)"
 ASSET_NAME="aimili-gateway-v2-linux-${ARCH}"
 log "目标仓库: ${REPO} | 架构: linux/${ARCH} | 版本: ${VERSION}"
@@ -184,33 +297,45 @@ if [[ "$VERSION" != "latest" ]]; then
 fi
 
 log "正在查询 GitHub Release 信息..."
-RELEASE_JSON="$(gh_curl "$API_URL" -H "Accept: application/vnd.github+json")" || die "查询 Release 失败（请确认仓库已发布 Release，私有仓库请设置 GITHUB_TOKEN）"
-
-TAG_NAME="$(printf '%s' "$RELEASE_JSON" | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
-[[ -n "$TAG_NAME" ]] || die "未能解析 Release 版本号"
-log "命中版本: ${TAG_NAME}"
-
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# 解析二进制与 SHA256SUMS 下载链接（兼容公开仓浏览器链接与私有仓 API 链接）
-extract_asset_url() {
-  local want="$1"
-  if [[ -n "$GITHUB_TOKEN" ]]; then
-    printf '%s' "$RELEASE_JSON" | awk -v name="\"name\": \"${want}\"" '
-      $0 ~ name { found=1 }
-      found && /"url":/ { gsub(/.*"url":[[:space:]]*"|".*/, ""); print; exit }
-    '
-  else
-    printf '%s' "$RELEASE_JSON" | awk -v name="\"name\": \"${want}\"" '
-      $0 ~ name { found=1 }
-      found && /"browser_download_url":/ { gsub(/.*"browser_download_url":[[:space:]]*"|".*/, ""); print; exit }
-    '
+gh_curl "$API_URL" -H "Accept: application/vnd.github+json" -o "${TMP_DIR}/release.json" \
+  || die "查询 Release 失败（请确认仓库已发布 Release，私有仓库请设置 GITHUB_TOKEN）"
+
+parse_release_field() {
+  local mode="$1" want="${2:-}"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$mode" "$want" "${TMP_DIR}/release.json" "${GITHUB_TOKEN:+1}" <<'PY'
+import json, sys
+mode, want, path, has_tok = sys.argv[1], sys.argv[2], sys.argv[3], bool(sys.argv[4])
+data = json.load(open(path, 'r', encoding='utf-8'))
+if mode == 'tag':
+    print(data.get('tag_name', ''))
+elif mode == 'asset':
+    for a in data.get('assets', []):
+        if a.get('name') == want:
+            print(a.get('url', '') if has_tok else a.get('browser_download_url', ''))
+            break
+PY
+    return 0
+  fi
+  if [[ "$mode" == "tag" ]]; then
+    grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' "${TMP_DIR}/release.json" | head -n1 | sed -E 's/.*"([^"]+)"$/\1/'
+  elif [[ "$mode" == "asset" && -z "$GITHUB_TOKEN" ]]; then
+    # 公开仓库标准 Release 资产直链（无 python3 时零依赖可靠兜底）
+    if grep -q "\"${want}\"" "${TMP_DIR}/release.json"; then
+      echo "https://github.com/${REPO}/releases/download/${TAG_NAME}/${want}"
+    fi
   fi
 }
 
-BIN_URL="$(extract_asset_url "$ASSET_NAME")"
-CKSUM_URL="$(extract_asset_url "SHA256SUMS")"
+TAG_NAME="$(parse_release_field tag)"
+[[ -n "$TAG_NAME" ]] || die "未能解析 Release 版本号"
+log "命中版本: ${TAG_NAME}"
+
+BIN_URL="$(parse_release_field asset "$ASSET_NAME")"
+CKSUM_URL="$(parse_release_field asset "SHA256SUMS")"
 [[ -n "$BIN_URL" ]] || die "Release ${TAG_NAME} 中未找到资产 ${ASSET_NAME}"
 
 DL_EXTRA=()
@@ -299,7 +424,6 @@ ReadWritePaths=${DATA_DIR} ${INSTALL_DIR}
 WantedBy=multi-user.target
 EOF
 
-setup_bbr_and_swap
 setup_firewall
 
 systemctl daemon-reload
