@@ -324,7 +324,7 @@ function cooldownRemaining(until?: string | null): string {
     <div class="overflow-x-auto">
       <table class="w-full min-w-[820px] border-collapse text-left text-xs">
         <thead>
-          <tr class="border-b border-[#00F0FF]/14 bg-[#040814]/60 text-[11px] font-medium text-[#8EA9C9]">
+          <tr class="border-b border-[#00F0FF]/14 bg-[#040814]/60 text-[11px] font-medium whitespace-nowrap text-[#8EA9C9]">
             <th class="w-12 px-4 py-2.5">收藏</th>
             <th class="px-3 py-2.5">地区与节点</th>
             <th class="px-3 py-2.5">线路属性</th>
@@ -393,9 +393,9 @@ function cooldownRemaining(until?: string | null): string {
               </div>
             </td>
 
-            <td class="px-3 py-2.5">
+            <td class="px-3 py-2.5 whitespace-nowrap">
               <span
-                class="inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium"
+                class="inline-flex items-center whitespace-nowrap rounded-md border px-2 py-0.5 text-[11px] font-medium"
                 :class="
                   node.ip_class === 'residential'
                     ? 'border-[#00FF9D]/35 bg-[#00FF9D]/12 text-[#00FF9D]'

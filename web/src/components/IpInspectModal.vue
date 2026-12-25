@@ -264,7 +264,8 @@ const localizedDivergenceNote = computed(() => {
   const note = report.value?.geo_divergence_note ?? ''
   if (!note) return ''
   let out = note
-  for (const [en, zh] of Object.entries(PLACE_CN)) {
+  const sortedEntries = Object.entries(PLACE_CN).sort((a, b) => b[0].length - a[0].length)
+  for (const [en, zh] of sortedEntries) {
     const re = new RegExp(`\\b${en.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi')
     out = out.replace(re, zh)
   }
