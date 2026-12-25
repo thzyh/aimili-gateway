@@ -19,12 +19,14 @@ const props = withDefaults(
     currentNodeId?: string
     desiredCountry?: string
     candidates: CandidateEntry[]
+    nodeUsage?: Record<string, { kind: 'active' | 'shared_standby' | 'dedicated_standby'; label: string }>
     speedtests?: Record<string, SpeedtestResult>
     testingNodeIds?: Record<string, boolean>
     isSpeedVisible?: (nodeId: string, rec?: SpeedtestResult) => boolean
     busy?: boolean
   }>(),
   {
+    nodeUsage: () => ({}),
     speedtests: () => ({}),
     testingNodeIds: () => ({}),
     isSpeedVisible: () => true,
@@ -217,9 +219,26 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
                 </span>
                 <span
                   v-if="node.node_id === currentNodeId"
-                  class="rounded border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-1.5 py-0.5 text-[10px] text-[#00F0FF]"
+                  class="rounded border border-[#00F0FF]/50 bg-[#00F0FF]/18 px-1.5 py-0.5 text-[10px] font-semibold text-[#00F0FF]"
                 >
                   当前使用
+                </span>
+                <span
+                  v-else-if="nodeUsage[node.node_id]"
+                  class="rounded border px-1.5 py-0.5 text-[10px] font-semibold"
+                  :class="
+                    nodeUsage[node.node_id].kind === 'active'
+                      ? 'border-[#00F0FF]/45 bg-[#00F0FF]/14 text-[#00F0FF]'
+                      : 'border-[#FFB84D]/45 bg-[#FFB84D]/14 text-[#FFB84D]'
+                  "
+                >
+                  {{ nodeUsage[node.node_id].label }}
+                </span>
+                <span
+                  v-if="node.recalled_home"
+                  class="rounded border border-[#00FF9D]/35 bg-[#00FF9D]/10 px-1.5 py-0.5 text-[10px] text-[#00FF9D]"
+                >
+                  48h稳态召回
                 </span>
                 <span
                   v-if="node.in_cooldown"

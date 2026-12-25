@@ -278,6 +278,7 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 	}
 
 	rawByID := make(map[string]CandidateEntry, len(rows)+64)
+	inLiveCSV := make(map[string]bool, len(rows))
 	seenIPSet := make(map[string]bool, len(rows)+64)
 	var ips []string
 	addIP := func(ip string) {
@@ -291,6 +292,8 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 		seenAt := now
 		if usingCachedCatalog {
 			seenAt = now.Add(-5 * time.Minute)
+		} else {
+			inLiveCSV[row.NodeID] = true
 		}
 		rawByID[row.NodeID] = CandidateEntry{
 			NodeID:         row.NodeID,
@@ -406,6 +409,9 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 			}
 			if entry.IPClass == IPClassUnknown && h.IsHome {
 				entry.IPClass = IPClassResidential
+			}
+			if !inLiveCSV[id] && IsEligible48hHomeRecall(h, now) {
+				entry.RecalledHome = true
 			}
 		}
 		if cd, ok := m.cooldowns[id]; ok && cd.CooldownUntil.After(now) {

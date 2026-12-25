@@ -65,6 +65,29 @@ const sharedStandbys = computed(() => state.overview?.router?.shared_standbys ??
 const maxSessionAgeMin = computed(() => state.overview?.router?.max_session_age_min ?? 45)
 const swapModalSlot = computed(() => slots.value.find((s) => s.slot_id === swapModalSlotId.value) ?? null)
 
+const nodeUsageMap = computed<
+  Record<string, { kind: 'active' | 'shared_standby' | 'dedicated_standby'; label: string }>
+>(() => {
+  const map: Record<string, { kind: 'active' | 'shared_standby' | 'dedicated_standby'; label: string }> = {}
+  for (const sl of slots.value) {
+    if (sl.active?.node_id) {
+      map[sl.active.node_id] = { kind: 'active', label: slotDisplayLabel(sl.slot_id) }
+    }
+    if (sl.dedicated_standby?.node_id && !map[sl.dedicated_standby.node_id]) {
+      map[sl.dedicated_standby.node_id] = {
+        kind: 'dedicated_standby',
+        label: `${slotDisplayLabel(sl.slot_id)}热备`,
+      }
+    }
+  }
+  sharedStandbys.value.forEach((st, idx) => {
+    if (st.node_id && !map[st.node_id]) {
+      map[st.node_id] = { kind: 'shared_standby', label: `热备 ${idx + 1}` }
+    }
+  })
+  return map
+})
+
 const availableCountryCodes = computed(() => {
   const set = new Set<string>()
   for (const st of state.countries) {
@@ -593,6 +616,7 @@ async function handleCandidateSpeedtest(nodeId: string) {
         :candidates="state.candidates"
         :country-stats="state.countries"
         :slot-ids="slotIds.length ? slotIds : ['slot-1', 'slot-2', 'slot-3', 'slot-4']"
+        :node-usage="nodeUsageMap"
         :favorites-count="state.favorites.length"
         :refreshing="state.refreshingPool"
         :speedtests="state.candidateSpeedtests"
@@ -628,6 +652,7 @@ async function handleCandidateSpeedtest(nodeId: string) {
       :current-node-id="replaceModal.currentNodeId"
       :desired-country="replaceModal.desiredCountry"
       :candidates="state.candidates"
+      :node-usage="nodeUsageMap"
       :speedtests="state.candidateSpeedtests"
       :testing-node-ids="testingCandidateIds"
       :is-speed-visible="(nid: string, rec?: SpeedtestResult) => isSpeedtestVisible('candidate', nid, rec)"

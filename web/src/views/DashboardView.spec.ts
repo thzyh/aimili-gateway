@@ -117,7 +117,7 @@ const mockOverview: OverviewPayload = {
 
 const mockCandidates: CandidateEntry[] = [
   {
-    node_id: '126.34.160.86',
+    node_id: 'n1',
     host_name: 'home-jp-1',
     ip: '126.34.160.86',
     country: 'JP',
@@ -132,6 +132,24 @@ const mockCandidates: CandidateEntry[] = [
     quality_score: 94,
     recent_checks: 5,
     recent_ok: 5,
+    last_two_ok: true,
+    in_cooldown: false,
+    last_seen_at: '2026-12-24T06:10:00Z',
+  },
+  {
+    node_id: 'sb1',
+    host_name: 'home-hk',
+    ip: '58.152.117.236',
+    country: 'HK',
+    isp: 'HKT',
+    ip_class: 'residential',
+    se_port: 1852,
+    l1_rtt_ms: 36,
+    l2_verified: true,
+    favorite: false,
+    quality_score: 88,
+    recent_checks: 3,
+    recent_ok: 3,
     last_two_ok: true,
     in_cooldown: false,
     last_seen_at: '2026-12-24T06:10:00Z',
@@ -226,6 +244,11 @@ describe('Aimili 网关中文控制台验收测试', () => {
     expect(text).toContain('极速')
     expect(text).toContain('进程')
     expect(text).toContain('热备 1')
+    expect(text).toContain('48h稳态召回')
+    const tableHtml = wrapper.find('table').text()
+    expect(tableHtml).toContain('出口 1')
+    expect(tableHtml).toContain('热备 1')
+    expect(tableHtml).toContain('48h稳态召回')
     expect(text).not.toContain('网关进程内存 (RSS)')
     expect(text).not.toContain('本机真实链路与瓶颈诊断')
     expect(text).not.toContain('运行监控')

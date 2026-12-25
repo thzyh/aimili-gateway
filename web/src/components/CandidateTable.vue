@@ -13,17 +13,24 @@ import {
   type SpeedtestResult,
 } from '../api/v2'
 
+export interface NodeUsageBadge {
+  kind: 'active' | 'shared_standby' | 'dedicated_standby'
+  label: string
+}
+
 const props = withDefaults(
   defineProps<{
     candidates: CandidateEntry[]
     countryStats: CountryAvailability[]
     slotIds: string[]
+    nodeUsage?: Record<string, NodeUsageBadge>
     favoritesCount?: number
     refreshing?: boolean
     speedtests?: Record<string, SpeedtestResult>
     isSpeedVisible?: (nodeId: string, rec?: SpeedtestResult) => boolean
   }>(),
   {
+    nodeUsage: () => ({}),
     favoritesCount: 0,
     refreshing: false,
     speedtests: () => ({}),
@@ -354,7 +361,19 @@ function cooldownRemaining(until?: string | null): string {
                 <span class="font-medium text-[#EAF6FF]">{{ countryLabel(node.country) }}</span>
                 <span class="tabular-nums text-[#8EA9C9]">{{ node.ip }}</span>
                 <span
+                  v-if="nodeUsage[node.node_id]"
+                  class="rounded border px-1.5 py-0.5 text-[10px] font-semibold"
+                  :class="
+                    nodeUsage[node.node_id].kind === 'active'
+                      ? 'border-[#00F0FF]/55 bg-[#00F0FF]/18 text-[#00F0FF]'
+                      : 'border-[#FFB84D]/50 bg-[#FFB84D]/16 text-[#FFB84D]'
+                  "
+                >
+                  {{ nodeUsage[node.node_id].label }}
+                </span>
+                <span
                   v-if="node.recalled_home"
+                  title="近 48 小时连续验证稳定的住宅节点，当前暂未出现在官方实时列表，已自动召回保留"
                   class="rounded border border-[#00FF9D]/35 bg-[#00FF9D]/10 px-1.5 py-0.5 text-[10px] text-[#00FF9D]"
                 >
                   48h稳态召回
