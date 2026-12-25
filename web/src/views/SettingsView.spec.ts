@@ -33,12 +33,12 @@ const mockState = reactive({
     inbound_by_slot: {},
     candidate_stats: { total: 72, residential: 60, favorites: 0, verified_l2: 8 },
     has_acme: true,
-    domain: 'xjp.zyhzyh.ccwu.cc',
+    domain: 'gw.example.com',
     timestamp: '2026-12-25T01:00:00Z',
   },
   subInfo: {
-    public_host: '206.189.147.96',
-    domain: 'xjp.zyhzyh.ccwu.cc',
+    public_host: '203.0.113.10',
+    domain: 'gw.example.com',
     has_acme: true,
     cf_enabled: false,
     cf_domain: '',
@@ -236,15 +236,15 @@ describe('SettingsView Cloudflare Preferred IP Picker', () => {
     expect((ipInput.element as HTMLInputElement).value).toBe('cf.090227.xyz')
 
     // 模拟 3 秒后 SSE 推送新 overview 快照，确认未保存的输入不会被重置清空
-    const domainInput = wrapper.find('input[placeholder*="cdn.zyhzyh.ccwu.cc"]')
-    await domainInput.setValue('fast.zyhzyh.ccwu.cc')
+    const domainInput = wrapper.find('input[placeholder*="cdn.example.com"]')
+    await domainInput.setValue('cdn.example.com')
     mockState.overview = {
       ...mockState.overview,
       timestamp: '2026-12-25T01:00:03Z',
     }
     await nextTick()
     expect((ipInput.element as HTMLInputElement).value).toBe('cf.090227.xyz')
-    expect((domainInput.element as HTMLInputElement).value).toBe('fast.zyhzyh.ccwu.cc')
+    expect((domainInput.element as HTMLInputElement).value).toBe('cdn.example.com')
 
     // 展开「IP 情报 API Key 配置」，测试草稿 Key 有效性与多 Key 添加
     const ipKeyToggle = wrapper.findAll('button').find((b) => b.text().includes('IP 情报 API Key 配置'))

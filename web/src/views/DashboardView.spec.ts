@@ -111,7 +111,7 @@ const mockOverview: OverviewPayload = {
     },
   },
   has_acme: true,
-  domain: 'xjp.zyhzyh.ccwu.cc',
+  domain: 'gw.example.com',
   timestamp: '2026-12-24T06:10:00Z',
 }
 
@@ -176,12 +176,12 @@ const mockCandidates: CandidateEntry[] = [
 
 const mockSub: SubscriptionInfo = {
   public_host: '203.0.113.10',
-  domain: 'xjp.zyhzyh.ccwu.cc',
+  domain: 'gw.example.com',
   has_acme: true,
   urls: {
-    v2ray: 'https://xjp.zyhzyh.ccwu.cc/sub/testtoken?format=v2ray',
-    clash: 'https://xjp.zyhzyh.ccwu.cc/sub/testtoken?format=clash',
-    shadowrocket: 'https://xjp.zyhzyh.ccwu.cc/sub/testtoken?format=shadowrocket',
+    v2ray: 'https://gw.example.com/sub/testtoken?format=v2ray',
+    clash: 'https://gw.example.com/sub/testtoken?format=clash',
+    shadowrocket: 'https://gw.example.com/sub/testtoken?format=shadowrocket',
   },
   node_count: 4,
 }

@@ -15,18 +15,11 @@ var files embed.FS
 
 var distribution = mustDistribution()
 
-type Options struct {
-	ExternalRoot string
-	APIVersion   string
-	resolvePath  func(string) (string, error)
-}
+type Options struct{}
 
-func Handler(options Options) http.Handler {
+func Handler(_ Options) http.Handler {
 	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		activeDistribution := distribution
-		if external, _, err := openCurrentWithResolver(options.ExternalRoot, options.APIVersion, options.resolvePath); err == nil {
-			activeDistribution = external
-		}
 		fileServer := http.FileServer(http.FS(activeDistribution))
 		if request.Method != http.MethodGet && request.Method != http.MethodHead {
 			response.WriteHeader(http.StatusMethodNotAllowed)

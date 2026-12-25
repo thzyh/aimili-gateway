@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build & test frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run test
+          npm run build
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test & build Go binary
+        run: |
+          go test -tags with_quic,with_utls ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -tags with_quic,with_utls -trimpath \
+            -o /tmp/aimili-gateway-v2 ./cmd/aimili-gateway-v2
+          /tmp/aimili-gateway-v2 --version
+
+      - name: Check install script syntax
+        run: bash -n deploy/vps/install.sh

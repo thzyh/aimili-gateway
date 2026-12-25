@@ -12,7 +12,7 @@ func TestHumanizeTunnelError(t *testing.T) {
 		want string
 	}{
 		{
-			raw:  "softether: port 1588: softether: hello: read tcp 206.189.147.96:34274->222.9.70.155:1588: i/o timeout; openvpn: read tcp 206.189.147.96:59228->222.9.70.155:1588: i/o timeout",
+			raw:  "softether: port 1588: softether: hello: read tcp 203.0.113.10:34274->198.51.100.20:1588: i/o timeout; openvpn: read tcp 203.0.113.10:59228->198.51.100.20:1588: i/o timeout",
 			want: "SoftEther 协议握手响应超时",
 		},
 		{

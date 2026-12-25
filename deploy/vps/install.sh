@@ -1,179 +1,334 @@
 #!/usr/bin/env bash
-set -Eeuo pipefail
-umask 077
+set -euo pipefail
 
-readonly release_tag='project-v0.2.57-vps'
-readonly release_base="https://github.com/thzyh/aimili-gateway/releases/download/${release_tag}"
-readonly xui_asset_tag='v0.2.5-vps'
-readonly xui_release_base="https://github.com/thzyh/aimili-gateway/releases/download/${xui_asset_tag}"
-readonly public_key_url='https://raw.githubusercontent.com/thzyh/aimili-gateway/main/deploy/vps/release-public.pem'
-readonly public_key_sha='a67f4f24fb69d0112a3855ac40649d0f80064df98d264a04fd722f46d2cacfbd'
-readonly cache="/var/cache/aimili-gateway/${release_tag}"
+# Aimili Gateway 一键安装 / 升级 / 卸载脚本（纯 Go 单二进制，零 root 运行）
+# 支持：Ubuntu 20.04+/Debian 11+ (linux/amd64, linux/arm64)
+# 用法：
+#   curl -fsSL https://raw.githubusercontent.com/thzyh/aimili-gateway/main/deploy/vps/install.sh | sudo bash
+# 可选参数：
+#   --domain <DOMAIN>          直连 HTTPS / ACME 域名（留空则使用自签证书 + 公网 IP）
+#   --public-host <IP_OR_HOST> 订阅回退公网 IP / 主机名（默认自动探测公网 IPv4）
+#   --version <TAG>            指定版本标签（默认拉取最新 Release，如 v2.6.0）
+#   --repo <OWNER/REPO>        自定义 GitHub 仓库（默认 thzyh/aimili-gateway）
+#   --mem-limit-mib <N>        Go 运行时内存软上限 MiB（默认 95，适合 512 MiB VPS）
+#   --token <PAT>              可选 GitHub Token（私有仓库或避开 API 限流时使用）
+#   --skip-bbr                 跳过 BBR 与小机 Swap 优化
+#   --skip-firewall            跳过 UFW 防火墙放行配置
+#   --uninstall                卸载服务与程序文件（默认保留 /var/lib/aimili-gateway 数据目录）
+#   --purge                    配合 --uninstall 一并删除数据目录与系统用户
 
-if (( EUID != 0 )); then
-    printf '请以 root 运行，例如：curl -fsSL https://raw.githubusercontent.com/thzyh/aimili-gateway/main/deploy/vps/install.sh | sudo bash\n' >&2
-    exit 1
-fi
-for command in curl openssl python3 sha256sum tar; do
-    command -v "$command" >/dev/null 2>&1 || { printf '缺少安装引导依赖：%s\n' "$command" >&2; exit 2; }
+REPO="${AIMILI_REPO:-thzyh/aimili-gateway}"
+VERSION="${AIMILI_VERSION:-latest}"
+DOMAIN="${AIMILI_DOMAIN:-}"
+PUBLIC_HOST="${AIMILI_PUBLIC_HOST:-}"
+MEM_LIMIT_MIB="${AIMILI_MEM_LIMIT_MIB:-95}"
+GITHUB_TOKEN="${GITHUB_TOKEN:-}"
+SKIP_BBR=0
+SKIP_FIREWALL=0
+UNINSTALL=0
+PURGE=0
+
+APP_USER="aimili"
+APP_GROUP="aimili"
+INSTALL_DIR="/opt/aimili-gateway/bin"
+BIN_PATH="${INSTALL_DIR}/aimili-gateway-v2"
+DATA_DIR="/var/lib/aimili-gateway"
+ENV_FILE="/etc/default/aimili-gateway-v2"
+SERVICE_FILE="/etc/systemd/system/aimili-gateway-v2.service"
+SERVICE_NAME="aimili-gateway-v2.service"
+
+log()  { printf '\033[1;36m[Aimili]\033[0m %s\n' "$*"; }
+ok()   { printf '\033[1;32m[ OK ]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$*"; }
+die()  { printf '\033[1;31m[ERR ]\033[0m %s\n' "$*" >&2; exit 1; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --domain)        DOMAIN="${2:-}"; shift 2 ;;
+    --public-host)   PUBLIC_HOST="${2:-}"; shift 2 ;;
+    --version)       VERSION="${2:-latest}"; shift 2 ;;
+    --repo)          REPO="${2:-$REPO}"; shift 2 ;;
+    --mem-limit-mib) MEM_LIMIT_MIB="${2:-95}"; shift 2 ;;
+    --token)         GITHUB_TOKEN="${2:-}"; shift 2 ;;
+    --skip-bbr)      SKIP_BBR=1; shift ;;
+    --skip-firewall) SKIP_FIREWALL=1; shift ;;
+    --uninstall)     UNINSTALL=1; shift ;;
+    --purge)         PURGE=1; shift ;;
+    -h|--help)
+      sed -n '3,19p' "$0" | sed 's/^# \?//'
+      exit 0
+      ;;
+    *) die "未知参数: $1（使用 --help 查看说明）" ;;
+  esac
 done
-install -d -m 0700 "$cache"
 
-download() {
-    local url="$1" target="$2"
-    if [[ ! -s "$target" ]]; then
-        curl -fL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 900 -o "$target.part" "$url"
-        mv -f -- "$target.part" "$target"
-    fi
+[[ "$(id -u)" -eq 0 ]] || die "请使用 root 或 sudo 运行此脚本"
+[[ "$(uname -s)" == "Linux" ]] || die "仅支持 Linux 系统"
+command -v systemctl >/dev/null 2>&1 || die "需要 systemd 环境"
+
+if [[ "$UNINSTALL" -eq 1 ]]; then
+  log "正在停止并卸载 ${SERVICE_NAME}..."
+  systemctl disable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
+  rm -f "${SERVICE_FILE}" "${ENV_FILE}"
+  systemctl daemon-reload
+  rm -rf "/opt/aimili-gateway"
+  if [[ "$PURGE" -eq 1 ]]; then
+    warn "已指定 --purge，正在删除数据目录 ${DATA_DIR} 与用户 ${APP_USER}"
+    rm -rf "${DATA_DIR}"
+    id -u "${APP_USER}" >/dev/null 2>&1 && userdel "${APP_USER}" >/dev/null 2>&1 || true
+  else
+    warn "已保留数据目录 ${DATA_DIR}（如需彻底清理请附加 --purge）"
+  fi
+  ok "卸载完成"
+  exit 0
+fi
+
+detect_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64)  echo "amd64" ;;
+    aarch64|arm64) echo "arm64" ;;
+    *) die "不支持的 CPU 架构: $(uname -m)" ;;
+  esac
 }
 
-configure_bbr() {
-    # 此步骤属于当前引导入口，不依赖签名包中安装器的版本。
-    python3 - <<'AIMILI_BBR'
-import os
-from pathlib import Path
-import subprocess
-import tempfile
-
-ETC = Path('/etc')
-KEY = 'net.ipv4.tcp_congestion_control'
-
-
-def command(args):
-    result = subprocess.run(args, capture_output=True, text=True, timeout=15)
-    if result.returncode:
-        reason = (result.stderr or result.stdout).strip()[-600:]
-        raise RuntimeError(f"{' '.join(args)}：{reason or '退出码 '+str(result.returncode)}")
-    return result.stdout.strip()
-
-
-def atomic_write(path, body):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
-    try:
-        with os.fdopen(fd, 'wb') as stream:
-            stream.write(body)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(name, 0o644)
-        os.replace(name, path)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
-
-
-def enable_bbr():
-    print('正在检查并默认开启、持久化 BBR（供 3x-ui/Xray 的新 TCP 连接使用）……', flush=True)
-    previous = None
-    runtime_attempted = False
-    changed = []
-    try:
-        if 'bbr' not in command(['sysctl', '-n', 'net.ipv4.tcp_available_congestion_control']).split():
-            command(['modprobe', 'tcp_bbr'])
-        if 'bbr' not in command(['sysctl', '-n', 'net.ipv4.tcp_available_congestion_control']).split():
-            raise RuntimeError('当前内核加载 tcp_bbr 后仍未提供 BBR')
-        previous = command(['sysctl', '-n', KEY])
-        configs = {
-            ETC / 'modules-load.d/aimili-bbr.conf': b'tcp_bbr\n',
-            ETC / 'sysctl.d/zz-aimili-bbr.conf': b'# Aimili Gateway: default for new TCP connections\nnet.ipv4.tcp_congestion_control = bbr\n',
-        }
-        originals = {path: path.read_bytes() if path.exists() else None for path in configs}
-        runtime_attempted = True
-        command(['sysctl', '-w', KEY + '=bbr'])
-        if command(['sysctl', '-n', KEY]) != 'bbr':
-            raise RuntimeError('内核回读不是 bbr，拒绝报告启用成功')
-        for path, body in configs.items():
-            atomic_write(path, body)
-            changed.append(path)
-        print('已开启并持久化 BBR；新连接立即使用，旧连接保持原算法，无需重启代理。', flush=True)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-        rollback_errors = []
-        for path in reversed(changed):
-            try:
-                if originals[path] is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    atomic_write(path, originals[path])
-            except OSError as rollback_error:
-                rollback_errors.append(str(rollback_error))
-        if runtime_attempted and previous:
-            try:
-                command(['sysctl', '-w', KEY + '=' + previous])
-            except (OSError, RuntimeError, subprocess.TimeoutExpired) as rollback_error:
-                rollback_errors.append(str(rollback_error))
-        print(f'警告：BBR 未完成开启和持久化：{error}。继续安装，不把此项报告为成功。', flush=True)
-        if rollback_errors:
-            print('BBR 恢复未完全成功，请核对 sysctl 与受管配置：' + '；'.join(rollback_errors), flush=True)
-        print('处理路径：缺少命令时安装 Ubuntu 官方 procps/kmod；缺少 tcp_bbr 时检查当前内核对应的 '
-              'linux-modules-extra-$(uname -r)。受限容器须由宿主开启；无 BBR 的内核须经管理员确认后升级支持 BBR 的内核。'
-              '处理完成后按 docs/commands.md 的 BBR 章节重试，勿为此盲目重跑整套安装。', flush=True)
-        return False
-    return True
-
-
-if __name__ == '__main__':
-    enable_bbr()
-AIMILI_BBR
+ensure_deps() {
+  local missing=()
+  for cmd in curl sha256sum; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    log "安装基础工具: ${missing[*]}"
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update -qq && apt-get install -y -qq curl ca-certificates coreutils
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y -q curl ca-certificates coreutils
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y -q curl ca-certificates coreutils
+    else
+      die "缺少依赖 ${missing[*]}，请先手动安装"
+    fi
+  fi
 }
 
-printf '正在下载并验证 Aimili Gateway 发布清单……\n'
-download "$public_key_url" "$cache/release-public.pem"
-[[ "$(sha256sum "$cache/release-public.pem" | cut -d' ' -f1)" == "$public_key_sha" ]] || { printf '发布公钥摘要不匹配。\n' >&2; exit 3; }
-curl -fL --retry 3 --connect-timeout 10 --max-time 60 -o "$cache/manifest.json.part" "$release_base/manifest.json"
-curl -fL --retry 3 --connect-timeout 10 --max-time 60 -o "$cache/manifest.sig.part" "$release_base/manifest.sig"
-mv -f -- "$cache/manifest.json.part" "$cache/manifest.json"
-mv -f -- "$cache/manifest.sig.part" "$cache/manifest.sig"
-openssl pkeyutl -verify -rawin -pubin -inkey "$cache/release-public.pem" -sigfile "$cache/manifest.sig" -in "$cache/manifest.json" >/dev/null || { printf '发布清单签名无效。\n' >&2; exit 3; }
+gh_curl() {
+  local url="$1"; shift
+  local headers=(-H "User-Agent: aimili-gateway-installer")
+  if [[ -n "$GITHUB_TOKEN" ]]; then
+    headers+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+  fi
+  curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 "${headers[@]}" "$@" "$url"
+}
 
-mapfile -t assets < <(python3 - "$cache/manifest.json" "$release_tag" <<'PY'
-import json,re,sys
-d=json.load(open(sys.argv[1],encoding='utf-8'))
-if d.get('schemaVersion')!=1 or d.get('releaseTag',d.get('release'))!=sys.argv[2] or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+-vps',d.get('release','')):raise SystemExit('invalid release manifest')
-for key in ('package','xui'):
- a=d['assets'][key];name=a['name'];digest=a['sha256']
- if not re.fullmatch(r'[A-Za-z0-9._-]{1,100}',name) or not re.fullmatch(r'[0-9a-f]{64}',digest):raise SystemExit('invalid release asset')
- print(name+' '+digest)
-PY
-)
-[[ ${#assets[@]} -eq 2 ]] || { printf '发布清单缺少资产。\n' >&2; exit 3; }
-for asset in "${assets[@]}"; do
-    read -r name digest <<< "$asset"
-    target="$cache/$name"
-    if [[ ! -s "$target" || "$(sha256sum "$target" | cut -d' ' -f1)" != "$digest" ]]; then
-        rm -f -- "$target"
-        asset_url="$release_base/$name"
-        if [[ "$name" == 'x-ui-custom-linux-amd64' ]]; then
-            asset_url="$xui_release_base/$name"
-            previous="/var/cache/aimili-gateway/${xui_asset_tag}/$name"
-            if [[ "$previous" != "$target" && -s "$previous" && "$(sha256sum "$previous" | cut -d' ' -f1)" == "$digest" ]]; then
-                cp -- "$previous" "$target"
-            fi
-        fi
-        if [[ ! -s "$target" ]]; then
-            printf '正在下载 %s……\n' "$name"
-            download "$asset_url" "$target"
-        fi
+detect_public_ip() {
+  local ip=""
+  for svc in "https://api.ipify.org" "https://ipv4.icanhazip.com" "https://ifconfig.me/ip"; do
+    ip="$(curl -fsS --connect-timeout 5 "$svc" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      echo "$ip"
+      return 0
     fi
-    [[ "$(sha256sum "$target" | cut -d' ' -f1)" == "$digest" ]] || { printf '发布资产摘要不匹配：%s\n' "$name" >&2; exit 3; }
-done
+  done
+  echo ""
+}
 
-read -r package_name package_digest <<< "${assets[0]}"
-read -r xui_name _ <<< "${assets[1]}"
-if [[ ! -s "$cache/bundle/deploy/vps/installer.py" || "$(cat "$cache/bundle-digest" 2>/dev/null || true)" != "$package_digest" ]]; then
-    rm -rf -- "$cache/bundle"
-    install -d -m 0700 "$cache/bundle"
-    tar -xzf "$cache/$package_name" -C "$cache/bundle"
-    printf '%s\n' "$package_digest" > "$cache/bundle-digest"
+setup_bbr_and_swap() {
+  if [[ "$SKIP_BBR" -eq 1 ]]; then
+    return 0
+  fi
+  if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+    cat >/etc/sysctl.d/99-aimili-bbr.conf <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+    sysctl --system >/dev/null 2>&1 || true
+    ok "已启用 TCP BBR + fq 拥塞控制"
+  fi
+
+  local mem_mb swap_mb
+  mem_mb="$(awk '/MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)"
+  swap_mb="$(awk '/SwapTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+  if [[ "$mem_mb" -le 768 && "$swap_mb" -lt 256 && ! -f /swapfile ]]; then
+    log "检测到小内存 VPS (${mem_mb} MiB)，创建 512 MiB Swap 安全兜底..."
+    if fallocate -l 512M /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=512 status=none; then
+      chmod 600 /swapfile
+      mkswap /swapfile >/dev/null
+      swapon /swapfile
+      grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+      ok "已启用 512 MiB Swap"
+    fi
+  fi
+}
+
+setup_firewall() {
+  if [[ "$SKIP_FIREWALL" -eq 1 ]]; then
+    return 0
+  fi
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    log "检测到 UFW 已启用，放行 80/tcp、443/tcp 与 24001:24008/tcp+udp..."
+    ufw allow 80/tcp >/dev/null 2>&1 || true
+    ufw allow 443/tcp >/dev/null 2>&1 || true
+    ufw allow 24001:24008/tcp >/dev/null 2>&1 || true
+    ufw allow 24001:24008/udp >/dev/null 2>&1 || true
+    ok "UFW 端口规则已放行"
+  fi
+}
+
+ensure_deps
+ARCH="$(detect_arch)"
+ASSET_NAME="aimili-gateway-v2-linux-${ARCH}"
+log "目标仓库: ${REPO} | 架构: linux/${ARCH} | 版本: ${VERSION}"
+
+API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+if [[ "$VERSION" != "latest" ]]; then
+  API_URL="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
 fi
-# BBR_BOOTSTRAP_BEGIN
-configure_network=1
-for argument in "$@"; do
-    case "$argument" in
-        --status|--help|-h) configure_network=0 ;;
-    esac
+
+log "正在查询 GitHub Release 信息..."
+RELEASE_JSON="$(gh_curl "$API_URL" -H "Accept: application/vnd.github+json")" || die "查询 Release 失败（请确认仓库已发布 Release，私有仓库请设置 GITHUB_TOKEN）"
+
+TAG_NAME="$(printf '%s' "$RELEASE_JSON" | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
+[[ -n "$TAG_NAME" ]] || die "未能解析 Release 版本号"
+log "命中版本: ${TAG_NAME}"
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# 解析二进制与 SHA256SUMS 下载链接（兼容公开仓浏览器链接与私有仓 API 链接）
+extract_asset_url() {
+  local want="$1"
+  if [[ -n "$GITHUB_TOKEN" ]]; then
+    printf '%s' "$RELEASE_JSON" | awk -v name="\"name\": \"${want}\"" '
+      $0 ~ name { found=1 }
+      found && /"url":/ { gsub(/.*"url":[[:space:]]*"|".*/, ""); print; exit }
+    '
+  else
+    printf '%s' "$RELEASE_JSON" | awk -v name="\"name\": \"${want}\"" '
+      $0 ~ name { found=1 }
+      found && /"browser_download_url":/ { gsub(/.*"browser_download_url":[[:space:]]*"|".*/, ""); print; exit }
+    '
+  fi
+}
+
+BIN_URL="$(extract_asset_url "$ASSET_NAME")"
+CKSUM_URL="$(extract_asset_url "SHA256SUMS")"
+[[ -n "$BIN_URL" ]] || die "Release ${TAG_NAME} 中未找到资产 ${ASSET_NAME}"
+
+DL_EXTRA=()
+[[ -n "$GITHUB_TOKEN" ]] && DL_EXTRA=(-H "Accept: application/octet-stream")
+
+log "正在下载 ${ASSET_NAME}..."
+gh_curl "$BIN_URL" "${DL_EXTRA[@]}" -o "${TMP_DIR}/${ASSET_NAME}"
+
+if [[ -n "$CKSUM_URL" ]]; then
+  log "正在下载并校验 SHA256SUMS..."
+  gh_curl "$CKSUM_URL" "${DL_EXTRA[@]}" -o "${TMP_DIR}/SHA256SUMS"
+  EXPECTED_SHA="$(awk -v f="$ASSET_NAME" '{gsub(/^\*/, "", $2); if ($2 == f) {print $1; exit}}' "${TMP_DIR}/SHA256SUMS")"
+  [[ -n "$EXPECTED_SHA" ]] || die "SHA256SUMS 中未找到 ${ASSET_NAME} 的校验值"
+  ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET_NAME}" | awk '{print $1}')"
+  [[ "${ACTUAL_SHA,,}" == "${EXPECTED_SHA,,}" ]] || die "SHA256 校验失败！预期=${EXPECTED_SHA} 实际=${ACTUAL_SHA}"
+  ok "SHA256 校验通过 (${ACTUAL_SHA:0:12}...)"
+else
+  warn "当前 Release 未提供 SHA256SUMS，跳过哈希校验"
+fi
+
+chmod 755 "${TMP_DIR}/${ASSET_NAME}"
+"${TMP_DIR}/${ASSET_NAME}" --version || die "二进制冒烟自检失败"
+
+# 若未传入域名/公网主机且此前已安装过，复用原环境文件
+if [[ -f "$ENV_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$ENV_FILE" || true
+fi
+if [[ -z "$PUBLIC_HOST" ]]; then
+  PUBLIC_HOST="$(detect_public_ip)"
+fi
+
+# 创建零 root 系统用户与目录（/opt/aimili-gateway/bin 属主 aimili 保证面板在线更新可写）
+if ! id -u "${APP_USER}" >/dev/null 2>&1; then
+  useradd --system --no-create-home --shell /usr/sbin/nologin "${APP_USER}"
+fi
+mkdir -p "${INSTALL_DIR}" "${DATA_DIR}"
+chown -R "${APP_USER}:${APP_GROUP}" "/opt/aimili-gateway" "${DATA_DIR}"
+chmod 755 "${INSTALL_DIR}"
+chmod 700 "${DATA_DIR}"
+
+# 原子安装二进制
+install -m 755 -o "${APP_USER}" -g "${APP_GROUP}" "${TMP_DIR}/${ASSET_NAME}" "${BIN_PATH}.new"
+mv -f "${BIN_PATH}.new" "${BIN_PATH}"
+
+# 写入环境配置
+cat >"${ENV_FILE}" <<EOF
+AIMILI_DOMAIN=${DOMAIN}
+AIMILI_PUBLIC_HOST=${PUBLIC_HOST}
+EOF
+chmod 644 "${ENV_FILE}"
+
+# 写入零 root 加固 systemd 单元
+cat >"${SERVICE_FILE}" <<EOF
+[Unit]
+Description=Aimili Gateway v2 (Pure-Go Single-Binary Residential VPN Gateway)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${APP_USER}
+Group=${APP_GROUP}
+ExecStart=${BIN_PATH} \\
+  --data-dir=${DATA_DIR} \\
+  --https-addr=:443 \\
+  --http-addr=:80 \\
+  --domain=\${AIMILI_DOMAIN} \\
+  --public-host=\${AIMILI_PUBLIC_HOST} \\
+  --mem-limit-mib=${MEM_LIMIT_MIB}
+EnvironmentFile=-${ENV_FILE}
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+# 零 root 安全加固（仅授予绑定 80/443 的最小能力）
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=${DATA_DIR} ${INSTALL_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+setup_bbr_and_swap
+setup_firewall
+
+systemctl daemon-reload
+systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1
+systemctl restart "${SERVICE_NAME}"
+
+# 健康探活
+log "等待网关启动并核查健康接口..."
+HEALTH_OK=0
+for _ in $(seq 1 15); do
+  if curl -skf --max-time 2 https://127.0.0.1/healthz >/dev/null 2>&1; then
+    HEALTH_OK=1
+    break
+  fi
+  sleep 1
 done
-if (( configure_network )); then
-    configure_bbr
+[[ "$HEALTH_OK" -eq 1 ]] || {
+  journalctl -u "${SERVICE_NAME}" -n 25 --no-pager >&2 || true
+  die "网关启动探活失败，请查看以上日志"
+}
+
+ACCESS_HOST="${DOMAIN:-${PUBLIC_HOST:-你的VPS公网IP}}"
+echo ""
+ok "=========================================================="
+ok "Aimili Gateway (${TAG_NAME}) 安装与启动成功！"
+ok "控制台地址 : https://${ACCESS_HOST}"
+ok "系统服务   : systemctl status ${SERVICE_NAME}"
+if [[ -f "${DATA_DIR}/initial-admin.txt" ]]; then
+  ok "初始凭据   : ${DATA_DIR}/initial-admin.txt（首次登录后建议在系统设置中修改密码）"
 fi
-# BBR_BOOTSTRAP_END
-exec python3 "$cache/bundle/deploy/vps/installer.py" --asset-root "$cache/bundle" --xui-binary "$cache/$xui_name" "$@"
+ok "在线更新   : 登录面板 → 系统设置 → 检查更新与在线升级（免 Token 一键升级/回滚）"
+ok "=========================================================="

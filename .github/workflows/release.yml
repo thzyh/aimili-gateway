@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v2.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build & test frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run test
+          npm run build
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run Go tests
+        run: go test -tags with_quic,with_utls ./...
+
+      - name: Check install script syntax
+        run: bash -n deploy/vps/install.sh
+
+      - name: Build release binaries
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          COMMIT="$(git rev-parse --short HEAD)"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w -X main.buildVersion=${TAG} -X main.buildCommit=${COMMIT} -X main.buildTime=${BUILD_TIME}"
+
+          for ARCH in amd64 arm64; do
+            OUT="dist/aimili-gateway-v2-linux-${ARCH}"
+            CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build \
+              -tags with_quic,with_utls -trimpath \
+              -ldflags="${LDFLAGS}" \
+              -o "${OUT}" ./cmd/aimili-gateway-v2
+            chmod 755 "${OUT}"
+          done
+
+          ./dist/aimili-gateway-v2-linux-amd64 --version
+          (cd dist && sha256sum aimili-gateway-v2-linux-amd64 aimili-gateway-v2-linux-arm64 > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "${TAG}" \
+            dist/aimili-gateway-v2-linux-amd64 \
+            dist/aimili-gateway-v2-linux-arm64 \
+            dist/SHA256SUMS \
+            --title "Aimili Gateway ${TAG}" \
+            --generate-notes

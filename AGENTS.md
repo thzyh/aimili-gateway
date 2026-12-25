@@ -1,31 +1,19 @@
-# Aimili Gateway 项目规则
+# Aimili Gateway 项目协作约定
 
-本文件只保留本仓库特有的工程边界、构建环境与验证门禁；通用 Git、授权与协作规则以用户全局规则为准。
+## 1. 项目定位与主干架构
+- `main` 为唯一正式开发与发布主干分支。
+- 系统采用**纯 Go 单二进制引擎**架构：内嵌 `bclswl0827/govpn`（SoftEther TLS / OpenVPN 双协议出口池）、薄嵌入 `sing-box` 入站（VLESS REALITY / Hysteria2 / VLESS+WS / SOCKS5H）、Go 原生 `autocert` HTTPS、SQLite WAL 存储、原生三端订阅、7 源 IP 深度体检与内嵌 Vue 3 前端控制台。
+- 目标运行环境优先适配 **512 MiB / 1 vCPU Linux VPS**，零 root 运行（仅授予 `CAP_NET_BIND_SERVICE`），严禁重新引入 `3x-ui`、`Caddy`、外部 `OpenVPN` 进程或 `Python` 运行时。
 
-## 架构定位与演进边界
+## 2. 关键开发红线
+- **编译标签**：后端测试与编译必须携带 `-tags with_quic,with_utls`（确保 Hysteria2 QUIC 与 REALITY uTLS 正常编入）。
+- **前端构建嵌入**：修改 `web/` 后必须执行 `npm run test && npm run build`，构建产物输出至 `internal/webassets/dist`（被 `go:embed` 打包进单二进制）。
+- **数据库兼容**：只允许追加新的顺序编号 SQLite 迁移文件（`internal/store/migrations/0xx_*.sql`），不得破坏既有表结构或删除历史迁移。
+- **在线更新契约**：GitHub Release 资产必须为裸 ELF 文件（`aimili-gateway-v2-linux-amd64`、`aimili-gateway-v2-linux-arm64`）及标准 `SHA256SUMS`，版本 ldflags 键名固定为 `main.buildVersion`、`main.buildCommit`、`main.buildTime`。
+- **公开仓库脱敏**：严禁在代码、测试、脚本或文档中提交个人真实 VPS IP、私人域名、密码、Cookie、订阅链接或 API Key 明文。
 
-- **v1 基线（当前 `main` 分支）**：历史多进程形态（Go 控制面 + `services/aimili-egress` Python/OpenVPN + `3x-ui/Xray` + `Caddy`），仅维持基线完整，不再投入复杂新功能。
-- **v2 目标（`v2-rewrite` 分支，方案 A++）**：纯 Go 单二进制引擎（内嵌 `bclswl0827/govpn` SoftEther TLS/OpenVPN 双协议出口池 + 薄嵌入 `sing-box` 入站 + Go 原生 `autocert` + 原生三端订阅 + 重塑的科技风前端），**彻底移除 `3x-ui`、`Caddy` 与 Python/OpenVPN 出口服务**。
-- 生产目标主机按当前实际活跃 VPS（当前验证主机为 `xjp`，512 MiB / 1 vCPU）实机核对为准，文档与规则中不再保留任何已销毁历史主机约定。
-
-## 变更分级与必须验证
-
-| 级别 | 典型范围 | 必须验证 |
-| --- | --- | --- |
-| UI | 前端展示、样式、动效与交互 | 定向前端测试、`npm run build --prefix web`，并用当前宿主可用的真实浏览器完成部署页实机视觉与交互验收 |
-| 控制面 / API | HTTP API、SQLite、订阅生成、编排状态机 | 受影响 Go 单测、`/healthz` 与关键 API 实测 |
-| 运行时 / 协议 | `govpn` 隧道引擎、`sing-box` 入站、端口、`autocert`、热备切换 | 定向单测 + 真实链路连通性、出口 IP、内存/Swap 与回滚检查 |
-
-- 若实际影响高于原分级，先说明新增影响与验证范围；生产写入、部署或发布须取得当前对话明确授权。
-
-## 前端真实浏览器验收
-
-- 任何前端修改在交付前，必须使用当前宿主可用的真实浏览器工具（如 Antigravity 内置 `browser` 或 Chrome DevTools MCP）打开真实页面完成登录、核心交互与视觉核验，不得以 API 检查冒充网页验收；若浏览器工具不可用，如实标注“未验收”。
-- 登录页密码、Cookie、令牌、UUID、私钥、随机路径与完整订阅链接严禁写入日志、文档、提交或回复。
-
-## 构建、部署与发布纪律
-
-- **本机编译适配**：若当前 Windows 主机未本地安装 Go 1.26，可通过本机 Docker 官方镜像 `golang:1.26-alpine` 交叉编译 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64` 静态二进制；检查或执行 `.sh` 脚本优先使用明确路径的 Git Bash 或在目标 Linux 环境运行。
-- **低配 VPS 磁盘与资源纪律**：部署到 512 MiB 低配 VPS 时默认仅保留最新运行版本与运行数据，不堆积手工 `.bak` 历史副本；清理前须核对进程、配置与数据库引用。
-- **Git 与发布**：通过相称验证后，按当前分支策略提交并同步远端；禁止强制推送与删除默认分支。创建 Tag、GitHub Release 或正式发布入口须获得用户明确同意。
-- **排障与交付陈述**：远程检查优先合并为单条脱敏只读命令；同一 SSH/探测失败两次即止损定位根因。交付汇报须分别明确：工作区、Git 本地提交、远端推送、VPS 部署与网页验收状态（未执行项明确写“未执行”）。
+## 3. 常用验证命令
+- 前端：`cd web && npm run test && npm run build`
+- 后端：`go test -tags with_quic,with_utls ./...`
+- 部署脚本语法：`bash -n deploy/vps/install.sh`
+- 发布新版本：通过验证合入 `main` 后，经用户确认再推送 `v2.x.y` Tag 触发 `.github/workflows/release.yml` 自动发版。

@@ -664,7 +664,7 @@ async function saveRecoveryPolicy() {
             <input
               v-model="domain"
               type="text"
-              placeholder="例如 xjp.zyhzyh.ccwu.cc"
+              placeholder="例如 gw.example.com"
               class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
             />
           </label>
@@ -728,7 +728,7 @@ async function saveRecoveryPolicy() {
             <input
               v-model="cfDomain"
               type="text"
-              placeholder="例如 cdn.zyhzyh.ccwu.cc"
+              placeholder="例如 cdn.example.com"
               class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
             />
           </label>

@@ -1,3 +1,2 @@
 *.sh text eol=lf
-deploy/bin/* text eol=lf
-deploy/vps/*.patch -whitespace
+*.yml text eol=lf

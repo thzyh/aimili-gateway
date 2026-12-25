@@ -29,7 +29,7 @@ import (
 )
 
 var (
-	buildVersion = "v2.3.2"
+	buildVersion = "v2.6.0-dev"
 	buildCommit  = "dev"
 	buildTime    = "unknown"
 )
@@ -274,7 +274,7 @@ func main() {
 		}
 	}()
 
-	uiHandler := webassets.Handler(webassets.Options{APIVersion: "v2"})
+	uiHandler := webassets.Handler(webassets.Options{})
 	apiSrv := api.NewServer(api.ServerConfig{
 		Store:       st,
 		Provider:    provider,
