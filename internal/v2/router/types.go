@@ -29,6 +29,12 @@ type CandidateSupplier interface {
 	PickCandidate(ctx context.Context, preferredCountry string, excludeIDs map[string]bool) (tunnel.CandidateNode, error)
 }
 
+// CandidateLookup optionally resolves a specific node by ID so slots can restore their
+// exact persisted residential node across restarts without sliding across slots.
+type CandidateLookup interface {
+	GetCandidateByID(nodeID string) (tunnel.CandidateNode, bool)
+}
+
 // RecoveryPolicy holds dynamically tunable anti-aging & failover thresholds.
 type RecoveryPolicy struct {
 	MaxSessionAgeMin    int `json:"max_session_age_min"`
@@ -46,12 +52,13 @@ type Options struct {
 	MaxSessionAge     time.Duration // Proactive Make-Before-Break refresh threshold (default 45m).
 	HealthyInterval   time.Duration // Adaptive check interval when healthy (default 90s).
 	DegradedInterval  time.Duration // Adaptive check interval when degraded (default 20s).
-	FailThreshold     int           // Consecutive failures before failover (default 2).
+	FailThreshold     int           // Consecutive failures before failover (default 3).
 	Limiter           *tunnel.ConcurrencyLimiter
 	MemoryGuard       *tunnel.MemoryGuard
 	Supplier          CandidateSupplier
 	OnNodeFailed      func(nodeID string, reason string)
 	OnNodeSucceeded   func(nodeID string, exitIP string, ttfb time.Duration)
+	OnSlotNodeBound   func(slotID, nodeID, exitIP, reason string)
 	NowFunc           func() time.Time
 }
 

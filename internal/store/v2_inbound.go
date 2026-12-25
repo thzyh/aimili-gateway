@@ -20,6 +20,7 @@ type V2InboundSlot struct {
 	RealityShortID    string
 	RealitySNI        string
 	DesiredCountry    string
+	LastNodeID        string
 	Enabled           bool
 	UpdatedAt         time.Time
 }
@@ -51,8 +52,8 @@ func (s *Store) UpsertV2InboundSlot(ctx context.Context, slot V2InboundSlot) err
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO v2_inbound_slots (
 			slot_id, protocol, public_port, socks_port, uuid, hy2_password,
-			reality_private_key, reality_public_key, reality_short_id, reality_sni, desired_country, enabled, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			reality_private_key, reality_public_key, reality_short_id, reality_sni, desired_country, last_node_id, enabled, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(slot_id) DO UPDATE SET
 			protocol = excluded.protocol,
 			public_port = excluded.public_port,
@@ -64,11 +65,12 @@ func (s *Store) UpsertV2InboundSlot(ctx context.Context, slot V2InboundSlot) err
 			reality_short_id = excluded.reality_short_id,
 			reality_sni = excluded.reality_sni,
 			desired_country = excluded.desired_country,
+			last_node_id = COALESCE(NULLIF(excluded.last_node_id, ''), v2_inbound_slots.last_node_id),
 			enabled = excluded.enabled,
 			updated_at = excluded.updated_at
 	`, slot.SlotID, slot.Protocol, slot.PublicPort, slot.SocksPort, slot.UUID, slot.Hy2Password,
 		slot.RealityPrivateKey, slot.RealityPublicKey, slot.RealityShortID, slot.RealitySNI,
-		slot.DesiredCountry, boolToInt(slot.Enabled), slot.UpdatedAt.UTC().Format(time.RFC3339))
+		slot.DesiredCountry, slot.LastNodeID, boolToInt(slot.Enabled), slot.UpdatedAt.UTC().Format(time.RFC3339))
 	return err
 }
 
@@ -79,10 +81,17 @@ func (s *Store) UpdateV2SlotDesiredCountry(ctx context.Context, slotID, country 
 	return err
 }
 
+func (s *Store) UpdateV2SlotLastNode(ctx context.Context, slotID, nodeID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE v2_inbound_slots SET last_node_id = ?, updated_at = ? WHERE slot_id = ?
+	`, nodeID, time.Now().UTC().Format(time.RFC3339), slotID)
+	return err
+}
+
 func (s *Store) ListV2InboundSlots(ctx context.Context) ([]V2InboundSlot, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT slot_id, protocol, public_port, socks_port, uuid, hy2_password,
-		       reality_private_key, reality_public_key, reality_short_id, reality_sni, desired_country, enabled, updated_at
+		       reality_private_key, reality_public_key, reality_short_id, reality_sni, desired_country, last_node_id, enabled, updated_at
 		FROM v2_inbound_slots
 		ORDER BY slot_id ASC
 	`)
@@ -96,7 +105,7 @@ func (s *Store) ListV2InboundSlots(ctx context.Context) ([]V2InboundSlot, error)
 		var enabled int
 		var ts string
 		if err := rows.Scan(&r.SlotID, &r.Protocol, &r.PublicPort, &r.SocksPort, &r.UUID, &r.Hy2Password,
-			&r.RealityPrivateKey, &r.RealityPublicKey, &r.RealityShortID, &r.RealitySNI, &r.DesiredCountry, &enabled, &ts); err != nil {
+			&r.RealityPrivateKey, &r.RealityPublicKey, &r.RealityShortID, &r.RealitySNI, &r.DesiredCountry, &r.LastNodeID, &enabled, &ts); err != nil {
 			return nil, err
 		}
 		r.Enabled = enabled != 0

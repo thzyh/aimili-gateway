@@ -1301,3 +1301,34 @@ func (m *Manager) PickCandidate(ctx context.Context, preferredCountry string, ex
 	}
 	return tunnel.CandidateNode{}, errors.New("no available candidate in pool")
 }
+
+// GetCandidateByID implements router.CandidateLookup so slots can restore their exact
+// persisted residential node across restarts without sliding into another slot's IP.
+func (m *Manager) GetCandidateByID(nodeID string) (tunnel.CandidateNode, bool) {
+	id := strings.TrimSpace(nodeID)
+	if id == "" {
+		return tunnel.CandidateNode{}, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	for i := range m.candidates {
+		if m.candidates[i].NodeID == id {
+			return m.candidates[i].ToTunnelCandidate(), true
+		}
+	}
+	if h, ok := m.history[id]; ok && h.IP != "" && (h.OVPNConfig != "" || h.SEPort > 0) {
+		entry := CandidateEntry{
+			NodeID:     h.NodeID,
+			HostName:   h.HostName,
+			IP:         h.IP,
+			Country:    h.Country,
+			OVPNConfig: h.OVPNConfig,
+			OVPNProto:  h.OVPNProto,
+			OVPNPort:   h.OVPNPort,
+			SEPort:     h.SEPort,
+		}
+		return entry.ToTunnelCandidate(), true
+	}
+	return tunnel.CandidateNode{}, false
+}

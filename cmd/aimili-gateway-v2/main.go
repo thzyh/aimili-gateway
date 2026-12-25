@@ -147,6 +147,11 @@ func main() {
 		OnNodeSucceeded: func(nodeID, exitIP string, ttfb time.Duration) {
 			poolMgr.RecordSuccess(context.Background(), nodeID, exitIP, ttfb)
 		},
+		OnSlotNodeBound: func(slotID, nodeID, exitIP, reason string) {
+			if nodeID != "" {
+				_ = st.UpdateV2SlotLastNode(context.Background(), slotID, nodeID)
+			}
+		},
 	})
 	defer slotRouter.Close()
 	collector.FallbackDialContext = slotRouter.DialThroughAnyActive
@@ -171,6 +176,9 @@ func main() {
 		for _, sl := range slots {
 			if sl.DesiredCountry != "" {
 				_ = slotRouter.SetSlotDesiredCountry(sl.SlotID, sl.DesiredCountry)
+			}
+			if sl.LastNodeID != "" {
+				_ = slotRouter.SetSlotLastNodeID(sl.SlotID, sl.LastNodeID)
 			}
 		}
 		if err := inboundEng.ApplySlots(ctx, slots); err != nil {

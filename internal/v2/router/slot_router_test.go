@@ -433,3 +433,87 @@ func TestSameNodeSelfHealStandbyHealthCheckAndStrictDesiredCountry(t *testing.T)
 		t.Fatalf("expected healthy jp-1 returned to shared standby pool (size 2), got %+v", snap2.SharedStandbys)
 	}
 }
+
+type fakeLookupSupplier struct {
+	fakeSupplier
+}
+
+func (f *fakeLookupSupplier) GetCandidateByID(nodeID string) (tunnel.CandidateNode, bool) {
+	for _, n := range f.nodes {
+		if n.ID == nodeID {
+			return n, true
+		}
+	}
+	return tunnel.CandidateNode{}, false
+}
+
+func TestPersistedSlotRestorePreventsSlidingAndGentleAgingKeepsHealthyIP(t *testing.T) {
+	prov := newFakeProvider()
+	// Note order: jp-new ranks #1, jp-old ranks #2, jp-3 ranks #3.
+	// Without persisted restoration, slot-2 would steal jp-new and push jp-old into slot-3!
+	sup := &fakeLookupSupplier{fakeSupplier: fakeSupplier{nodes: []tunnel.CandidateNode{
+		{ID: "th-1", IP: "10.10.0.1", Country: "TH"},
+		{ID: "jp-new", IP: "10.10.0.2", Country: "JP"},
+		{ID: "jp-old", IP: "10.10.0.3", Country: "JP"},
+		{ID: "jp-3", IP: "10.10.0.4", Country: "JP"},
+	}}}
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 25, 3, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	boundEvents := make(map[string]string)
+	r := NewSlotRouter(prov, Options{
+		DefaultSlotCount:  3,
+		StandbyMode:       StandbyModeShared,
+		SharedStandbySize: 1,
+		MaxSessionAge:     45 * time.Minute,
+		Supplier:          sup,
+		NowFunc:           nowFn,
+		OnSlotNodeBound: func(slotID, nodeID, exitIP, reason string) {
+			boundEvents[slotID] = nodeID
+		},
+	})
+	defer r.Close()
+
+	_ = r.SetSlotDesiredCountry("slot-2", "JP")
+	_ = r.SetSlotDesiredCountry("slot-3", "JP")
+	// Simulate persisted bindings from before restart:
+	_ = r.SetSlotLastNodeID("slot-1", "th-1")
+	_ = r.SetSlotLastNodeID("slot-2", "jp-old")
+	_ = r.SetSlotLastNodeID("slot-3", "jp-3")
+
+	r.MaintainOnce(context.Background())
+	snap := r.Snapshot()
+	if snap.Slots[0].Active == nil || snap.Slots[0].Active.NodeID != "th-1" {
+		t.Fatalf("expected slot-1 restored to th-1, got %+v", snap.Slots[0].Active)
+	}
+	if snap.Slots[1].Active == nil || snap.Slots[1].Active.NodeID != "jp-old" {
+		t.Fatalf("expected slot-2 restored to jp-old without sliding, got %+v", snap.Slots[1].Active)
+	}
+	if snap.Slots[2].Active == nil || snap.Slots[2].Active.NodeID != "jp-3" {
+		t.Fatalf("expected slot-3 restored to jp-3 without sliding, got %+v", snap.Slots[2].Active)
+	}
+	if boundEvents["slot-2"] != "jp-old" || boundEvents["slot-3"] != "jp-3" {
+		t.Fatalf("expected OnSlotNodeBound callback persisted bindings, got %+v", boundEvents)
+	}
+
+	// Simulate 45-min aging refresh where same-node re-dial fails (e.g. home router rejects 2nd concurrent session),
+	// while the EXISTING tunnel on jp-old is still 100% healthy -> MUST keep jp-old IP instead of switching!
+	prov.mu.Lock()
+	prov.failIP["10.10.0.3"] = errors.New("concurrent session limit")
+	prov.mu.Unlock()
+
+	clockMu.Lock()
+	curTime = curTime.Add(46 * time.Minute)
+	clockMu.Unlock()
+	r.MaintainOnce(context.Background())
+
+	snap = r.Snapshot()
+	if snap.Slots[1].Active == nil || snap.Slots[1].Active.NodeID != "jp-old" {
+		t.Fatalf("expected gentle aging guard to KEEP healthy jp-old IP when redial fails, got %+v", snap.Slots[1].Active)
+	}
+}

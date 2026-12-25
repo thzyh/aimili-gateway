@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"sort"
 	"strings"
@@ -28,11 +29,12 @@ type liveTunnel struct {
 	node          tunnel.CandidateNode
 	session       tunnel.Session
 	info          tunnel.TunnelInfo
-	exitIP        string
-	ttfb          time.Duration
-	establishedAt time.Time
-	lastCheckedAt time.Time
-	dnsCache      *tunnelDNSCache
+	exitIP           string
+	ttfb             time.Duration
+	establishedAt    time.Time
+	lastCheckedAt    time.Time
+	nextAgingRetryAt time.Time
+	dnsCache         *tunnelDNSCache
 
 	activeConns atomic.Int64
 	draining    atomic.Bool
@@ -155,6 +157,7 @@ type exitSlot struct {
 	id               string
 	mu               sync.Mutex
 	desiredCountry   string
+	lastNodeID       string
 	active           atomic.Pointer[liveTunnel]
 	standby          atomic.Pointer[liveTunnel]
 	health           SlotHealthState
@@ -208,7 +211,7 @@ func NewSlotRouter(provider tunnel.Provider, opts Options) *SlotRouter {
 		opts.DegradedInterval = 20 * time.Second
 	}
 	if opts.FailThreshold <= 0 {
-		opts.FailThreshold = 2
+		opts.FailThreshold = 3
 	}
 	if opts.NowFunc == nil {
 		opts.NowFunc = func() time.Time { return time.Now().UTC() }
@@ -373,6 +376,10 @@ func (r *SlotRouter) retireTunnel(lt *liveTunnel) {
 // ReplaceSlot performs a true Make-Before-Break replacement on an active exit slot.
 // If dialing or verifying the candidate fails, the existing healthy tunnel remains untouched.
 func (r *SlotRouter) ReplaceSlot(ctx context.Context, slotID string, candidate tunnel.CandidateNode) (TunnelSnapshot, error) {
+	return r.replaceSlotWithReason(ctx, slotID, candidate, "replace")
+}
+
+func (r *SlotRouter) replaceSlotWithReason(ctx context.Context, slotID string, candidate tunnel.CandidateNode, reason string) (TunnelSnapshot, error) {
 	r.mu.RLock()
 	slot, ok := r.slots[slotID]
 	r.mu.RUnlock()
@@ -387,14 +394,42 @@ func (r *SlotRouter) ReplaceSlot(ctx context.Context, slotID string, candidate t
 
 	slot.mu.Lock()
 	oldLT := slot.active.Swap(newLT)
+	slot.lastNodeID = newLT.node.ID
 	slot.health = HealthHealthy
 	slot.consecFailures = 0
 	slot.lastError = ""
 	slot.lastCheckAt = r.now()
 	slot.mu.Unlock()
 
+	r.notifySlotBound(slotID, oldLT, newLT, reason)
 	r.retireTunnel(oldLT)
 	return newLT.snapshot(r.now()), nil
+}
+
+func (r *SlotRouter) notifySlotBound(slotID string, oldLT, newLT *liveTunnel, reason string) {
+	if newLT == nil {
+		return
+	}
+	oldIP := "none"
+	oldID := ""
+	if oldLT != nil {
+		oldIP = oldLT.exitIP
+		if oldIP == "" {
+			oldIP = oldLT.node.IP
+		}
+		oldID = oldLT.node.ID
+	}
+	newIP := newLT.exitIP
+	if newIP == "" {
+		newIP = newLT.node.IP
+	}
+	if oldID != newLT.node.ID || reason != "aging_same_node" {
+		log.Printf("[ROUTER] %s bound reason=%s old=%s(%s) -> new=%s(%s,%s)",
+			slotID, reason, oldIP, oldID, newIP, newLT.node.Country, newLT.node.ID)
+	}
+	if r.opts.OnSlotNodeBound != nil && newLT.node.ID != "" {
+		r.opts.OnSlotNodeBound(slotID, newLT.node.ID, newIP, reason)
+	}
 }
 
 // SetDedicatedStandby dials and assigns a 1:1 dedicated standby tunnel to a slot (Make-Before-Break).
@@ -459,6 +494,7 @@ func (r *SlotRouter) SwapWithStandbyNode(slotID, targetStandbyNodeID string) (Tu
 	if targetID == "" {
 		if st := slot.standby.Load(); st != nil {
 			oldActive := slot.active.Swap(st)
+			slot.lastNodeID = st.node.ID
 			if mode == StandbyModeDedicated && oldActive != nil && slot.health == HealthHealthy {
 				slot.standby.Store(oldActive)
 			} else {
@@ -469,6 +505,7 @@ func (r *SlotRouter) SwapWithStandbyNode(slotID, targetStandbyNodeID string) (Tu
 			slot.consecFailures = 0
 			slot.lastError = ""
 			slot.lastCheckAt = r.now()
+			r.notifySlotBound(slotID, oldActive, st, "swap_dedicated")
 			return st.snapshot(r.now()), nil
 		}
 	}
@@ -486,6 +523,7 @@ func (r *SlotRouter) SwapWithStandbyNode(slotID, targetStandbyNodeID string) (Tu
 
 	wasHealthy := slot.health == HealthHealthy
 	oldActive := slot.active.Swap(promoted)
+	slot.lastNodeID = promoted.node.ID
 	slot.health = HealthHealthy
 	slot.consecFailures = 0
 	slot.lastError = ""
@@ -506,6 +544,7 @@ func (r *SlotRouter) SwapWithStandbyNode(slotID, targetStandbyNodeID string) (Tu
 	} else {
 		r.retireTunnel(oldActive)
 	}
+	r.notifySlotBound(slotID, oldActive, promoted, "swap_shared")
 	return promoted.snapshot(r.now()), nil
 }
 
@@ -564,6 +603,7 @@ func (r *SlotRouter) promoteStrictCountryStandby(slotID, desiredCountry string) 
 	if st := slot.standby.Load(); st != nil {
 		if desiredCountry == "" || strings.EqualFold(st.node.Country, desiredCountry) {
 			oldActive := slot.active.Swap(st)
+			slot.lastNodeID = st.node.ID
 			if mode == StandbyModeDedicated && oldActive != nil && slot.health == HealthHealthy {
 				slot.standby.Store(oldActive)
 			} else {
@@ -574,6 +614,7 @@ func (r *SlotRouter) promoteStrictCountryStandby(slotID, desiredCountry string) 
 			slot.consecFailures = 0
 			slot.lastError = ""
 			slot.lastCheckAt = r.now()
+			r.notifySlotBound(slotID, oldActive, st, "failover_dedicated_standby")
 			return st.snapshot(r.now()), nil
 		}
 	}
@@ -583,10 +624,12 @@ func (r *SlotRouter) promoteStrictCountryStandby(slotID, desiredCountry string) 
 		return TunnelSnapshot{}, ErrNoStandbyAvailable
 	}
 	oldActive := slot.active.Swap(promoted)
+	slot.lastNodeID = promoted.node.ID
 	slot.health = HealthHealthy
 	slot.consecFailures = 0
 	slot.lastError = ""
 	slot.lastCheckAt = r.now()
+	r.notifySlotBound(slotID, oldActive, promoted, "failover_shared_standby")
 	r.retireTunnel(oldActive)
 	return promoted.snapshot(r.now()), nil
 }
@@ -693,6 +736,21 @@ func (r *SlotRouter) SetSlotDesiredCountry(slotID, country string) error {
 	return nil
 }
 
+// SetSlotLastNodeID restores a slot's persisted node binding from storage before boot dialing
+// so restarts re-dial each slot's exact previous residential IP instead of sliding across slots.
+func (r *SlotRouter) SetSlotLastNodeID(slotID, nodeID string) error {
+	r.mu.RLock()
+	slot, ok := r.slots[slotID]
+	r.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrSlotNotFound, slotID)
+	}
+	slot.mu.Lock()
+	slot.lastNodeID = strings.TrimSpace(nodeID)
+	slot.mu.Unlock()
+	return nil
+}
+
 // DesiredCountries returns all unique non-empty preferred country codes across active slots.
 func (r *SlotRouter) DesiredCountries() []string {
 	r.mu.RLock()
@@ -762,10 +820,35 @@ func (r *SlotRouter) UsedNodeIDs() map[string]bool {
 	return used
 }
 
+// usedAndReservedNodeIDs returns all active/standby node IDs PLUS any persisted lastNodeID
+// currently reserved by another empty slot awaiting boot restoration (preventing slot sliding).
+func (r *SlotRouter) usedAndReservedNodeIDs(exceptSlotID string) map[string]bool {
+	used := r.UsedNodeIDs()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, id := range r.slotOrder {
+		if id == exceptSlotID {
+			continue
+		}
+		slot := r.slots[id]
+		if slot == nil || slot.active.Load() != nil {
+			continue
+		}
+		slot.mu.Lock()
+		reserved := slot.lastNodeID
+		slot.mu.Unlock()
+		if reserved != "" {
+			used[reserved] = true
+		}
+	}
+	return used
+}
+
 // MaintainOnce runs one cycle of:
-// 1) Adaptive health checks + fast failover on consecutive failures or "no route to host";
-// 2) Proactive Make-Before-Break anti-aging refresh once a tunnel reaches MaxSessionAge (default 45m);
-// 3) Standby replenishment (respecting MemoryGuard).
+// 1) Restoring persisted slot bindings first (zero slot-sliding across restarts);
+// 2) Adaptive health checks + patient same-node self-heal + fast failover;
+// 3) Gentle Make-Before-Break anti-aging refresh once a tunnel reaches MaxSessionAge;
+// 4) Standby replenishment (respecting MemoryGuard).
 func (r *SlotRouter) MaintainOnce(ctx context.Context) {
 	now := r.now()
 	r.mu.RLock()
@@ -774,6 +857,18 @@ func (r *SlotRouter) MaintainOnce(ctx context.Context) {
 	sharedTarget := r.sharedStandbySize
 	r.mu.RUnlock()
 
+	// Phase 1: restore any empty slot's own persisted node BEFORE fresh candidate picking
+	// so slot-1 or slot-2 can never steal slot-3's persisted IP on restart.
+	if lookup, ok := r.opts.Supplier.(CandidateLookup); ok {
+		for _, id := range order {
+			if ctx.Err() != nil {
+				return
+			}
+			r.restorePersistedSlotIfEmpty(ctx, id, lookup)
+		}
+	}
+
+	// Phase 2: fill any remaining empty slots and maintain live slots.
 	for _, id := range order {
 		if ctx.Err() != nil {
 			return
@@ -786,6 +881,38 @@ func (r *SlotRouter) MaintainOnce(ctx context.Context) {
 		r.maintainSharedStandbys(ctx, sharedTarget, now)
 	} else {
 		r.refillDedicatedStandbys(ctx, order, now)
+	}
+}
+
+func (r *SlotRouter) restorePersistedSlotIfEmpty(ctx context.Context, slotID string, lookup CandidateLookup) {
+	r.mu.RLock()
+	slot, ok := r.slots[slotID]
+	r.mu.RUnlock()
+	if !ok || slot.active.Load() != nil {
+		return
+	}
+	slot.mu.Lock()
+	pinnedID := slot.lastNodeID
+	desired := slot.desiredCountry
+	slot.mu.Unlock()
+	if pinnedID == "" {
+		return
+	}
+	if used := r.UsedNodeIDs(); used[pinnedID] {
+		return
+	}
+	cand, found := lookup.GetCandidateByID(pinnedID)
+	if !found {
+		return
+	}
+	if desired != "" && !strings.EqualFold(cand.Country, desired) {
+		return
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	_, err := r.replaceSlotWithReason(dialCtx, slotID, cand, "restore_persisted")
+	cancel()
+	if err != nil {
+		log.Printf("[ROUTER] %s persisted node=%s(%s) restore failed (%v); will pick fresh candidate", slotID, pinnedID, cand.IP, err)
 	}
 }
 
@@ -807,8 +934,8 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 			return
 		}
 		if r.opts.Supplier != nil {
-			if cand, err := r.opts.Supplier.PickCandidate(ctx, desired, r.UsedNodeIDs()); err == nil {
-				_, _ = r.ReplaceSlot(ctx, slotID, cand)
+			if cand, err := r.opts.Supplier.PickCandidate(ctx, desired, r.usedAndReservedNodeIDs(slotID)); err == nil {
+				_, _ = r.replaceSlotWithReason(ctx, slotID, cand, "initial_bind")
 				return
 			}
 		}
@@ -825,23 +952,43 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 	failThresh := r.opts.FailThreshold
 	r.mu.RUnlock()
 
-	if now.Sub(active.establishedAt) >= maxAge {
+	if now.Sub(active.establishedAt) >= maxAge && (active.nextAgingRetryAt.IsZero() || !now.Before(active.nextAgingRetryAt)) {
 		// Prefer seamless same-node session refresh to preserve exit IP & country unless desired country changed.
 		slot.mu.Lock()
 		desired := slot.desiredCountry
 		slot.mu.Unlock()
-		if desired == "" || strings.EqualFold(active.node.Country, desired) {
-			if _, err := r.ReplaceSlot(ctx, slotID, active.node); err == nil {
+		countryMatches := desired == "" || strings.EqualFold(active.node.Country, desired)
+		if countryMatches {
+			if _, err := r.replaceSlotWithReason(ctx, slotID, active.node, "aging_same_node"); err == nil {
+				return
+			}
+			// Crucial stability guard: many residential home routers reject a 2nd concurrent SoftEther
+			// session while the 1st is still live. Verify the existing tunnel BEFORE ever changing IP!
+			if probe, perr := r.provider.VerifyExit(ctx, active.session); perr == nil {
+				slot.mu.Lock()
+				active.exitIP = probe.ExitIP
+				active.ttfb = probe.TTFB
+				active.lastCheckedAt = probe.CheckedAt
+				active.nextAgingRetryAt = now.Add(10 * time.Minute)
+				slot.health = HealthHealthy
+				slot.consecFailures = 0
+				slot.lastError = ""
+				slot.lastCheckAt = now
+				slot.mu.Unlock()
+				log.Printf("[ROUTER] %s aging same-node redial skipped: existing tunnel still healthy (keeping ip=%s, retry in 10m)", slotID, probe.ExitIP)
 				return
 			}
 		}
-		// Fallback to matching candidate or hot standby if same-node re-dial failed.
+		// Only switch IP on aging if the country preference changed OR the existing tunnel is also unhealthy.
 		if r.opts.Supplier != nil && desired != "" {
-			if cand, err := r.opts.Supplier.PickCandidate(ctx, desired, r.UsedNodeIDs()); err == nil {
-				if _, err := r.ReplaceSlot(ctx, slotID, cand); err == nil {
+			if cand, err := r.opts.Supplier.PickCandidate(ctx, desired, r.usedAndReservedNodeIDs(slotID)); err == nil {
+				if _, err := r.replaceSlotWithReason(ctx, slotID, cand, "aging_fallback"); err == nil {
 					return
 				}
 			}
+		}
+		if _, err := r.promoteStrictCountryStandby(slotID, desired); err == nil {
+			return
 		}
 		if _, err := r.SwapWithStandby(slotID); err == nil {
 			return
@@ -899,23 +1046,34 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 	needFailover := isHardDead || slot.consecFailures >= failThresh
 	desired := slot.desiredCountry
 	failedNode := active.node
+	fails := slot.consecFailures
 	slot.mu.Unlock()
 
 	if !needFailover {
+		log.Printf("[ROUTER] %s health probe failed (%d/%d) on ip=%s: %v", slotID, fails, failThresh, failedNode.IP, err)
 		return
 	}
 
-	// 1) Same-node Make-Before-Break self-heal FIRST when not hard-dead and country still matches:
+	// 1) Patient same-node Make-Before-Break self-heal FIRST (up to 2 attempts) when not hard-dead:
 	// residential home routers often reset idle/long TCP sessions even though the node itself is healthy.
 	if !isHardDead && (desired == "" || strings.EqualFold(failedNode.Country, desired)) {
-		healCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-		_, healErr := r.ReplaceSlot(healCtx, slotID, failedNode)
-		cancel()
-		if healErr == nil {
-			return
+		for attempt := 1; attempt <= 2; attempt++ {
+			healCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			_, healErr := r.replaceSlotWithReason(healCtx, slotID, failedNode, "self_heal_same_node")
+			cancel()
+			if healErr == nil {
+				return
+			}
+			if attempt == 1 && ctx.Err() == nil {
+				select {
+				case <-ctx.Done():
+				case <-time.After(2 * time.Second):
+				}
+			}
 		}
 	}
 
+	log.Printf("[ROUTER] %s failover triggered after %d failures on ip=%s (%v)", slotID, fails, failedNode.IP, err)
 	if r.opts.OnNodeFailed != nil && failedNode.ID != "" {
 		r.opts.OnNodeFailed(failedNode.ID, "healthcheck: "+err.Error())
 	}
@@ -926,8 +1084,8 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 	}
 	// 3) Try fresh candidate from supplier matching desiredCountry.
 	if r.opts.Supplier != nil {
-		if cand, perr := r.opts.Supplier.PickCandidate(ctx, desired, r.UsedNodeIDs()); perr == nil {
-			if _, rerr := r.ReplaceSlot(ctx, slotID, cand); rerr == nil {
+		if cand, perr := r.opts.Supplier.PickCandidate(ctx, desired, r.usedAndReservedNodeIDs(slotID)); perr == nil {
+			if _, rerr := r.replaceSlotWithReason(ctx, slotID, cand, "failover_candidate"); rerr == nil {
 				return
 			}
 		}
