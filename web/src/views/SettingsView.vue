@@ -21,6 +21,7 @@ import {
 import CyberShell from '../components/CyberShell.vue'
 import { useGateway } from '../composables/useGateway'
 import {
+  humanizeError,
   v2Api,
   type CFPreferredItem,
   type CFPreferredResponse,
@@ -102,7 +103,7 @@ async function fetchCFPreferred(forceRefresh = false) {
       cfPreferredError.value = '暂未从上游拉取到可用的 Cloudflare 官方优选地址，请稍后重试或手动填写'
     }
   } catch (err) {
-    cfPreferredError.value = err instanceof Error ? err.message : '自动查询 Cloudflare 优选 IP 失败'
+    cfPreferredError.value = humanizeError(err, '自动查询 Cloudflare 优选 IP 失败')
   } finally {
     loadingCFPreferred.value = false
   }

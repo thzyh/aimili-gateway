@@ -559,7 +559,7 @@ func (s *Server) handleSlotSpeedtest(w http.ResponseWriter, r *http.Request) {
 	slotID := r.PathValue("id")
 	rec, err := s.runSlotSpeedtest(r.Context(), slotID)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		writeErr(w, http.StatusBadGateway, "测速失败："+humanizeTunnelError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, rec)
@@ -653,7 +653,7 @@ func (s *Server) handleCandidatesRefresh(w http.ResponseWriter, r *http.Request)
 		added = len(list)
 	}
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "刷新候选池失败: "+err.Error())
+		writeErr(w, http.StatusBadGateway, "刷新候选池失败："+humanizeTunnelError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -779,7 +779,7 @@ func (s *Server) handleSubscriptionSettings(w http.ResponseWriter, r *http.Reque
 	}
 	cur, _, err := s.cfg.Store.GetV2SubscriptionConfig(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusInternalServerError, "读取订阅配置失败："+humanizeTunnelError(err))
 		return
 	}
 	if req.PublicHost != nil {
@@ -797,30 +797,39 @@ func (s *Server) handleSubscriptionSettings(w http.ResponseWriter, r *http.Reque
 	if req.CFCleanIP != nil {
 		cur.CFCleanIP = strings.TrimSpace(*req.CFCleanIP)
 	}
+	prevUp := cur.Hy2UpMbps
+	if prevUp <= 0 {
+		prevUp = 100
+	}
+	prevDown := cur.Hy2DownMbps
+	if prevDown <= 0 {
+		prevDown = 100
+	}
 	hy2Changed := false
 	if req.Hy2UpMbps != nil && *req.Hy2UpMbps >= 10 && *req.Hy2UpMbps <= 1000 {
+		if *req.Hy2UpMbps != prevUp {
+			hy2Changed = true
+		}
 		cur.Hy2UpMbps = *req.Hy2UpMbps
-		hy2Changed = true
 	}
 	if req.Hy2DownMbps != nil && *req.Hy2DownMbps >= 10 && *req.Hy2DownMbps <= 1000 {
+		if *req.Hy2DownMbps != prevDown {
+			hy2Changed = true
+		}
 		cur.Hy2DownMbps = *req.Hy2DownMbps
-		hy2Changed = true
 	}
 	if req.RotateToken || cur.Token == "" {
 		tok, err := subscription.GenerateRandomHex(16)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			writeErr(w, http.StatusInternalServerError, "生成订阅密钥失败")
 			return
 		}
 		cur.Token = tok
 	}
 	cur.UpdatedAt = time.Now().UTC()
 	if err := s.cfg.Store.SaveV2SubscriptionConfig(r.Context(), cur); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusInternalServerError, "保存订阅配置失败："+humanizeTunnelError(err))
 		return
-	}
-	if hy2Changed && s.cfg.Inbound != nil {
-		s.cfg.Inbound.UpdateHy2Bandwidth(r.Context(), cur.Hy2UpMbps, cur.Hy2DownMbps)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"public_host":   cur.PublicHost,
@@ -831,6 +840,15 @@ func (s *Server) handleSubscriptionSettings(w http.ResponseWriter, r *http.Reque
 		"hy2_up_mbps":   cur.Hy2UpMbps,
 		"hy2_down_mbps": cur.Hy2DownMbps,
 	})
+	if hy2Changed && s.cfg.Inbound != nil {
+		up, down := cur.Hy2UpMbps, cur.Hy2DownMbps
+		go func() {
+			// Delay reload briefly so the HTTP 200 response completes even if the user
+			// is accessing the control panel through an active Hysteria2 proxy slot.
+			time.Sleep(250 * time.Millisecond)
+			s.cfg.Inbound.UpdateHy2Bandwidth(context.Background(), up, down)
+		}()
+	}
 }
 
 func (s *Server) handleSubscriptionDownload(w http.ResponseWriter, r *http.Request) {

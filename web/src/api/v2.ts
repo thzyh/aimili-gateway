@@ -265,15 +265,98 @@ export class ApiError extends Error {
   }
 }
 
+export function humanizeErrorMessage(raw: string | null | undefined, fallback = '操作失败，请稍后重试'): string {
+  const msg = (raw ?? '').trim()
+  if (!msg) return fallback
+  const lower = msg.toLowerCase()
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('load failed') ||
+    lower.includes('fetch failed') ||
+    lower.includes('err_network') ||
+    lower.includes('err_connection') ||
+    lower.includes('connection reset') ||
+    lower.includes('econnreset') ||
+    lower.includes('broken pipe')
+  ) {
+    return '无法连接网关服务（当前代理链路切换、网络波动或网关正在重启，请稍后重试）'
+  }
+  if (
+    lower.includes('aborterror') ||
+    lower.includes('aborted') ||
+    lower.includes('context deadline exceeded') ||
+    lower.includes('i/o timeout') ||
+    lower.includes('timed out') ||
+    lower === 'timeout'
+  ) {
+    return '请求超时，网关响应较慢或当前网络波动，请稍后重试'
+  }
+  if (lower.includes('unexpected token') || lower.includes('unexpected end of json') || lower.includes('json.parse')) {
+    return '网关返回数据格式异常，请刷新页面后重试'
+  }
+  if (lower.includes('qr_payload_too_large')) {
+    return '二维码内容过长，无法生成'
+  }
+  if (lower.includes('notallowederror') || lower.includes('clipboard')) {
+    return '浏览器剪贴板权限受限，请手动选中复制'
+  }
+  if (lower.includes('connection refused')) {
+    return '目标端口拒绝连接，请确认服务已启动'
+  }
+  if (lower.includes('no such host')) {
+    return '域名 DNS 解析失败，请检查域名配置'
+  }
+  // Already contains Chinese characters — keep original contextual message.
+  if (/[\u4e00-\u9fa5]/.test(msg)) {
+    return msg
+  }
+  return `${fallback}（${msg}）`
+}
+
+export function humanizeError(err: unknown, fallback = '操作失败，请稍后重试'): string {
+  if (err instanceof Error) {
+    return humanizeErrorMessage(err.message, fallback)
+  }
+  if (typeof err === 'string') {
+    return humanizeErrorMessage(err, fallback)
+  }
+  return fallback
+}
+
+function httpStatusHint(status: number): string {
+  switch (status) {
+    case 401:
+      return '未登录或会话已失效，请重新登录'
+    case 403:
+      return '无权限执行此操作'
+    case 404:
+      return '请求的接口不存在，请刷新页面后重试'
+    case 429:
+      return '请求过于频繁，请稍后再试'
+    case 502:
+    case 503:
+    case 504:
+      return '网关服务暂不可用或正在重载，请稍后重试'
+    default:
+      return `请求失败（状态码 ${status}）`
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    credentials: 'same-origin',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
-    ...init,
-  })
+  let res: Response
+  try {
+    res = await fetch(path, {
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(init?.headers ?? {}),
+      },
+      ...init,
+    })
+  } catch (err) {
+    throw new ApiError(0, humanizeError(err, '无法连接网关服务，请稍后重试'))
+  }
   const text = await res.text()
   let data: unknown = null
   if (text) {
@@ -284,19 +367,25 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
   }
   if (!res.ok) {
-    const msg =
+    const rawMsg =
       typeof data === 'object' && data !== null && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
-        : `请求失败（HTTP ${res.status}）`
+        : ''
+    const msg = rawMsg ? humanizeErrorMessage(rawMsg, httpStatusHint(res.status)) : httpStatusHint(res.status)
     throw new ApiError(res.status, msg)
   }
   return data as T
 }
 
 async function requestText(path: string): Promise<string> {
-  const res = await fetch(path, { credentials: 'same-origin' })
+  let res: Response
+  try {
+    res = await fetch(path, { credentials: 'same-origin' })
+  } catch (err) {
+    throw new ApiError(0, humanizeError(err, '无法连接网关服务，导出失败'))
+  }
   if (!res.ok) {
-    throw new ApiError(res.status, `导出失败（HTTP ${res.status}）`)
+    throw new ApiError(res.status, `导出失败（状态码 ${res.status}）`)
   }
   return res.text()
 }

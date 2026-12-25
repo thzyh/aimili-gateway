@@ -87,7 +87,7 @@ function selectVersion(byteLen: number): VersionSpec {
     const maxBytes = Math.floor((dataCodewords * 8 - 4 - charCountBits) / 8)
     if (byteLen <= maxBytes) return spec
   }
-  throw new Error('qr_payload_too_large')
+  throw new Error('二维码内容过长，无法生成')
 }
 
 function encodeDataCodewords(bytes: Uint8Array, spec: VersionSpec): Uint8Array {

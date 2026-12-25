@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { Eye, EyeOff, Lock, Radio } from 'lucide-vue-next'
-import { v2Api } from '../api/v2'
+import { humanizeError, v2Api } from '../api/v2'
 import { useGateway } from '../composables/useGateway'
 
 const router = useRouter()
@@ -29,7 +29,7 @@ async function onSubmit() {
     await loadAll()
     await router.replace('/')
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : '登录失败，请检查账号密码'
+    errorMsg.value = humanizeError(err, '登录失败，请检查账号密码')
   } finally {
     submitting.value = false
   }

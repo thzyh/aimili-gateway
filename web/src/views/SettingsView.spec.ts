@@ -3,7 +3,7 @@ import { nextTick, reactive } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import SettingsView from './SettingsView.vue'
-import { v2Api } from '../api/v2'
+import { humanizeErrorMessage, v2Api } from '../api/v2'
 
 const mockState = reactive({
   overview: {
@@ -177,5 +177,12 @@ describe('SettingsView Cloudflare Preferred IP Picker', () => {
     await nextTick()
     expect((ipInput.element as HTMLInputElement).value).toBe('cf.090227.xyz')
     expect((domainInput.element as HTMLInputElement).value).toBe('fast.zyhzyh.ccwu.cc')
+  })
+
+  it('translates browser native English fetch/network errors into Simplified Chinese', () => {
+    expect(humanizeErrorMessage('Failed to fetch')).toContain('无法连接网关服务')
+    expect(humanizeErrorMessage('NetworkError when attempting to fetch resource.')).toContain('无法连接网关服务')
+    expect(humanizeErrorMessage('The user aborted a request')).toContain('请求超时')
+    expect(humanizeErrorMessage('保存加速配置失败')).toBe('保存加速配置失败')
   })
 })

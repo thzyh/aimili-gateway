@@ -1,6 +1,7 @@
 import { reactive } from 'vue'
 import {
   ApiError,
+  humanizeErrorMessage,
   speedtestFingerprint,
   type CandidateEntry,
   type CountryAvailability,
@@ -156,7 +157,8 @@ function resumeNotice(id: number) {
 
 function pushNotice(kind: ToastNotice['kind'], text: string) {
   const id = noticeSeq++
-  state.notices.push({ id, kind, text })
+  const normalized = kind === 'error' ? humanizeErrorMessage(text) : text
+  state.notices.push({ id, kind, text: normalized })
   // Keep at most 4 stacked notices to avoid obscuring the viewport
   while (state.notices.length > 4) {
     const oldest = state.notices[0]

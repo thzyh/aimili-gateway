@@ -19,5 +19,5 @@ it('encodes typical VLESS REALITY and SOCKS5H URIs into valid local SVG QR matri
 })
 
 it('rejects excessively large payloads cleanly instead of overflowing', () => {
-  expect(() => encodeQrMatrix('x'.repeat(2000))).toThrow('qr_payload_too_large')
+  expect(() => encodeQrMatrix('x'.repeat(2000))).toThrow('二维码内容过长，无法生成')
 })
