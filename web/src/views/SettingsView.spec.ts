@@ -85,6 +85,14 @@ describe('SettingsView Cloudflare Preferred IP Picker', () => {
       has_checksum: true,
       can_rollback: false,
     })
+    vi.spyOn(v2Api, 'getIPKeys').mockResolvedValue({
+      has_ipapi_is_key: false,
+      has_proxycheck_key: false,
+      has_scamalytics_key: false,
+      scamalytics_user: '',
+      has_ip2location_key: false,
+      configured_count: 0,
+    })
     const cfSpy = vi.spyOn(v2Api, 'cfPreferredIPs').mockResolvedValue({
       items: [
         {

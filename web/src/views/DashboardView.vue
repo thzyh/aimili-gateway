@@ -3,7 +3,6 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { Gauge, Layers, PlusCircle, RefreshCw, ShieldCheck, X } from 'lucide-vue-next'
 import CyberShell from '../components/CyberShell.vue'
 import ExitSlotCard from '../components/ExitSlotCard.vue'
-import SubscribeCard from '../components/SubscribeCard.vue'
 import CandidateTable from '../components/CandidateTable.vue'
 import CountryFlag from '../components/CountryFlag.vue'
 import ReplaceNodeModal from '../components/ReplaceNodeModal.vue'
@@ -70,6 +69,19 @@ const standbyMode = computed<'shared' | 'dedicated'>(() => state.overview?.route
 const sharedStandbys = computed(() => state.overview?.router?.shared_standbys ?? [])
 const maxSessionAgeMin = computed(() => state.overview?.router?.max_session_age_min ?? 45)
 const swapModalSlot = computed(() => slots.value.find((s) => s.slot_id === swapModalSlotId.value) ?? null)
+
+// 方案 C 双翼状态条左翼：出口链路健康度实时摘要
+const healthSummary = computed(() => {
+  const list = slots.value
+  const total = list.length
+  const healthy = list.filter((s) => s.health === 'healthy' && s.active).length
+  const pct = total > 0 ? Math.round((healthy / total) * 100) : 0
+  const activeConns = list.reduce((sum, s) => sum + (s.active?.active_conns ?? 0), 0)
+  const radius = 21
+  const circumference = 2 * Math.PI * radius
+  const dashOffset = circumference * (1 - pct / 100)
+  return { total, healthy, pct, activeConns, radius, circumference, dashOffset }
+})
 
 const nodeUsageMap = computed<
   Record<string, { kind: 'active' | 'shared_standby' | 'dedicated_standby'; label: string }>
@@ -423,208 +435,255 @@ async function handleCandidateSpeedtest(nodeId: string) {
 <template>
   <CyberShell>
     <div class="flex flex-col gap-3.5">
-      <!-- 主控区：宽屏 (>=1200px) 左 9 右 3 紧凑齐平；中窄屏 (<1200px) 订阅与健康自动横排，最大限度释放候选节点池可视面积 -->
-      <div class="grid grid-cols-1 items-stretch gap-3.5 min-[1200px]:grid-cols-12">
-        <!-- 左侧 9 列：标题行 + 2x2 紧凑等高活跃出口 + 紧凑热备架构条 -->
-        <div class="flex flex-col gap-3 min-[1200px]:col-span-9">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2 whitespace-nowrap">
-              <h1 class="text-base font-semibold tracking-wide text-[#EAF6FF]">活跃出口</h1>
-              <span class="tabular-nums inline-flex h-6 items-center rounded-full border border-[#00FF9D]/35 bg-[#00FF9D]/10 px-2.5 text-xs font-medium text-[#00FF9D]">
-                {{ slots.filter((s) => s.active).length }} / {{ slots.length || 4 }} 在线
-              </span>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2.5">
-              <span class="text-xs text-[#8EA9C9]">
-                每 {{ maxSessionAgeMin }} 分钟自动无感刷新，防上游老化断流
-              </span>
-              <button
-                type="button"
-                class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/35 bg-[#00F0FF]/12 px-3 text-xs font-medium leading-none text-[#00F0FF] transition hover:bg-[#00F0FF]/22"
-                @click="openIpInspect('', '自定义 / 本机出口')"
-              >
-                <ShieldCheck class="h-3.5 w-3.5" />
-                <span>IP 体检</span>
-              </button>
-              <button
-                type="button"
-                :disabled="batchTesting"
-                class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00FF9D]/35 bg-[#00FF9D]/12 px-3 text-xs font-medium leading-none text-[#00FF9D] transition hover:bg-[#00FF9D]/22 disabled:opacity-50"
-                @click="handleBatchSpeedtest"
-              >
-                <Gauge class="h-3.5 w-3.5" />
-                <span>{{ batchTesting ? '体检中…' : '一键全量测速' }}</span>
-              </button>
-            </div>
+      <!-- 1. 全宽活跃出口区：宽屏 (>=1360px) 单排 4 列一字铺开，笔记本自动折为 2x2 -->
+      <section class="flex flex-col gap-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2 whitespace-nowrap">
+            <h1 class="text-base font-semibold tracking-wide text-[#EAF6FF]">活跃出口</h1>
+            <span class="tabular-nums inline-flex h-6 items-center rounded-full border border-[#00FF9D]/35 bg-[#00FF9D]/10 px-2.5 text-xs font-medium text-[#00FF9D]">
+              {{ slots.filter((s) => s.active).length }} / {{ slots.length || 4 }} 在线
+            </span>
           </div>
 
-          <!-- 2x2 活跃出口卡片网格 -->
-          <div class="grid flex-1 auto-rows-fr grid-cols-1 gap-3 md:grid-cols-2">
-            <ExitSlotCard
-              v-for="slot in slots"
-              :key="slot.slot_id"
-              :slot="slot"
-              :inbound="state.overview?.inbound_by_slot?.[slot.slot_id]"
-              :history="state.latencyHistory[slot.slot_id] ?? []"
-              :speedtest="state.slotSpeedtests[slot.slot_id]"
-              :show-speedtest="isSpeedtestVisible('slot', slot.slot_id, state.slotSpeedtests[slot.slot_id])"
-              :standby-speedtest="state.standbySpeedtests[slot.slot_id]"
-              :show-standby-speedtest="isSpeedtestVisible('standby', slot.slot_id, state.standbySpeedtests[slot.slot_id])"
-              :standby-mode="standbyMode"
-              :max-session-age-min="maxSessionAgeMin"
-              :country-options="availableCountryCodes"
-              @swap="handleSwap"
-              @open-replace="(id) => openReplaceModal(id, 'active')"
-              @open-assign-standby="(id) => openReplaceModal(id, 'standby')"
-              @speedtest="handleSlotSpeedtest"
-              @dismiss-speedtest="(id, rec) => dismissSpeedtest('slot', id, rec)"
-              @speedtest-standby="handleStandbySpeedtest"
-              @dismiss-standby-speedtest="(id, rec) => dismissSpeedtest('standby', id, rec)"
-              @retry-standby="handleRetryStandby"
-              @check="handleSlotCheck"
-              @force-refresh="handleSlotForceRefresh"
-              @copy-link="handleSlotCopyLink"
-              @show-qr="handleSlotShowQr"
-              @inspect-ip="(ip, label) => openIpInspect(ip, label)"
-              @change-protocol="handleSlotProtocol"
-              @change-country="handleSlotCountry"
-            />
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="hidden text-xs text-[#8EA9C9] sm:inline">
+              每 {{ maxSessionAgeMin }} 分钟自动无感刷新，防上游老化断流
+            </span>
+            <button
+              type="button"
+              class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/35 bg-[#00F0FF]/12 px-3 text-xs font-medium leading-none text-[#00F0FF] transition hover:bg-[#00F0FF]/22"
+              @click="openIpInspect('', '自定义 / 本机出口')"
+            >
+              <ShieldCheck class="h-3.5 w-3.5" />
+              <span>IP 体检</span>
+            </button>
+            <button
+              type="button"
+              :disabled="batchTesting"
+              class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00FF9D]/35 bg-[#00FF9D]/12 px-3 text-xs font-medium leading-none text-[#00FF9D] transition hover:bg-[#00FF9D]/22 disabled:opacity-50"
+              @click="handleBatchSpeedtest"
+            >
+              <Gauge class="h-3.5 w-3.5" />
+              <span>{{ batchTesting ? '体检中…' : '一键全量测速' }}</span>
+            </button>
           </div>
-
-          <!-- 共享热备池 / 1:1 专属热备在线切换与操控区 -->
-          <section class="hud-card flex flex-col gap-2.5 px-3.5 py-2.5">
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <div class="flex flex-wrap items-center gap-3">
-                <div class="flex items-center gap-1.5 text-xs font-semibold text-[#EAF6FF]">
-                  <Layers class="h-4 w-4 text-[#00F0FF]" />
-                  <span>热备架构</span>
-                </div>
-
-                <!-- 模式切换开关胶囊（h-8） -->
-                <div class="inline-flex h-8 items-center rounded-lg border border-[#00F0FF]/25 bg-[#040814]/80 p-0.5 text-xs">
-                  <button
-                    type="button"
-                    :disabled="switchingStandby"
-                    class="inline-flex h-full cursor-pointer items-center rounded-md px-3 leading-none transition"
-                    :class="
-                      standbyMode === 'shared'
-                        ? 'bg-[#00F0FF]/20 font-semibold text-[#00F0FF]'
-                        : 'text-[#8EA9C9] hover:text-[#EAF6FF]'
-                    "
-                    @click="handleStandbyModeSwitch('shared')"
-                  >
-                    共享热备池（省内存）
-                  </button>
-                  <button
-                    type="button"
-                    :disabled="switchingStandby"
-                    class="inline-flex h-full cursor-pointer items-center rounded-md px-3 leading-none transition"
-                    :class="
-                      standbyMode === 'dedicated'
-                        ? 'bg-[#00F0FF]/20 font-semibold text-[#00F0FF]'
-                        : 'text-[#8EA9C9] hover:text-[#EAF6FF]'
-                    "
-                    @click="handleStandbyModeSwitch('dedicated')"
-                  >
-                    1:1 专属热备
-                  </button>
-                </div>
-              </div>
-
-              <div v-if="standbyMode === 'dedicated'" class="flex items-center gap-1.5 text-[11px] text-[#8EA9C9]">
-                <PlusCircle class="h-3.5 w-3.5 text-[#00F0FF]" />
-                <span>每个出口卡片内已提供专属热备指定、测速与重试</span>
-              </div>
-              <div v-else class="text-[11px] text-[#8EA9C9]">
-                共享池预热 {{ sharedStandbys.length }} 条 · 支持直接测速或更换节点
-              </div>
-            </div>
-
-            <!-- 共享池预热节点可操作卡片列表 -->
-            <div v-if="standbyMode === 'shared'" class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div
-                v-for="(st, idx) in sharedStandbys"
-                :key="st.node_id"
-                class="flex flex-col gap-1.5 rounded-xl border border-[#00FF9D]/25 bg-[#040814]/65 px-3 py-2.5"
-              >
-                <div class="flex items-center justify-between gap-2">
-                  <div class="flex min-w-0 items-center gap-1.5 text-xs">
-                    <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-[#00FF9D]" />
-                    <CountryFlag :code="st.country" />
-                    <span class="whitespace-nowrap font-medium text-[#EAF6FF]">
-                      热备 {{ idx + 1 }} · {{ countryNameOnly(st.country) }}
-                    </span>
-                    <span class="tabular-nums shrink-0 text-[11px] text-[#00FF9D]">{{ formatMs(st.ttfb_ms) }}</span>
-                  </div>
-
-                  <div class="flex shrink-0 items-center gap-1.5">
-                    <button
-                      type="button"
-                      :disabled="testingSharedIds[st.node_id]"
-                      class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2 text-[11px] font-medium text-[#00FF9D] transition hover:bg-[#00FF9D]/20 disabled:opacity-50"
-                      @click="handleSharedStandbySpeedtest(st.node_id)"
-                    >
-                      <Gauge class="h-3 w-3" />
-                      <span>{{ testingSharedIds[st.node_id] ? '测速中' : '测速' }}</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-[#00F0FF]/30 bg-[#00F0FF]/10 px-2 text-[11px] font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/20"
-                      @click="openReplaceSharedModal(st.node_id, st.country)"
-                    >
-                      <RefreshCw class="h-3 w-3" />
-                      <span>换节点</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5B7699]">
-                  <span class="tabular-nums truncate">出口 IP {{ st.exit_ip || st.ip }}</span>
-                  <div
-                    v-if="
-                      state.sharedStandbySpeedtests[st.node_id] &&
-                      isSpeedtestVisible('sharedStandby', st.node_id, state.sharedStandbySpeedtests[st.node_id])
-                    "
-                    class="inline-flex items-center gap-1.5 rounded border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-1.5 py-0.5 text-[10px] text-[#00FF9D]"
-                  >
-                    <span class="tabular-nums">
-                      ↓ {{ formatMbps(state.sharedStandbySpeedtests[st.node_id].download_mbps) }}
-                    </span>
-                    <span class="tabular-nums text-[#00F0FF]">
-                      ↑ {{ state.sharedStandbySpeedtests[st.node_id].upload_mbps ? formatMbps(state.sharedStandbySpeedtests[st.node_id].upload_mbps) : '—' }}
-                    </span>
-                    <button
-                      type="button"
-                      aria-label="关闭共享热备测速结果"
-                      class="inline-flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded hover:bg-[#00FF9D]/20"
-                      @click="dismissSpeedtest('sharedStandby', st.node_id, state.sharedStandbySpeedtests[st.node_id])"
-                    >
-                      <X class="h-2.5 w-2.5" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <div
-                v-if="sharedStandbys.length === 0"
-                class="rounded-xl border border-[#00F0FF]/14 bg-[#040814]/55 px-3.5 py-3 text-xs text-[#8EA9C9] sm:col-span-2"
-              >
-                后台正在预热共享热备隧道，就绪后可在此直接测速或更换节点…
-              </div>
-            </div>
-          </section>
         </div>
 
-        <!-- 右侧 3 列：紧凑版一键三端订阅 + 健康度环形图（中窄屏自动并列横排） -->
-        <aside class="flex flex-col min-[1200px]:col-span-3">
-          <SubscribeCard
-            :sub-info="state.subInfo"
-            :router-snap="state.overview?.router ?? null"
-            :candidate-stats="state.overview?.candidate_stats ?? null"
-            @zoom-qr="(title, subtitle, uri) => (qrModal = { title, subtitle, uri })"
+        <div class="grid auto-rows-fr grid-cols-1 gap-3 md:grid-cols-2 min-[1360px]:grid-cols-4">
+          <ExitSlotCard
+            v-for="slot in slots"
+            :key="slot.slot_id"
+            :slot="slot"
+            :inbound="state.overview?.inbound_by_slot?.[slot.slot_id]"
+            :history="state.latencyHistory[slot.slot_id] ?? []"
+            :speedtest="state.slotSpeedtests[slot.slot_id]"
+            :show-speedtest="isSpeedtestVisible('slot', slot.slot_id, state.slotSpeedtests[slot.slot_id])"
+            :standby-speedtest="state.standbySpeedtests[slot.slot_id]"
+            :show-standby-speedtest="isSpeedtestVisible('standby', slot.slot_id, state.standbySpeedtests[slot.slot_id])"
+            :standby-mode="standbyMode"
+            :max-session-age-min="maxSessionAgeMin"
+            :country-options="availableCountryCodes"
+            @swap="handleSwap"
+            @open-replace="(id) => openReplaceModal(id, 'active')"
+            @open-assign-standby="(id) => openReplaceModal(id, 'standby')"
+            @speedtest="handleSlotSpeedtest"
+            @dismiss-speedtest="(id, rec) => dismissSpeedtest('slot', id, rec)"
+            @speedtest-standby="handleStandbySpeedtest"
+            @dismiss-standby-speedtest="(id, rec) => dismissSpeedtest('standby', id, rec)"
+            @retry-standby="handleRetryStandby"
+            @check="handleSlotCheck"
+            @force-refresh="handleSlotForceRefresh"
+            @copy-link="handleSlotCopyLink"
+            @show-qr="handleSlotShowQr"
+            @inspect-ip="(ip, label) => openIpInspect(ip, label)"
+            @change-protocol="handleSlotProtocol"
+            @change-country="handleSlotCountry"
           />
-        </aside>
+        </div>
+      </section>
+
+      <!-- 2. 方案 C 紧凑双翼合体状态条：左翼「出口链路健康度」 + 右翼「热备架构与共享池」 -->
+      <div class="grid grid-cols-1 items-stretch gap-3 xl:grid-cols-12">
+        <!-- 左翼（5 列）：微缩健康环 + 四项横向指标 -->
+        <section class="hud-card flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 xl:col-span-5">
+          <div class="flex items-center gap-3">
+            <div class="relative flex h-12 w-12 shrink-0 items-center justify-center">
+              <svg class="h-12 w-12 -rotate-90" viewBox="0 0 52 52" aria-hidden="true">
+                <circle cx="26" cy="26" :r="healthSummary.radius" fill="none" stroke="rgba(0, 240, 255, 0.14)" stroke-width="5" />
+                <circle
+                  cx="26"
+                  cy="26"
+                  :r="healthSummary.radius"
+                  fill="none"
+                  stroke="url(#dualWingHealthGrad)"
+                  stroke-width="5"
+                  stroke-linecap="round"
+                  :stroke-dasharray="healthSummary.circumference"
+                  :stroke-dashoffset="healthSummary.dashOffset"
+                  class="transition-all duration-500"
+                />
+                <defs>
+                  <linearGradient id="dualWingHealthGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stop-color="#00F0FF" />
+                    <stop offset="100%" stop-color="#00FF9D" />
+                  </linearGradient>
+                </defs>
+              </svg>
+              <span class="tabular-nums absolute text-[11px] font-bold text-[#EAF6FF]">{{ healthSummary.pct }}%</span>
+            </div>
+
+            <div class="leading-tight">
+              <div class="text-xs font-semibold text-[#EAF6FF]">出口链路健康度</div>
+              <div class="tabular-nums mt-0.5 text-[11px] text-[#00FF9D]">
+                {{ healthSummary.healthy }} / {{ healthSummary.total }} 在线
+              </div>
+            </div>
+          </div>
+
+          <div class="grid min-w-[230px] flex-1 grid-cols-4 gap-1.5">
+            <div class="rounded-lg border border-[#00F0FF]/12 bg-[#040814]/60 px-2 py-1.5 text-center">
+              <div class="text-[10px] text-[#8EA9C9]">住宅候选</div>
+              <div class="tabular-nums text-xs font-semibold text-[#00FF9D]">
+                {{ state.overview?.candidate_stats?.residential ?? 0 }}
+              </div>
+            </div>
+            <div class="rounded-lg border border-[#00F0FF]/12 bg-[#040814]/60 px-2 py-1.5 text-center">
+              <div class="text-[10px] text-[#8EA9C9]">已收藏</div>
+              <div class="tabular-nums text-xs font-semibold text-[#FFB84D]">
+                {{ state.overview?.candidate_stats?.favorites ?? 0 }}
+              </div>
+            </div>
+            <div class="rounded-lg border border-[#00F0FF]/12 bg-[#040814]/60 px-2 py-1.5 text-center">
+              <div class="text-[10px] text-[#8EA9C9]">已验真</div>
+              <div class="tabular-nums text-xs font-semibold text-[#00F0FF]">
+                {{ state.overview?.candidate_stats?.verified_l2 ?? 0 }}
+              </div>
+            </div>
+            <div class="rounded-lg border border-[#00F0FF]/12 bg-[#040814]/60 px-2 py-1.5 text-center">
+              <div class="text-[10px] text-[#8EA9C9]">活跃连接</div>
+              <div class="tabular-nums text-xs font-semibold text-[#EAF6FF]">
+                {{ healthSummary.activeConns }}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 右翼（7 列）：热备架构切换 + 共享热备节点横向快捷操控 -->
+        <section class="hud-card flex flex-col justify-center gap-2 px-4 py-2.5 xl:col-span-7">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2.5">
+              <div class="flex items-center gap-1.5 text-xs font-semibold text-[#EAF6FF]">
+                <Layers class="h-3.5 w-3.5 text-[#00F0FF]" />
+                <span>热备架构</span>
+              </div>
+
+              <div class="inline-flex h-7 items-center rounded-lg border border-[#00F0FF]/25 bg-[#040814]/80 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  :disabled="switchingStandby"
+                  class="inline-flex h-full cursor-pointer items-center rounded-md px-2.5 leading-none transition"
+                  :class="
+                    standbyMode === 'shared'
+                      ? 'bg-[#00F0FF]/20 font-semibold text-[#00F0FF]'
+                      : 'text-[#8EA9C9] hover:text-[#EAF6FF]'
+                  "
+                  @click="handleStandbyModeSwitch('shared')"
+                >
+                  共享热备池（省内存）
+                </button>
+                <button
+                  type="button"
+                  :disabled="switchingStandby"
+                  class="inline-flex h-full cursor-pointer items-center rounded-md px-2.5 leading-none transition"
+                  :class="
+                    standbyMode === 'dedicated'
+                      ? 'bg-[#00F0FF]/20 font-semibold text-[#00F0FF]'
+                      : 'text-[#8EA9C9] hover:text-[#EAF6FF]'
+                  "
+                  @click="handleStandbyModeSwitch('dedicated')"
+                >
+                  1:1 专属热备
+                </button>
+              </div>
+            </div>
+
+            <div v-if="standbyMode === 'dedicated'" class="flex items-center gap-1.5 text-[11px] text-[#8EA9C9]">
+              <PlusCircle class="h-3.5 w-3.5 text-[#00F0FF]" />
+              <span>每个出口卡片内已提供专属热备指定、测速与重试</span>
+            </div>
+            <div v-else class="text-[11px] text-[#5B7699]">
+              共享池预热 {{ sharedStandbys.length }} 条 · 支持直接测速或更换节点
+            </div>
+          </div>
+
+          <div v-if="standbyMode === 'shared'" class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div
+              v-for="(st, idx) in sharedStandbys"
+              :key="st.node_id"
+              class="flex flex-col gap-1 rounded-lg border border-[#00FF9D]/22 bg-[#040814]/65 px-2.5 py-1.5"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex min-w-0 items-center gap-1.5 text-xs">
+                  <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-[#00FF9D]" />
+                  <CountryFlag :code="st.country" />
+                  <span class="whitespace-nowrap font-medium text-[#EAF6FF]">
+                    热备 {{ idx + 1 }} · {{ countryNameOnly(st.country) }}
+                  </span>
+                  <span class="tabular-nums truncate text-[11px] text-[#8EA9C9]">{{ st.exit_ip || st.ip }}</span>
+                  <span class="tabular-nums shrink-0 text-[11px] text-[#00FF9D]">{{ formatMs(st.ttfb_ms) }}</span>
+                </div>
+
+                <div class="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    :disabled="testingSharedIds[st.node_id]"
+                    class="inline-flex h-6 cursor-pointer items-center gap-1 whitespace-nowrap rounded border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2 text-[10px] font-medium text-[#00FF9D] transition hover:bg-[#00FF9D]/20 disabled:opacity-50"
+                    @click="handleSharedStandbySpeedtest(st.node_id)"
+                  >
+                    <Gauge class="h-2.5 w-2.5" />
+                    <span>{{ testingSharedIds[st.node_id] ? '测速中' : '测速' }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-6 cursor-pointer items-center gap-1 whitespace-nowrap rounded border border-[#00F0FF]/30 bg-[#00F0FF]/10 px-2 text-[10px] font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/20"
+                    @click="openReplaceSharedModal(st.node_id, st.country)"
+                  >
+                    <RefreshCw class="h-2.5 w-2.5" />
+                    <span>换节点</span>
+                  </button>
+                </div>
+              </div>
+
+              <div
+                v-if="
+                  state.sharedStandbySpeedtests[st.node_id] &&
+                  isSpeedtestVisible('sharedStandby', st.node_id, state.sharedStandbySpeedtests[st.node_id])
+                "
+                class="flex items-center justify-between gap-1.5 rounded border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2 py-0.5 text-[10px] text-[#00FF9D]"
+              >
+                <span class="tabular-nums">
+                  ↓ {{ formatMbps(state.sharedStandbySpeedtests[st.node_id].download_mbps) }} ·
+                  ↑ {{ state.sharedStandbySpeedtests[st.node_id].upload_mbps ? formatMbps(state.sharedStandbySpeedtests[st.node_id].upload_mbps) : '—' }}
+                </span>
+                <button
+                  type="button"
+                  aria-label="关闭共享热备测速结果"
+                  class="inline-flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded hover:bg-[#00FF9D]/20"
+                  @click="dismissSpeedtest('sharedStandby', st.node_id, state.sharedStandbySpeedtests[st.node_id])"
+                >
+                  <X class="h-2.5 w-2.5" />
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="sharedStandbys.length === 0"
+              class="rounded-lg border border-[#00F0FF]/14 bg-[#040814]/55 px-3 py-2 text-xs text-[#8EA9C9] sm:col-span-2"
+            >
+              后台正在预热共享热备隧道，就绪后可在此直接测速或更换节点…
+            </div>
+          </div>
+        </section>
       </div>
 
       <!-- 底部全宽单列候选节点池 -->

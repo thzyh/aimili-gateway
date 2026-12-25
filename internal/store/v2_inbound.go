@@ -42,6 +42,11 @@ type V2SubscriptionConfig struct {
 	Hy2DownMbps        int
 	GitHubRepo         string
 	GitHubToken        string
+	IPAPIIsKey         string
+	ProxyCheckKey      string
+	ScamalyticsUser    string
+	ScamalyticsKey     string
+	IP2LocationKey     string
 	UpdatedAt          time.Time
 }
 
@@ -123,12 +128,16 @@ func (s *Store) GetV2SubscriptionConfig(ctx context.Context) (V2SubscriptionConf
 		SELECT token, public_host, domain, socks_user, socks_pass,
 		       socks_public_enabled, socks_allowlist,
 		       cf_enabled, cf_domain, cf_clean_ip, hy2_up_mbps, hy2_down_mbps,
-		       github_repo, github_token, updated_at
+		       github_repo, github_token,
+		       ipapi_is_key, proxycheck_key, scamalytics_user, scamalytics_key, ip2location_key,
+		       updated_at
 		FROM v2_subscription_config WHERE id = 1
 	`).Scan(&r.Token, &r.PublicHost, &r.Domain, &r.SocksUser, &r.SocksPass,
 		&socksPub, &r.SocksAllowlist,
 		&cfEnabled, &r.CFDomain, &r.CFCleanIP, &r.Hy2UpMbps, &r.Hy2DownMbps,
-		&r.GitHubRepo, &r.GitHubToken, &ts)
+		&r.GitHubRepo, &r.GitHubToken,
+		&r.IPAPIIsKey, &r.ProxyCheckKey, &r.ScamalyticsUser, &r.ScamalyticsKey, &r.IP2LocationKey,
+		&ts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return V2SubscriptionConfig{}, false, nil
 	}
@@ -168,8 +177,10 @@ func (s *Store) SaveV2SubscriptionConfig(ctx context.Context, cfg V2Subscription
 			id, token, public_host, domain, socks_user, socks_pass,
 			socks_public_enabled, socks_allowlist,
 			cf_enabled, cf_domain, cf_clean_ip, hy2_up_mbps, hy2_down_mbps,
-			github_repo, github_token, updated_at
-		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			github_repo, github_token,
+			ipapi_is_key, proxycheck_key, scamalytics_user, scamalytics_key, ip2location_key,
+			updated_at
+		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			token = excluded.token,
 			public_host = excluded.public_host,
@@ -185,11 +196,17 @@ func (s *Store) SaveV2SubscriptionConfig(ctx context.Context, cfg V2Subscription
 			hy2_down_mbps = excluded.hy2_down_mbps,
 			github_repo = excluded.github_repo,
 			github_token = excluded.github_token,
+			ipapi_is_key = excluded.ipapi_is_key,
+			proxycheck_key = excluded.proxycheck_key,
+			scamalytics_user = excluded.scamalytics_user,
+			scamalytics_key = excluded.scamalytics_key,
+			ip2location_key = excluded.ip2location_key,
 			updated_at = excluded.updated_at
 	`, cfg.Token, cfg.PublicHost, cfg.Domain, cfg.SocksUser, cfg.SocksPass,
 		boolToInt(cfg.SocksPublicEnabled), cfg.SocksAllowlist,
 		boolToInt(cfg.CFEnabled), cfg.CFDomain, cfg.CFCleanIP, cfg.Hy2UpMbps, cfg.Hy2DownMbps,
 		cfg.GitHubRepo, cfg.GitHubToken,
+		cfg.IPAPIIsKey, cfg.ProxyCheckKey, cfg.ScamalyticsUser, cfg.ScamalyticsKey, cfg.IP2LocationKey,
 		cfg.UpdatedAt.UTC().Format(time.RFC3339))
 	return err
 }

@@ -234,6 +234,8 @@ describe('Aimili 网关中文控制台验收测试', () => {
 
     const text = wrapper.text()
     expect(text).toContain('活跃出口')
+    expect(text).toContain('一键订阅 / 扫码')
+    expect(text).toContain('出口链路健康度')
     expect(text).toContain('出口 1')
     expect(text).toContain('出口 4')
     expect(text).toContain('SOCKS5H 代理池')

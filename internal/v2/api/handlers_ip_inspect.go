@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -79,19 +80,29 @@ type ipInspectCacheEntry struct {
 	cachedAt time.Time
 }
 
+type ipIntelKeys struct {
+	IPAPIIsKey      string
+	ProxyCheckKey   string
+	ScamalyticsUser string
+	ScamalyticsKey  string
+	IP2LocationKey  string
+}
+
 type ipInspectEndpoints struct {
-	ipAPI       func(ip string) string
-	proxyCheck  func(ip string) string
-	ipQuery     func(ip string) string
-	scamalytics func(ip string) string
-	ipAPIIs     func(ip string) string
-	ip2Location func(ip string) string
-	ipInfoBB    func(ip string) string
+	ipAPI          func(ip string) string
+	proxyCheck     func(ip, key string) string
+	ipQuery        func(ip string) string
+	scamalytics    func(ip string) string
+	scamalyticsAPI func(ip, user, key string) string
+	ipAPIIs        func(ip, key string) string
+	ip2Location    func(ip, key string) string
+	ipInfoBB       func(ip string) string
 }
 
 type ipInspectState struct {
 	mu         sync.Mutex
 	cache      map[string]ipInspectCacheEntry
+	keys       ipIntelKeys
 	httpClient *http.Client
 	endpoints  ipInspectEndpoints
 }
@@ -106,8 +117,12 @@ func newIPInspectState() *ipInspectState {
 			ipAPI: func(ip string) string {
 				return fmt.Sprintf("http://ip-api.com/json/%s?fields=status,message,country,countryCode,regionName,city,isp,org,as,mobile,proxy,hosting,query&lang=zh-CN", url.PathEscape(ip))
 			},
-			proxyCheck: func(ip string) string {
-				return fmt.Sprintf("https://proxycheck.io/v2/%s?vpn=1&asn=1&risk=1", url.PathEscape(ip))
+			proxyCheck: func(ip, key string) string {
+				u := fmt.Sprintf("https://proxycheck.io/v2/%s?vpn=1&asn=1&risk=1", url.PathEscape(ip))
+				if strings.TrimSpace(key) != "" {
+					u += "&key=" + url.QueryEscape(strings.TrimSpace(key))
+				}
+				return u
 			},
 			ipQuery: func(ip string) string {
 				return fmt.Sprintf("https://api.ipquery.io/%s", url.PathEscape(ip))
@@ -115,17 +130,45 @@ func newIPInspectState() *ipInspectState {
 			scamalytics: func(ip string) string {
 				return fmt.Sprintf("https://scamalytics.com/ip/%s", url.PathEscape(ip))
 			},
-			ipAPIIs: func(ip string) string {
-				return fmt.Sprintf("https://api.ipapi.is/?q=%s", url.QueryEscape(ip))
+			scamalyticsAPI: func(ip, user, key string) string {
+				return fmt.Sprintf("https://api11.scamalytics.com/v3/%s/?key=%s&ip=%s",
+					url.PathEscape(strings.TrimSpace(user)),
+					url.QueryEscape(strings.TrimSpace(key)),
+					url.QueryEscape(ip))
 			},
-			ip2Location: func(ip string) string {
-				return fmt.Sprintf("https://api.ip2location.io/?ip=%s", url.QueryEscape(ip))
+			ipAPIIs: func(ip, key string) string {
+				u := fmt.Sprintf("https://api.ipapi.is/?q=%s", url.QueryEscape(ip))
+				if strings.TrimSpace(key) != "" {
+					u += "&key=" + url.QueryEscape(strings.TrimSpace(key))
+				}
+				return u
+			},
+			ip2Location: func(ip, key string) string {
+				u := fmt.Sprintf("https://api.ip2location.io/?ip=%s", url.QueryEscape(ip))
+				if strings.TrimSpace(key) != "" {
+					u += "&key=" + url.QueryEscape(strings.TrimSpace(key))
+				}
+				return u
 			},
 			ipInfoBB: func(ip string) string {
 				return fmt.Sprintf("https://blackbox.ipinfo.app/lookup/%s", url.PathEscape(ip))
 			},
 		},
 	}
+}
+
+func (st *ipInspectState) setKeys(keys ipIntelKeys) {
+	st.mu.Lock()
+	st.keys = keys
+	// Clear cached reports so new API keys take effect immediately on next inspection.
+	st.cache = make(map[string]ipInspectCacheEntry)
+	st.mu.Unlock()
+}
+
+func (st *ipInspectState) getKeys() ipIntelKeys {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.keys
 }
 
 func isPublicUnicastIP(ip net.IP) bool {
@@ -216,10 +259,10 @@ func (st *ipInspectState) queryIPAPI(ctx context.Context, ip string) IPSourceRep
 	return rep
 }
 
-func (st *ipInspectState) queryProxyCheck(ctx context.Context, ip string) IPSourceReport {
+func (st *ipInspectState) queryProxyCheck(ctx context.Context, ip string, keys ipIntelKeys) IPSourceReport {
 	t0 := time.Now()
 	rep := IPSourceReport{Source: "proxycheck.io"}
-	body, err := st.fetchBody(ctx, st.endpoints.proxyCheck(ip))
+	body, err := st.fetchBody(ctx, st.endpoints.proxyCheck(ip, keys.ProxyCheckKey))
 	rep.LatencyMs = time.Since(t0).Milliseconds()
 	if err != nil {
 		rep.Error = humanizeTunnelError(err)
@@ -323,10 +366,27 @@ func (st *ipInspectState) queryIPQuery(ctx context.Context, ip string) IPSourceR
 	return rep
 }
 
-func (st *ipInspectState) queryIPAPIIs(ctx context.Context, ip string) IPSourceReport {
+var abuserFloatRe = regexp.MustCompile(`(\d+(?:\.\d+)?)`)
+
+func parseAbuserScoreTo100(raw string) (int, bool) {
+	m := abuserFloatRe.FindStringSubmatch(strings.TrimSpace(raw))
+	if len(m) != 2 {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	if f <= 1.0 {
+		return clampInt(int(math.Round(f*100)), 0, 100), true
+	}
+	return clampInt(int(math.Round(f)), 0, 100), true
+}
+
+func (st *ipInspectState) queryIPAPIIs(ctx context.Context, ip string, keys ipIntelKeys) IPSourceReport {
 	t0 := time.Now()
 	rep := IPSourceReport{Source: "ipapi.is"}
-	body, err := st.fetchBody(ctx, st.endpoints.ipAPIIs(ip))
+	body, err := st.fetchBody(ctx, st.endpoints.ipAPIIs(ip, keys.IPAPIIsKey))
 	rep.LatencyMs = time.Since(t0).Milliseconds()
 	if err != nil {
 		rep.Error = humanizeTunnelError(err)
@@ -378,22 +438,35 @@ func (st *ipInspectState) queryIPAPIIs(ctx context.Context, ip string) IPSourceR
 			rep.City = firstNonEmptyStr(rep.City, loc.City)
 		}
 	}
-	if compRaw, ok := raw["company"]; ok && rep.ISP == "" {
+	var maxAbuserScore = -1
+	if compRaw, ok := raw["company"]; ok {
 		var comp struct {
-			Name string `json:"name"`
-			Type string `json:"type"`
+			Name        string `json:"name"`
+			Type        string `json:"type"`
+			AbuserScore string `json:"abuser_score"`
 		}
 		if json.Unmarshal(compRaw, &comp) == nil {
-			rep.ISP = strings.TrimSpace(comp.Name)
+			if rep.ISP == "" {
+				rep.ISP = strings.TrimSpace(comp.Name)
+			}
+			if sc, ok := parseAbuserScoreTo100(comp.AbuserScore); ok && sc > maxAbuserScore {
+				maxAbuserScore = sc
+			}
 		}
 	}
-	if asnRaw, ok := raw["asn"]; ok && rep.ASN == "" {
+	if asnRaw, ok := raw["asn"]; ok {
 		var asn struct {
-			ASN int    `json:"asn"`
-			Org string `json:"org"`
+			ASN         int    `json:"asn"`
+			Org         string `json:"org"`
+			AbuserScore string `json:"abuser_score"`
 		}
-		if json.Unmarshal(asnRaw, &asn) == nil && asn.ASN > 0 {
-			rep.ASN = fmt.Sprintf("AS%d %s", asn.ASN, strings.TrimSpace(asn.Org))
+		if json.Unmarshal(asnRaw, &asn) == nil {
+			if rep.ASN == "" && asn.ASN > 0 {
+				rep.ASN = fmt.Sprintf("AS%d %s", asn.ASN, strings.TrimSpace(asn.Org))
+			}
+			if sc, ok := parseAbuserScoreTo100(asn.AbuserScore); ok && sc > maxAbuserScore {
+				maxAbuserScore = sc
+			}
 		}
 	}
 	rep.IsDatacenter = readBoolPtr("is_datacenter")
@@ -401,6 +474,14 @@ func (st *ipInspectState) queryIPAPIIs(ctx context.Context, ip string) IPSourceR
 	rep.IsVPN = readBoolPtr("is_vpn")
 	rep.IsTor = readBoolPtr("is_tor")
 	rep.IsMobile = readBoolPtr("is_mobile")
+	isAbuser := readBoolPtr("is_abuser")
+	if maxAbuserScore >= 0 {
+		score := maxAbuserScore
+		if isAbuser != nil && *isAbuser && score < 70 {
+			score = 70
+		}
+		rep.RiskScore = intPtr(score)
+	}
 
 	if rep.CountryCode == "" && rep.Country != "" {
 		rep.CountryCode = countryNameToCode(rep.Country)
@@ -419,9 +500,43 @@ var (
 	scamRiskRe  = regexp.MustCompile(`"risk"\s*:\s*"([^"]+)"`)
 )
 
-func (st *ipInspectState) queryScamalytics(ctx context.Context, ip string) IPSourceReport {
+func (st *ipInspectState) queryScamalytics(ctx context.Context, ip string, keys ipIntelKeys) IPSourceReport {
 	t0 := time.Now()
 	rep := IPSourceReport{Source: "scamalytics.com"}
+	// Prefer official JSON API when user configured free Scamalytics credentials.
+	if keys.ScamalyticsUser != "" && keys.ScamalyticsKey != "" && st.endpoints.scamalyticsAPI != nil {
+		if body, err := st.fetchBody(ctx, st.endpoints.scamalyticsAPI(ip, keys.ScamalyticsUser, keys.ScamalyticsKey)); err == nil {
+			var apiResp struct {
+				Status       string `json:"status"`
+				Score        *int   `json:"score"`
+				Risk         string `json:"risk"`
+				IsDatacenter *bool  `json:"is_datacenter"`
+				IsVPN        *bool  `json:"is_vpn"`
+				IsProxy      *bool  `json:"is_proxy"`
+				IsTor        *bool  `json:"is_tor"`
+			}
+			if json.Unmarshal(body, &apiResp) == nil && apiResp.Score != nil {
+				rep.LatencyMs = time.Since(t0).Milliseconds()
+				rep.OK = true
+				rep.RiskScore = intPtr(clampInt(*apiResp.Score, 0, 100))
+				rep.IsDatacenter = apiResp.IsDatacenter
+				rep.IsVPN = apiResp.IsVPN
+				rep.IsProxy = apiResp.IsProxy
+				rep.IsTor = apiResp.IsTor
+				switch strings.ToLower(strings.TrimSpace(apiResp.Risk)) {
+				case "very high":
+					rep.ProxyType = "极高欺诈风险（官方 API）"
+				case "high":
+					rep.ProxyType = "高欺诈风险（官方 API）"
+				case "medium":
+					rep.ProxyType = "中等欺诈风险（官方 API）"
+				default:
+					rep.ProxyType = "低欺诈风险（官方 API）"
+				}
+				return rep
+			}
+		}
+	}
 	if st.endpoints.scamalytics == nil {
 		rep.Error = "未配置数据源"
 		return rep
@@ -541,10 +656,10 @@ func countryNameToCode(name string) string {
 	}
 }
 
-func (st *ipInspectState) queryIP2Location(ctx context.Context, ip string) IPSourceReport {
+func (st *ipInspectState) queryIP2Location(ctx context.Context, ip string, keys ipIntelKeys) IPSourceReport {
 	t0 := time.Now()
 	rep := IPSourceReport{Source: "ip2location.io"}
-	body, err := st.fetchBody(ctx, st.endpoints.ip2Location(ip))
+	body, err := st.fetchBody(ctx, st.endpoints.ip2Location(ip, keys.IP2LocationKey))
 	rep.LatencyMs = time.Since(t0).Milliseconds()
 	if err != nil {
 		rep.Error = humanizeTunnelError(err)
@@ -592,15 +707,16 @@ func (st *ipInspectState) inspect(ctx context.Context, ip string, forceRefresh b
 	}
 	st.mu.Unlock()
 
+	keys := st.getKeys()
 	results := make([]IPSourceReport, 7)
 	var wg sync.WaitGroup
 	wg.Add(7)
-	go func() { defer wg.Done(); results[0] = st.queryScamalytics(ctx, ip) }()
-	go func() { defer wg.Done(); results[1] = st.queryProxyCheck(ctx, ip) }()
+	go func() { defer wg.Done(); results[0] = st.queryScamalytics(ctx, ip, keys) }()
+	go func() { defer wg.Done(); results[1] = st.queryProxyCheck(ctx, ip, keys) }()
 	go func() { defer wg.Done(); results[2] = st.queryIPQuery(ctx, ip) }()
 	go func() { defer wg.Done(); results[3] = st.queryIPAPI(ctx, ip) }()
-	go func() { defer wg.Done(); results[4] = st.queryIPAPIIs(ctx, ip) }()
-	go func() { defer wg.Done(); results[5] = st.queryIP2Location(ctx, ip) }()
+	go func() { defer wg.Done(); results[4] = st.queryIPAPIIs(ctx, ip, keys) }()
+	go func() { defer wg.Done(); results[5] = st.queryIP2Location(ctx, ip, keys) }()
 	go func() { defer wg.Done(); results[6] = st.queryIPInfoBlackbox(ctx, ip) }()
 	wg.Wait()
 
@@ -871,4 +987,99 @@ func (s *Server) handleIPInspect(w http.ResponseWriter, r *http.Request) {
 	forceRefresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
 	rep := s.ipInspectState.inspect(r.Context(), parsed.String(), forceRefresh)
 	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) ipKeysStatusPayload(k ipIntelKeys) map[string]any {
+	configured := 0
+	if k.IPAPIIsKey != "" {
+		configured++
+	}
+	if k.ProxyCheckKey != "" {
+		configured++
+	}
+	if k.ScamalyticsUser != "" && k.ScamalyticsKey != "" {
+		configured++
+	}
+	if k.IP2LocationKey != "" {
+		configured++
+	}
+	return map[string]any{
+		"has_ipapi_is_key":    k.IPAPIIsKey != "",
+		"has_proxycheck_key":  k.ProxyCheckKey != "",
+		"has_scamalytics_key": k.ScamalyticsUser != "" && k.ScamalyticsKey != "",
+		"scamalytics_user":    k.ScamalyticsUser,
+		"has_ip2location_key": k.IP2LocationKey != "",
+		"configured_count":    configured,
+	}
+}
+
+func (s *Server) handleIPKeysGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.ipKeysStatusPayload(s.ipInspectState.getKeys()))
+}
+
+func (s *Server) handleIPKeysPut(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IPAPIIsKey       *string `json:"ipapi_is_key"`
+		ClearIPAPIIs     bool    `json:"clear_ipapi_is"`
+		ProxyCheckKey    *string `json:"proxycheck_key"`
+		ClearProxyCheck  bool    `json:"clear_proxycheck"`
+		ScamalyticsUser  *string `json:"scamalytics_user"`
+		ScamalyticsKey   *string `json:"scamalytics_key"`
+		ClearScamalytics bool    `json:"clear_scamalytics"`
+		IP2LocationKey   *string `json:"ip2location_key"`
+		ClearIP2Location bool    `json:"clear_ip2location"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式无效")
+		return
+	}
+
+	keys := s.ipInspectState.getKeys()
+	if req.ClearIPAPIIs {
+		keys.IPAPIIsKey = ""
+	} else if req.IPAPIIsKey != nil && strings.TrimSpace(*req.IPAPIIsKey) != "" {
+		keys.IPAPIIsKey = strings.TrimSpace(*req.IPAPIIsKey)
+	}
+	if req.ClearProxyCheck {
+		keys.ProxyCheckKey = ""
+	} else if req.ProxyCheckKey != nil && strings.TrimSpace(*req.ProxyCheckKey) != "" {
+		keys.ProxyCheckKey = strings.TrimSpace(*req.ProxyCheckKey)
+	}
+	if req.ClearScamalytics {
+		keys.ScamalyticsUser = ""
+		keys.ScamalyticsKey = ""
+	} else {
+		if req.ScamalyticsUser != nil {
+			keys.ScamalyticsUser = strings.TrimSpace(*req.ScamalyticsUser)
+		}
+		if req.ScamalyticsKey != nil && strings.TrimSpace(*req.ScamalyticsKey) != "" {
+			keys.ScamalyticsKey = strings.TrimSpace(*req.ScamalyticsKey)
+		}
+	}
+	if req.ClearIP2Location {
+		keys.IP2LocationKey = ""
+	} else if req.IP2LocationKey != nil && strings.TrimSpace(*req.IP2LocationKey) != "" {
+		keys.IP2LocationKey = strings.TrimSpace(*req.IP2LocationKey)
+	}
+
+	if s.cfg.Store != nil {
+		cur, _, err := s.cfg.Store.GetV2SubscriptionConfig(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取配置失败："+humanizeTunnelError(err))
+			return
+		}
+		cur.IPAPIIsKey = keys.IPAPIIsKey
+		cur.ProxyCheckKey = keys.ProxyCheckKey
+		cur.ScamalyticsUser = keys.ScamalyticsUser
+		cur.ScamalyticsKey = keys.ScamalyticsKey
+		cur.IP2LocationKey = keys.IP2LocationKey
+		cur.UpdatedAt = time.Now().UTC()
+		if err := s.cfg.Store.SaveV2SubscriptionConfig(r.Context(), cur); err != nil {
+			writeErr(w, http.StatusInternalServerError, "保存 IP 情报 API Key 失败："+humanizeTunnelError(err))
+			return
+		}
+	}
+
+	s.ipInspectState.setKeys(keys)
+	writeJSON(w, http.StatusOK, s.ipKeysStatusPayload(keys))
 }

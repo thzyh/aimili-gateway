@@ -241,6 +241,15 @@ export interface IPInspectReport {
   checked_at: string
 }
 
+export interface IPKeysStatus {
+  has_ipapi_is_key: boolean
+  has_proxycheck_key: boolean
+  has_scamalytics_key: boolean
+  scamalytics_user: string
+  has_ip2location_key: boolean
+  configured_count: number
+}
+
 export interface SlotShareInfo {
   slot_id: string
   protocol: string
@@ -642,6 +651,22 @@ export const v2Api = {
     if (refresh) params.set('refresh', '1')
     return request<IPInspectReport>(`/api/v2/ip/inspect?${params.toString()}`)
   },
+  getIPKeys: () => request<IPKeysStatus>('/api/v2/ip/keys'),
+  updateIPKeys: (payload: {
+    ipapi_is_key?: string
+    clear_ipapi_is?: boolean
+    proxycheck_key?: string
+    clear_proxycheck?: boolean
+    scamalytics_user?: string
+    scamalytics_key?: string
+    clear_scamalytics?: boolean
+    ip2location_key?: string
+    clear_ip2location?: boolean
+  }) =>
+    request<IPKeysStatus>('/api/v2/ip/keys', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   updateSubscriptionSettings: (payload: {
     public_host?: string
     domain?: string

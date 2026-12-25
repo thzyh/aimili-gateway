@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +20,10 @@ func TestHandleIPInspectCrossVerificationAndCache(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ip":"221.29.9.12","isp":{"asn":"AS17676","isp":"SoftBank Corp."},"location":{"country":"Japan","country_code":"JP","state":"Tokyo","city":"Tokyo"},"risk":{"is_mobile":false,"is_vpn":false,"is_tor":false,"is_proxy":false,"is_datacenter":false,"risk_score":0}}`))
 	})
 	mux.HandleFunc("/ipapi-is", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("key") != "" {
+			_, _ = w.Write([]byte(`{"ip":"221.29.9.12","is_datacenter":false,"is_proxy":false,"is_vpn":false,"company":{"name":"SOFTBANK Corp.","abuser_score":"0.0120 (Low)"},"asn":{"asn":17676,"org":"SoftBank Corp.","abuser_score":"0.0200 (Low)"},"location":{"country":"Japan","country_code":"JP","state":"Tokyo","city":"Tokyo"}}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"ip":"221.29.9.12","hostname":"softbank221029009012.bbtec.net","company":"SOFTBANK Corp.","asn":"AS17676 SoftBank Mobile Corp.","city":"Tokyo","region":"Tokyo","country":"Japan"}`))
 	})
 	mux.HandleFunc("/ip2loc", func(w http.ResponseWriter, r *http.Request) {
@@ -37,11 +42,11 @@ func TestHandleIPInspectCrossVerificationAndCache(t *testing.T) {
 	srv.ipInspectState.httpClient = upstream.Client()
 	srv.ipInspectState.endpoints = ipInspectEndpoints{
 		ipAPI:       func(string) string { return upstream.URL + "/ipapi-com" },
-		proxyCheck:  func(string) string { return upstream.URL + "/proxycheck" },
+		proxyCheck:  func(ip, key string) string { return upstream.URL + "/proxycheck?key=" + key },
 		ipQuery:     func(string) string { return upstream.URL + "/ipquery" },
 		scamalytics: func(string) string { return upstream.URL + "/scamalytics" },
-		ipAPIIs:     func(string) string { return upstream.URL + "/ipapi-is" },
-		ip2Location: func(string) string { return upstream.URL + "/ip2loc" },
+		ipAPIIs:     func(ip, key string) string { return upstream.URL + "/ipapi-is?key=" + key },
+		ip2Location: func(ip, key string) string { return upstream.URL + "/ip2loc?key=" + key },
 		ipInfoBB:    func(string) string { return upstream.URL + "/ipinfo-bb" },
 	}
 
@@ -93,5 +98,28 @@ func TestHandleIPInspectCrossVerificationAndCache(t *testing.T) {
 	}
 	if !rep2.Cached {
 		t.Fatalf("expected Cached=true on second call")
+	}
+
+	// Configure ipapi.is free key via PUT /api/v2/ip/keys -> clears cache & unlocks 4th risk score!
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v2/ip/keys", strings.NewReader(`{"ipapi_is_key":"free-demo-key"}`))
+	putRec := httptest.NewRecorder()
+	srv.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on PUT /api/v2/ip/keys, got %d: %s", putRec.Code, putRec.Body.String())
+	}
+
+	req3 := httptest.NewRequest(http.MethodGet, "/api/v2/ip/inspect?ip=221.29.9.12", nil)
+	rec3 := httptest.NewRecorder()
+	srv.ServeHTTP(rec3, req3)
+	var rep3 IPInspectReport
+	if err := json.Unmarshal(rec3.Body.Bytes(), &rep3); err != nil {
+		t.Fatalf("decode 3 failed: %v", err)
+	}
+	if rep3.Cached {
+		t.Fatalf("expected cache invalidated after updating API keys")
+	}
+	// Now 4 risk scores: scamalytics(3), proxycheck(66), ipquery(0), ipapi.is(2) -> (3+66+0+2)/4 = 17
+	if rep3.CompositeRiskScore != 17 {
+		t.Fatalf("expected 4-source average risk 17 after ipapi.is key enabled, got %d", rep3.CompositeRiskScore)
 	}
 }
