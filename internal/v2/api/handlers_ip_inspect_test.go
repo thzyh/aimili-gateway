@@ -24,6 +24,12 @@ func TestHandleIPInspectCrossVerificationAndCache(t *testing.T) {
 	mux.HandleFunc("/ip2loc", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"ip":"221.29.9.12","country_code":"JP","country_name":"Japan","region_name":"Tokyo","city_name":"Tokyo","asn":"17676","as":"SoftBank Corp.","is_proxy":false}`))
 	})
+	mux.HandleFunc("/scamalytics", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<html><pre>{"ip":"221.29.9.12","score":"3","risk":"low"}</pre></html>`))
+	})
+	mux.HandleFunc("/ipinfo-bb", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("N"))
+	})
 	upstream := httptest.NewServer(mux)
 	defer upstream.Close()
 
@@ -33,8 +39,10 @@ func TestHandleIPInspectCrossVerificationAndCache(t *testing.T) {
 		ipAPI:       func(string) string { return upstream.URL + "/ipapi-com" },
 		proxyCheck:  func(string) string { return upstream.URL + "/proxycheck" },
 		ipQuery:     func(string) string { return upstream.URL + "/ipquery" },
+		scamalytics: func(string) string { return upstream.URL + "/scamalytics" },
 		ipAPIIs:     func(string) string { return upstream.URL + "/ipapi-is" },
 		ip2Location: func(string) string { return upstream.URL + "/ip2loc" },
+		ipInfoBB:    func(string) string { return upstream.URL + "/ipinfo-bb" },
 	}
 
 	// Reject private IP cleanly in Chinese.
@@ -59,14 +67,14 @@ func TestHandleIPInspectCrossVerificationAndCache(t *testing.T) {
 	if rep.Cached {
 		t.Fatalf("expected Cached=false on first call")
 	}
-	if rep.SourcesOK != 5 || rep.ConsensusCountryCode != "JP" || rep.ConsensusCountry != "日本" {
+	if rep.SourcesOK != 7 || rep.ConsensusCountryCode != "JP" || rep.ConsensusCountry != "日本" {
 		t.Fatalf("unexpected consensus: %+v", rep)
 	}
 	if rep.NetworkType != "residential" {
 		t.Fatalf("expected residential network_type, got %q", rep.NetworkType)
 	}
-	if rep.CompositeRiskScore != 33 || rep.RiskLevel != "medium" {
-		t.Fatalf("expected average risk (66+0)/2=33 medium, got score=%d level=%s", rep.CompositeRiskScore, rep.RiskLevel)
+	if rep.CompositeRiskScore != 23 || rep.RiskLevel != "low" {
+		t.Fatalf("expected 3-source average risk (3+66+0)/3=23 low, got score=%d level=%s", rep.CompositeRiskScore, rep.RiskLevel)
 	}
 	if rep.GeoConsistent {
 		t.Fatalf("expected GeoConsistent=false due to Minato vs Tokyo city divergence")

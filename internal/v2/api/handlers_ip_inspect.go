@@ -8,7 +8,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +20,7 @@ const (
 	ipInspectCacheTTL     = 6 * time.Hour
 	ipInspectCacheMaxSize = 128
 	ipInspectSourceLimit  = 32 * 1024
+	ipInspectHTMLLimit    = 96 * 1024
 	ipInspectTimeout      = 4500 * time.Millisecond
 )
 
@@ -80,8 +83,10 @@ type ipInspectEndpoints struct {
 	ipAPI       func(ip string) string
 	proxyCheck  func(ip string) string
 	ipQuery     func(ip string) string
+	scamalytics func(ip string) string
 	ipAPIIs     func(ip string) string
 	ip2Location func(ip string) string
+	ipInfoBB    func(ip string) string
 }
 
 type ipInspectState struct {
@@ -107,11 +112,17 @@ func newIPInspectState() *ipInspectState {
 			ipQuery: func(ip string) string {
 				return fmt.Sprintf("https://api.ipquery.io/%s", url.PathEscape(ip))
 			},
+			scamalytics: func(ip string) string {
+				return fmt.Sprintf("https://scamalytics.com/ip/%s", url.PathEscape(ip))
+			},
 			ipAPIIs: func(ip string) string {
 				return fmt.Sprintf("https://api.ipapi.is/?q=%s", url.QueryEscape(ip))
 			},
 			ip2Location: func(ip string) string {
 				return fmt.Sprintf("https://api.ip2location.io/?ip=%s", url.QueryEscape(ip))
+			},
+			ipInfoBB: func(ip string) string {
+				return fmt.Sprintf("https://blackbox.ipinfo.app/lookup/%s", url.PathEscape(ip))
 			},
 		},
 	}
@@ -128,21 +139,23 @@ func isPublicUnicastIP(ip net.IP) bool {
 	return true
 }
 
-func (st *ipInspectState) fetchBody(ctx context.Context, rawURL string) ([]byte, error) {
+func (st *ipInspectState) fetchBodyLimit(ctx context.Context, rawURL string, maxBytes int64, accept string) ([]byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, ipInspectTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "Aimili-Gateway/2.3")
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
 	resp, err := st.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, ipInspectSourceLimit))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -150,6 +163,10 @@ func (st *ipInspectState) fetchBody(ctx context.Context, rawURL string) ([]byte,
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	return body, nil
+}
+
+func (st *ipInspectState) fetchBody(ctx context.Context, rawURL string) ([]byte, error) {
+	return st.fetchBodyLimit(ctx, rawURL, ipInspectSourceLimit, "application/json")
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -385,12 +402,143 @@ func (st *ipInspectState) queryIPAPIIs(ctx context.Context, ip string) IPSourceR
 	rep.IsTor = readBoolPtr("is_tor")
 	rep.IsMobile = readBoolPtr("is_mobile")
 
+	if rep.CountryCode == "" && rep.Country != "" {
+		rep.CountryCode = countryNameToCode(rep.Country)
+	}
 	if rep.Country == "" && rep.ISP == "" && rep.ASN == "" {
 		rep.Error = "未返回有效情报字段"
 		return rep
 	}
 	rep.OK = true
 	return rep
+}
+
+var (
+	scamScoreRe = regexp.MustCompile(`"score"\s*:\s*"?(\d+)"?`)
+	scamTitleRe = regexp.MustCompile(`Fraud Score:\s*(\d+)`)
+	scamRiskRe  = regexp.MustCompile(`"risk"\s*:\s*"([^"]+)"`)
+)
+
+func (st *ipInspectState) queryScamalytics(ctx context.Context, ip string) IPSourceReport {
+	t0 := time.Now()
+	rep := IPSourceReport{Source: "scamalytics.com"}
+	if st.endpoints.scamalytics == nil {
+		rep.Error = "未配置数据源"
+		return rep
+	}
+	body, err := st.fetchBodyLimit(ctx, st.endpoints.scamalytics(ip), ipInspectHTMLLimit, "text/html,application/xhtml+xml")
+	rep.LatencyMs = time.Since(t0).Milliseconds()
+	if err != nil {
+		rep.Error = humanizeTunnelError(err)
+		return rep
+	}
+	text := string(body)
+	var scoreStr string
+	if m := scamScoreRe.FindStringSubmatch(text); len(m) == 2 {
+		scoreStr = m[1]
+	} else if m := scamTitleRe.FindStringSubmatch(text); len(m) == 2 {
+		scoreStr = m[1]
+	}
+	if scoreStr == "" {
+		rep.Error = "未解析到欺诈分"
+		return rep
+	}
+	score, err := strconv.Atoi(scoreStr)
+	if err != nil {
+		rep.Error = "欺诈分格式异常"
+		return rep
+	}
+	score = clampInt(score, 0, 100)
+	rep.OK = true
+	rep.RiskScore = intPtr(score)
+	if m := scamRiskRe.FindStringSubmatch(text); len(m) == 2 {
+		switch strings.ToLower(strings.TrimSpace(m[1])) {
+		case "very high":
+			rep.ProxyType = "极高欺诈风险"
+			rep.IsProxy = boolPtr(true)
+		case "high":
+			rep.ProxyType = "高欺诈风险"
+			rep.IsProxy = boolPtr(true)
+		case "medium":
+			rep.ProxyType = "中等欺诈风险"
+		default:
+			rep.ProxyType = "低欺诈风险"
+			rep.IsProxy = boolPtr(false)
+		}
+	}
+	return rep
+}
+
+func (st *ipInspectState) queryIPInfoBlackbox(ctx context.Context, ip string) IPSourceReport {
+	t0 := time.Now()
+	rep := IPSourceReport{Source: "blackbox.ipinfo.app"}
+	if st.endpoints.ipInfoBB == nil {
+		rep.Error = "未配置数据源"
+		return rep
+	}
+	body, err := st.fetchBodyLimit(ctx, st.endpoints.ipInfoBB(ip), 256, "text/plain")
+	rep.LatencyMs = time.Since(t0).Milliseconds()
+	if err != nil {
+		rep.Error = humanizeTunnelError(err)
+		return rep
+	}
+	ans := strings.ToUpper(strings.TrimSpace(string(body)))
+	if ans != "Y" && ans != "N" {
+		rep.Error = "未返回有效判定"
+		return rep
+	}
+	rep.OK = true
+	isProxy := ans == "Y"
+	rep.IsProxy = boolPtr(isProxy)
+	if isProxy {
+		rep.ProxyType = "IPinfo 黑盒命中代理/机房"
+	}
+	return rep
+}
+
+func countryNameToCode(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "japan", "日本":
+		return "JP"
+	case "south korea", "korea", "republic of korea", "韩国":
+		return "KR"
+	case "thailand", "泰国":
+		return "TH"
+	case "vietnam", "viet nam", "越南":
+		return "VN"
+	case "united states", "united states of america", "usa", "美国":
+		return "US"
+	case "singapore", "新加坡":
+		return "SG"
+	case "hong kong", "中国香港":
+		return "HK"
+	case "taiwan", "中国台湾":
+		return "TW"
+	case "united kingdom", "great britain", "英国":
+		return "GB"
+	case "germany", "德国":
+		return "DE"
+	case "netherlands", "荷兰":
+		return "NL"
+	case "canada", "加拿大":
+		return "CA"
+	case "australia", "澳大利亚":
+		return "AU"
+	case "france", "法国":
+		return "FR"
+	case "indonesia", "印度尼西亚":
+		return "ID"
+	case "malaysia", "马来西亚":
+		return "MY"
+	case "philippines", "菲律宾":
+		return "PH"
+	case "india", "印度":
+		return "IN"
+	case "china", "中国":
+		return "CN"
+	default:
+		return ""
+	}
 }
 
 func (st *ipInspectState) queryIP2Location(ctx context.Context, ip string) IPSourceReport {
@@ -444,14 +592,16 @@ func (st *ipInspectState) inspect(ctx context.Context, ip string, forceRefresh b
 	}
 	st.mu.Unlock()
 
-	results := make([]IPSourceReport, 5)
+	results := make([]IPSourceReport, 7)
 	var wg sync.WaitGroup
-	wg.Add(5)
-	go func() { defer wg.Done(); results[0] = st.queryIPAPI(ctx, ip) }()
+	wg.Add(7)
+	go func() { defer wg.Done(); results[0] = st.queryScamalytics(ctx, ip) }()
 	go func() { defer wg.Done(); results[1] = st.queryProxyCheck(ctx, ip) }()
 	go func() { defer wg.Done(); results[2] = st.queryIPQuery(ctx, ip) }()
-	go func() { defer wg.Done(); results[3] = st.queryIPAPIIs(ctx, ip) }()
-	go func() { defer wg.Done(); results[4] = st.queryIP2Location(ctx, ip) }()
+	go func() { defer wg.Done(); results[3] = st.queryIPAPI(ctx, ip) }()
+	go func() { defer wg.Done(); results[4] = st.queryIPAPIIs(ctx, ip) }()
+	go func() { defer wg.Done(); results[5] = st.queryIP2Location(ctx, ip) }()
+	go func() { defer wg.Done(); results[6] = st.queryIPInfoBlackbox(ctx, ip) }()
 	wg.Wait()
 
 	rep := aggregateIPInspectReports(ip, results, time.Now().UTC())

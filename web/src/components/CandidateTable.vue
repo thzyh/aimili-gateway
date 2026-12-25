@@ -469,36 +469,36 @@ function cooldownRemaining(until?: string | null): string {
               </div>
             </td>
 
-            <td class="px-4 py-2.5 text-right">
-              <div class="inline-flex items-center gap-1.5">
+            <td class="px-4 py-2 text-right">
+              <div class="inline-flex flex-nowrap items-center gap-1.5">
                 <button
                   v-if="node.in_cooldown"
                   type="button"
-                  class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-[#FF4D7D]/35 bg-[#FF4D7D]/10 px-2 text-[11px] text-[#FF4D7D] transition hover:bg-[#FF4D7D]/20"
+                  class="inline-flex h-7 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border border-[#FF4D7D]/35 bg-[#FF4D7D]/10 px-2 text-[11px] text-[#FF4D7D] transition hover:bg-[#FF4D7D]/20"
                   @click="emit('clearCooldown', node.node_id)"
                 >
                   解封
                 </button>
                 <button
                   type="button"
-                  title="五源交叉体检该节点 IP 的归属地、住宅属性与风控分"
-                  class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-[#00F0FF]/25 bg-[#040814]/80 px-2 text-[11px] text-[#00F0FF] transition hover:border-[#00F0FF] hover:bg-[#00F0FF]/12"
+                  title="多源交叉体检该节点 IP 的归属地、住宅属性与风控分"
+                  class="inline-flex h-7 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border border-[#00F0FF]/25 bg-[#040814]/80 px-2 text-[11px] text-[#00F0FF] transition hover:border-[#00F0FF] hover:bg-[#00F0FF]/12"
                   @click="emit('inspectIp', node.ip, `${countryLabel(node.country)} · ${node.ip}`)"
                 >
-                  <ShieldCheck class="h-3 w-3" />
+                  <ShieldCheck class="h-3 w-3 shrink-0" />
                   体检
                 </button>
                 <button
                   type="button"
-                  class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-[#00F0FF]/25 bg-[#040814]/80 px-2.5 text-[11px] text-[#EAF6FF] transition hover:border-[#00F0FF] hover:text-[#00F0FF]"
+                  class="inline-flex h-7 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border border-[#00F0FF]/25 bg-[#040814]/80 px-2 text-[11px] text-[#EAF6FF] transition hover:border-[#00F0FF] hover:text-[#00F0FF]"
                   @click="emit('speedtest', node.node_id)"
                 >
-                  <Gauge class="h-3 w-3" />
+                  <Gauge class="h-3 w-3 shrink-0" />
                   测速
                 </button>
                 <button
                   type="button"
-                  class="inline-flex h-7 cursor-pointer items-center rounded-md border border-[#00FF9D]/35 bg-[#00FF9D]/12 px-2.5 text-[11px] font-medium text-[#00FF9D] transition hover:bg-[#00FF9D]/25"
+                  class="inline-flex h-7 cursor-pointer items-center whitespace-nowrap rounded-md border border-[#00FF9D]/35 bg-[#00FF9D]/12 px-2.5 text-[11px] font-medium text-[#00FF9D] transition hover:bg-[#00FF9D]/25"
                   @click="emit('assignSlot', selectedTargetSlot, node.node_id)"
                 >
                   设为{{ slotDisplayLabel(selectedTargetSlot) }}

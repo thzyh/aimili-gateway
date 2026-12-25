@@ -107,7 +107,7 @@ function onCountryChange(evt: Event) {
 
 <template>
   <!-- h-full flex-col 保证同排两张出口卡片上下高度严格对齐 -->
-  <article class="hud-card hud-card-interactive flex h-full flex-col justify-between p-4">
+  <article class="hud-card hud-card-interactive flex h-full flex-col justify-between p-3.5">
     <div>
       <!-- 顶部：出口编号（无#）、状态、协议与右侧延迟 + 单条复制/扫码快捷按钮 -->
       <div class="flex items-start justify-between gap-2">
@@ -185,12 +185,12 @@ function onCountryChange(evt: Event) {
       </div>
 
       <!-- 中部：实时延迟波形面积图 -->
-      <div class="my-3 rounded-lg border border-[#00F0FF]/10 bg-[#040814]/50 px-2 pt-2">
-        <LatencySparkline :points="history" :healthy="slot.health === 'healthy'" :height="38" />
+      <div class="my-2 rounded-lg border border-[#00F0FF]/10 bg-[#040814]/50 px-2 pt-1.5">
+        <LatencySparkline :points="history" :healthy="slot.health === 'healthy'" :height="26" />
       </div>
 
       <!-- 入站协议切换 + 国家锁定（统一 h-7 且严格单行防换行） -->
-      <div class="mb-2.5 flex items-center justify-between gap-2 text-[11px] text-[#8EA9C9]">
+      <div class="mb-2 flex items-center justify-between gap-2 text-[11px] text-[#8EA9C9]">
         <div class="flex min-w-0 items-center gap-1.5">
           <Shield class="h-3.5 w-3.5 shrink-0 text-[#00F0FF]" />
           <select
@@ -221,7 +221,7 @@ function onCountryChange(evt: Event) {
       </div>
 
       <!-- 实时流量统计 + 防老化倒计时 -->
-      <div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8EA9C9]">
+      <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8EA9C9]">
         <div class="inline-flex items-center gap-1.5">
           <ArrowDownUp class="h-3 w-3 text-[#00F0FF]" />
           <span class="tabular-nums">↑ {{ formatBytes(slot.tx_bytes) }}</span>

@@ -39,7 +39,7 @@ async function handleLogout() {
   <div class="cyber-canvas min-h-screen text-[#EAF6FF]">
     <!-- 顶部悬浮玻璃导航条：所有胶囊与操作按钮统一 h-9 像素齐平 -->
     <header class="sticky top-0 z-30 border-b border-[#00F0FF]/18 bg-[#040814]/84 backdrop-blur-md">
-      <div class="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+      <div class="mx-auto flex max-w-[1640px] flex-wrap items-center justify-between gap-2.5 px-4 py-2 sm:px-5">
         <!-- 左侧品牌标识（已去除 v2） -->
         <RouterLink to="/" class="flex items-center gap-2.5 no-underline">
           <div class="flex h-9 w-9 items-center justify-center rounded-xl border border-[#00F0FF]/45 bg-[#00F0FF]/12 text-[#00F0FF]">
@@ -143,7 +143,7 @@ async function handleLogout() {
     </div>
 
     <!-- 主内容区 -->
-    <main class="mx-auto max-w-[1440px] px-4 py-5 sm:px-6">
+    <main class="mx-auto max-w-[1640px] px-4 py-3 sm:px-5">
       <slot />
     </main>
   </div>

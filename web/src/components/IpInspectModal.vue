@@ -153,25 +153,153 @@ async function detectBrowserEgressAndInspect() {
   }
 }
 
+const PLACE_CN: Record<string, string> = {
+  tokyo: '东京',
+  'tokyo metropolis': '东京都',
+  minato: '港区',
+  'minato-ku': '港区',
+  shinjuku: '新宿区',
+  shibuya: '涩谷区',
+  osaka: '大阪',
+  yokohama: '横滨',
+  nagoya: '名古屋',
+  sapporo: '札幌',
+  fukuoka: '福冈',
+  kyoto: '京都',
+  kobe: '神户',
+  chiba: '千叶',
+  saitama: '埼玉',
+  kanagawa: '神奈川',
+  ibaraki: '茨城',
+  seoul: '首尔',
+  busan: '釜山',
+  incheon: '仁川',
+  daegu: '大邱',
+  daejeon: '大田',
+  gwangju: '光州',
+  gyeonggi: '京畿道',
+  'gyeonggi-do': '京畿道',
+  bangkok: '曼谷',
+  'bangkok yai': '曼谷大区',
+  nonthaburi: '暖武里',
+  'mueang nonthaburi': '暖武里府',
+  hanoi: '河内',
+  'ho chi minh city': '胡志明市',
+  'da nang': '岘港',
+  singapore: '新加坡',
+  'hong kong': '香港',
+  taipei: '台北',
+  taichung: '台中',
+  kaohsiung: '高雄',
+  'los angeles': '洛杉矶',
+  'san jose': '圣何塞',
+  'san francisco': '旧金山',
+  'new york': '纽约',
+  seattle: '西雅图',
+  dallas: '达拉斯',
+  chicago: '芝加哥',
+  california: '加利福尼亚',
+  london: '伦敦',
+  frankfurt: '法兰克福',
+  amsterdam: '阿姆斯特丹',
+  paris: '巴黎',
+  sydney: '悉尼',
+  toronto: '多伦多',
+  japan: '日本',
+  'south korea': '韩国',
+  korea: '韩国',
+  thailand: '泰国',
+  vietnam: '越南',
+  'united states': '美国',
+  'united kingdom': '英国',
+  germany: '德国',
+  netherlands: '荷兰',
+  canada: '加拿大',
+  australia: '澳大利亚',
+  france: '法国',
+  indonesia: '印度尼西亚',
+  malaysia: '马来西亚',
+  philippines: '菲律宾',
+  india: '印度',
+}
+
+function localizePlace(name: string | null | undefined): string {
+  const raw = (name ?? '').trim()
+  if (!raw) return ''
+  const hit = PLACE_CN[raw.toLowerCase()]
+  if (hit) return hit
+  return raw
+}
+
+function sourceDisplayName(source: string): string {
+  switch (source) {
+    case 'scamalytics.com':
+      return 'Scamalytics 欺诈库'
+    case 'proxycheck.io':
+      return 'ProxyCheck 风控库'
+    case 'ipquery.io':
+      return 'IPQuery 风险库'
+    case 'ip-api.com':
+      return 'IP-API 归属与属性'
+    case 'ipapi.is':
+      return 'IPAPI.is 反向解析'
+    case 'ip2location.io':
+      return 'IP2Location 地理库'
+    case 'blackbox.ipinfo.app':
+      return 'IPinfo 代理黑盒'
+    default:
+      return source
+  }
+}
+
+const consensusSubLocation = computed(() => {
+  if (!report.value) return '—'
+  const reg = localizePlace(report.value.consensus_region)
+  const city = localizePlace(report.value.consensus_city)
+  const parts = [reg, city].filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx)
+  return parts.length > 0 ? parts.join(' · ') : '—'
+})
+
+const localizedDivergenceNote = computed(() => {
+  const note = report.value?.geo_divergence_note ?? ''
+  if (!note) return ''
+  let out = note
+  for (const [en, zh] of Object.entries(PLACE_CN)) {
+    const re = new RegExp(`\\b${en.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi')
+    out = out.replace(re, zh)
+  }
+  return out
+})
+
 function formatSourceGeo(s: IPSourceReport): string {
   const parts: string[] = []
   if (s.country_code) {
     parts.push(countryLabel(s.country_code))
   } else if (s.country) {
-    parts.push(s.country)
+    parts.push(localizePlace(s.country))
   }
-  const sub = [s.region, s.city].filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx).join(' · ')
+  const reg = localizePlace(s.region)
+  const city = localizePlace(s.city)
+  const sub = [reg, city].filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx).join(' · ')
   if (sub) parts.push(sub)
-  return parts.length > 0 ? parts.join(' / ') : '—'
+  return parts.length > 0 ? parts.join(' / ') : '仅做风控/代理判定'
 }
 
 function formatSourceVerdict(s: IPSourceReport): string {
   if (!s.ok) return s.error || '查询失败'
   const tags: string[] = []
-  if (s.is_tor) tags.push('Tor')
-  if (s.is_vpn) tags.push('VPN')
-  if (s.is_proxy) tags.push(s.proxy_type ? `代理 (${s.proxy_type})` : '代理标记')
-  if (s.is_datacenter) tags.push('机房/托管')
+  if (s.is_tor) tags.push('洋葱路由 (Tor)')
+  if (s.is_vpn) tags.push('VPN 标记')
+  if (s.is_proxy) {
+    if (s.proxy_type) {
+      tags.push(/[\u4e00-\u9fa5]/.test(s.proxy_type) ? s.proxy_type : `代理标记 (${s.proxy_type})`)
+    } else {
+      tags.push('代理标记')
+    }
+  } else if (s.proxy_type && /[\u4e00-\u9fa5]/.test(s.proxy_type)) {
+    tags.push(s.proxy_type)
+  }
+  if (s.is_datacenter) tags.push('机房/托管商宽')
   if (s.is_mobile) tags.push('移动宽带')
   if (tags.length === 0) {
     if (s.is_proxy === false && s.is_datacenter === false) return '纯净家宽（无代理/机房标记）'
@@ -228,7 +356,7 @@ onUnmounted(() => {
             </span>
           </div>
           <p class="mt-0.5 text-xs text-[#8EA9C9]">
-            并行交叉查询 5 个国际情报库，核对地理归属分歧、住宅家宽属性、代理标记与综合风控分
+            并行交叉查询 7 个国际情报库（含 3 个独立 0–100 欺诈风控分源），核对归属地分歧、住宅家宽属性与代理标记
           </p>
         </div>
 
@@ -307,7 +435,7 @@ onUnmounted(() => {
           class="flex flex-col items-center justify-center gap-2 py-12 text-xs text-[#8EA9C9]"
         >
           <RefreshCw class="h-5 w-5 animate-spin text-[#00F0FF]" />
-          <span>正在并行查询 ip-api / proxycheck / ipquery / ipapi.is / ip2location 五大情报库…</span>
+          <span>正在并行查询 Scamalytics / ProxyCheck / IPQuery / IP-API / IPAPI.is / IP2Location / IPinfo 七大情报库…</span>
         </div>
 
         <div
@@ -374,25 +502,25 @@ onUnmounted(() => {
                 class="mt-0.5 truncate font-mono text-[10px] text-[#5B7699]"
                 :title="report.hostname"
               >
-                rDNS: {{ report.hostname }}
+                反向解析：{{ report.hostname }}
               </div>
             </div>
 
-            <!-- 3. 五源共识地理归属 -->
+            <!-- 3. 多源共识地理归属 -->
             <div class="rounded-xl border border-[#00F0FF]/18 bg-[#040814]/75 p-3.5">
               <div class="flex items-center justify-between text-[11px] text-[#8EA9C9]">
-                <span>五源共识归属地</span>
+                <span>多源共识归属地</span>
                 <Globe2 class="h-3.5 w-3.5 text-[#00F0FF]" />
               </div>
               <div class="mt-2 flex items-center gap-2 text-sm font-semibold text-[#EAF6FF]">
                 <CountryFlag v-if="report.consensus_country_code" :code="report.consensus_country_code" />
                 <span class="truncate">
-                  {{ report.consensus_country || '未知' }}
+                  {{ localizePlace(report.consensus_country) || '未知' }}
                   <template v-if="report.consensus_country_code">({{ report.consensus_country_code }})</template>
                 </span>
               </div>
               <div class="mt-1 truncate text-xs text-[#8EA9C9]">
-                {{ [report.consensus_region, report.consensus_city].filter(Boolean).join(' · ') || '—' }}
+                {{ consensusSubLocation }}
               </div>
               <div class="mt-2">
                 <span
@@ -407,16 +535,16 @@ onUnmounted(() => {
                   class="inline-flex items-start gap-1 text-[11px] leading-snug text-[#FFB84D]"
                 >
                   <AlertTriangle class="mt-0.5 h-3 w-3 shrink-0" />
-                  <span>{{ report.geo_divergence_note || '各库定位存在差异' }}</span>
+                  <span>{{ localizedDivergenceNote || '各库定位存在差异' }}</span>
                 </span>
               </div>
             </div>
           </div>
 
-          <!-- 五源明细交叉对比表 -->
+          <!-- 七源明细交叉对比表 -->
           <div class="overflow-hidden rounded-xl border border-[#00F0FF]/16 bg-[#040814]/75">
             <div class="flex items-center justify-between border-b border-[#00F0FF]/12 px-4 py-2.5 text-xs">
-              <span class="font-medium text-[#EAF6FF]">五大情报库交叉验证明细（目标 IP：{{ report.ip }}）</span>
+              <span class="font-medium text-[#EAF6FF]">多源情报库交叉验证明细（目标 IP：{{ report.ip }}）</span>
               <span class="tabular-nums text-[11px] text-[#5B7699]">
                 检测时间 {{ checkedTimeLabel }}{{ report.cached ? '（6小时缓存）' : '（实时）' }}
               </span>
@@ -428,26 +556,26 @@ onUnmounted(() => {
                   <tr class="border-b border-[#00F0FF]/12 bg-[#071124] text-[11px] text-[#8EA9C9]">
                     <th class="px-3.5 py-2">情报源</th>
                     <th class="px-3 py-2">归属地（国家 / 城市）</th>
-                    <th class="px-3 py-2">风控分</th>
+                    <th class="px-3 py-2">风控评分</th>
                     <th class="px-3 py-2">住宅 / 代理判定</th>
                     <th class="px-3.5 py-2 text-right">耗时</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-[#00F0FF]/10">
                   <tr v-for="src in report.sources" :key="src.source" class="hover:bg-[#00F0FF]/[0.03]">
-                    <td class="px-3.5 py-2 font-mono text-[11px] font-medium text-[#EAF6FF]">
+                    <td class="px-3.5 py-2 text-[11px] font-medium text-[#EAF6FF]">
                       <div class="flex items-center gap-1.5">
                         <span
-                          class="inline-block h-1.5 w-1.5 rounded-full"
+                          class="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
                           :class="src.ok ? 'bg-[#00FF9D]' : 'bg-[#FF4D7D]'"
                         />
-                        <span>{{ src.source }}</span>
+                        <span class="whitespace-nowrap">{{ sourceDisplayName(src.source) }}</span>
                       </div>
                     </td>
                     <td class="px-3 py-2 text-[#EAF6FF]">
                       {{ src.ok ? formatSourceGeo(src) : '—' }}
                     </td>
-                    <td class="tabular-nums px-3 py-2 font-semibold">
+                    <td class="tabular-nums px-3 py-2 font-semibold whitespace-nowrap">
                       <span
                         v-if="typeof src.risk_score === 'number'"
                         :class="
@@ -460,7 +588,7 @@ onUnmounted(() => {
                       >
                         {{ src.risk_score }} / 100
                       </span>
-                      <span v-else class="font-normal text-[#5B7699]">—</span>
+                      <span v-else class="text-[11px] font-normal text-[#5B7699]">仅标定属性</span>
                     </td>
                     <td class="px-3 py-2 text-[11px]" :class="src.ok ? 'text-[#8EA9C9]' : 'text-[#FF85A5]'">
                       {{ formatSourceVerdict(src) }}

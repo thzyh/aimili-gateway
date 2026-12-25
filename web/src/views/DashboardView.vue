@@ -422,11 +422,11 @@ async function handleCandidateSpeedtest(nodeId: string) {
 
 <template>
   <CyberShell>
-    <div class="flex flex-col gap-5">
-      <!-- 主控区：items-stretch 保证左右两栏顶边和底边严格齐平 -->
-      <div class="grid grid-cols-1 items-stretch gap-5 min-[960px]:grid-cols-12">
-        <!-- 左侧 8 列：标题行 + 2x2 等高活跃出口 + 可操作热备架构区 -->
-        <div class="flex flex-col gap-4 min-[960px]:col-span-8">
+    <div class="flex flex-col gap-3.5">
+      <!-- 主控区：宽屏 (>=1200px) 左 9 右 3 紧凑齐平；中窄屏 (<1200px) 订阅与健康自动横排，最大限度释放候选节点池可视面积 -->
+      <div class="grid grid-cols-1 items-stretch gap-3.5 min-[1200px]:grid-cols-12">
+        <!-- 左侧 9 列：标题行 + 2x2 紧凑等高活跃出口 + 紧凑热备架构条 -->
+        <div class="flex flex-col gap-3 min-[1200px]:col-span-9">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2 whitespace-nowrap">
               <h1 class="text-base font-semibold tracking-wide text-[#EAF6FF]">活跃出口</h1>
@@ -460,7 +460,7 @@ async function handleCandidateSpeedtest(nodeId: string) {
           </div>
 
           <!-- 2x2 活跃出口卡片网格 -->
-          <div class="grid flex-1 auto-rows-fr grid-cols-1 gap-4 md:grid-cols-2">
+          <div class="grid flex-1 auto-rows-fr grid-cols-1 gap-3 md:grid-cols-2">
             <ExitSlotCard
               v-for="slot in slots"
               :key="slot.slot_id"
@@ -493,7 +493,7 @@ async function handleCandidateSpeedtest(nodeId: string) {
           </div>
 
           <!-- 共享热备池 / 1:1 专属热备在线切换与操控区 -->
-          <section class="hud-card flex flex-col gap-3 px-4 py-3.5">
+          <section class="hud-card flex flex-col gap-2.5 px-3.5 py-2.5">
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div class="flex flex-wrap items-center gap-3">
                 <div class="flex items-center gap-1.5 text-xs font-semibold text-[#EAF6FF]">
@@ -616,12 +616,13 @@ async function handleCandidateSpeedtest(nodeId: string) {
           </section>
         </div>
 
-        <!-- 右侧 4 列：放大版一键三端订阅 + 健康度环形图（与左侧等高） -->
-        <aside class="flex flex-col min-[960px]:col-span-4">
+        <!-- 右侧 3 列：紧凑版一键三端订阅 + 健康度环形图（中窄屏自动并列横排） -->
+        <aside class="flex flex-col min-[1200px]:col-span-3">
           <SubscribeCard
             :sub-info="state.subInfo"
             :router-snap="state.overview?.router ?? null"
             :candidate-stats="state.overview?.candidate_stats ?? null"
+            @zoom-qr="(title, subtitle, uri) => (qrModal = { title, subtitle, uri })"
           />
         </aside>
       </div>
