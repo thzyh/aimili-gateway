@@ -43,13 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/thzyh/aimili-gateway/main/deploy/vp
 curl -fsSL https://raw.githubusercontent.com/thzyh/aimili-gateway/main/deploy/vps/install.sh | sudo bash -s -- --uninstall
 ```
 
-安装完成后：
-- 访问控制台：`https://<你的域名或VPS公网IP>`
-- 查看首次自动生成的管理员账号密码：
-  ```bash
-  sudo cat /var/lib/aimili-gateway/initial-admin.txt
-  ```
-- 登录后建议立即前往 **系统设置 → 修改管理员密码**。
+安装过程中会交互询问是否配置直连域名（用于自动申请 Let's Encrypt 正式 HTTPS 证书），安装完成后终端会**直接打印控制台地址与初始管理员账号密码**（同时备份在 `/var/lib/aimili-gateway/initial-admin.txt`）。登录后建议立即前往 **系统设置 → 修改管理员密码**。
 
 ---
 

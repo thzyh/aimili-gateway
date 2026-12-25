@@ -19,12 +19,15 @@ set -euo pipefail
 #   --skip-os-slim             跳过 OS 层零成本瘦身
 #   --skip-bbr                 跳过 BBR 与小机 Swap 优化
 #   --skip-firewall            跳过 UFW 防火墙放行配置
+#   -y, --non-interactive      非交互模式（跳过域名询问，适合无人值守自动化脚本）
 #   --uninstall                卸载服务与程序文件（默认保留 /var/lib/aimili-gateway 数据目录）
 #   --purge                    配合 --uninstall 一并删除数据目录与系统用户
 
 REPO="${AIMILI_REPO:-thzyh/aimili-gateway}"
 VERSION="${AIMILI_VERSION:-latest}"
 DOMAIN="${AIMILI_DOMAIN:-}"
+DOMAIN_ARG_SET=0
+[[ -n "$DOMAIN" ]] && DOMAIN_ARG_SET=1
 PUBLIC_HOST="${AIMILI_PUBLIC_HOST:-}"
 MEM_LIMIT_MIB="${AIMILI_MEM_LIMIT_MIB:-95}"
 GITHUB_TOKEN="${GITHUB_TOKEN:-}"
@@ -33,6 +36,8 @@ FORCE_OS_SLIM=0
 SKIP_OS_SLIM=0
 SKIP_BBR=0
 SKIP_FIREWALL=0
+NON_INTERACTIVE=0
+BBR_SWAP_DONE=0
 UNINSTALL=0
 PURGE=0
 
@@ -52,21 +57,22 @@ die()  { printf '\033[1;31m[ERR ]\033[0m %s\n' "$*" >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --domain)        DOMAIN="${2:-}"; shift 2 ;;
-    --public-host)   PUBLIC_HOST="${2:-}"; shift 2 ;;
-    --version)       VERSION="${2:-latest}"; shift 2 ;;
-    --repo)          REPO="${2:-$REPO}"; shift 2 ;;
-    --mem-limit-mib) MEM_LIMIT_MIB="${2:-95}"; shift 2 ;;
-    --token)         GITHUB_TOKEN="${2:-}"; shift 2 ;;
-    --os-slim-only)  OS_SLIM_ONLY=1; FORCE_OS_SLIM=1; shift ;;
-    --os-slim)       FORCE_OS_SLIM=1; shift ;;
-    --skip-os-slim)  SKIP_OS_SLIM=1; shift ;;
-    --skip-bbr)      SKIP_BBR=1; shift ;;
-    --skip-firewall) SKIP_FIREWALL=1; shift ;;
-    --uninstall)     UNINSTALL=1; shift ;;
-    --purge)         PURGE=1; shift ;;
+    --domain)              DOMAIN="${2:-}"; DOMAIN_ARG_SET=1; shift 2 ;;
+    --public-host)         PUBLIC_HOST="${2:-}"; shift 2 ;;
+    --version)             VERSION="${2:-latest}"; shift 2 ;;
+    --repo)                REPO="${2:-$REPO}"; shift 2 ;;
+    --mem-limit-mib)       MEM_LIMIT_MIB="${2:-95}"; shift 2 ;;
+    --token)               GITHUB_TOKEN="${2:-}"; shift 2 ;;
+    --os-slim-only)        OS_SLIM_ONLY=1; FORCE_OS_SLIM=1; shift ;;
+    --os-slim)             FORCE_OS_SLIM=1; shift ;;
+    --skip-os-slim)        SKIP_OS_SLIM=1; shift ;;
+    --skip-bbr)            SKIP_BBR=1; shift ;;
+    --skip-firewall)       SKIP_FIREWALL=1; shift ;;
+    -y|--non-interactive)  NON_INTERACTIVE=1; shift ;;
+    --uninstall)           UNINSTALL=1; shift ;;
+    --purge)               PURGE=1; shift ;;
     -h|--help)
-      sed -n '3,24p' "$0" | sed 's/^# \?//'
+      sed -n '3,25p' "$0" | sed 's/^# \?//'
       exit 0
       ;;
     *) die "未知参数: $1（使用 --help 查看说明）" ;;
@@ -95,9 +101,10 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
 fi
 
 setup_bbr_and_swap() {
-  if [[ "$SKIP_BBR" -eq 1 ]]; then
+  if [[ "$SKIP_BBR" -eq 1 || "$BBR_SWAP_DONE" -eq 1 ]]; then
     return 0
   fi
+  BBR_SWAP_DONE=1
   modprobe tcp_bbr 2>/dev/null || true
   if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
     cat >/etc/sysctl.d/99-aimili-bbr.conf <<'EOF'
@@ -213,7 +220,11 @@ EOF
   after_avail="$(free -m | awk '/^Mem:/ {print $7}')"
   saved=$((before_used - after_used))
   ok "OS 层零成本瘦身完成（已屏蔽 ${#disabled_list[@]} 项冗余单元）"
-  ok "内存对比：已用 ${before_used} MiB -> ${after_used} MiB（释放约 ${saved} MiB），可用 ${before_avail} MiB -> ${after_avail} MiB"
+  if [[ "$saved" -gt 0 ]]; then
+    ok "内存对比：已用 ${before_used} MiB -> ${after_used} MiB（释放约 ${saved} MiB），可用 ${before_avail} MiB -> ${after_avail} MiB"
+  else
+    ok "内存状态：已用 ${after_used} MiB / 可用 ${after_avail} MiB（系统此前已处于精简低水位）"
+  fi
 }
 
 if [[ "$OS_SLIM_ONLY" -eq 1 ]]; then
@@ -361,13 +372,67 @@ chmod 755 "${TMP_DIR}/${ASSET_NAME}"
 "${TMP_DIR}/${ASSET_NAME}" --version || die "二进制冒烟自检失败"
 
 # 若未传入域名/公网主机且此前已安装过，复用原环境文件
+EXISTING_DOMAIN=""
+EXISTING_PUBLIC_HOST=""
 if [[ -f "$ENV_FILE" ]]; then
   # shellcheck disable=SC1090
   source "$ENV_FILE" || true
+  EXISTING_DOMAIN="${AIMILI_DOMAIN:-}"
+  EXISTING_PUBLIC_HOST="${AIMILI_PUBLIC_HOST:-}"
+fi
+if [[ "$DOMAIN_ARG_SET" -eq 0 && -n "$EXISTING_DOMAIN" ]]; then
+  DOMAIN="$EXISTING_DOMAIN"
 fi
 if [[ -z "$PUBLIC_HOST" ]]; then
-  PUBLIC_HOST="$(detect_public_ip)"
+  PUBLIC_HOST="${EXISTING_PUBLIC_HOST:-$(detect_public_ip)}"
 fi
+
+# 交互询问是否配置直连域名（兼容 curl ... | sudo bash，直接从 /dev/tty 读取，无 TTY 自动跳过）
+prompt_domain_if_interactive() {
+  if [[ "$NON_INTERACTIVE" -eq 1 || "$DOMAIN_ARG_SET" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ ! -r /dev/tty || ! -w /dev/tty ]]; then
+    return 0
+  fi
+  local ans="" input_dom=""
+  echo "" >/dev/tty
+  if [[ -n "$DOMAIN" ]]; then
+    printf '\033[1;36m[Aimili]\033[0m 检测到已配置域名: \033[1;32m%s\033[0m，是否保留？[Y/n]: ' "$DOMAIN" >/dev/tty
+    IFS= read -r ans </dev/tty || ans="Y"
+    if [[ ! "${ans:-Y}" =~ ^[Nn]$ ]]; then
+      return 0
+    fi
+    DOMAIN=""
+  fi
+
+  printf '\033[1;36m[Aimili]\033[0m 是否配置直连域名（用于自动申请 Let'\''s Encrypt 正式 HTTPS 与 Hysteria2 证书）？[y/N]: ' >/dev/tty
+  IFS= read -r ans </dev/tty || ans="N"
+  if [[ "$ans" =~ ^[Yy]$ ]]; then
+    while true; do
+      printf '\033[1;36m[Aimili]\033[0m 请输入已解析到本机 IP (%s) 的域名（直接回车跳过）: ' "${PUBLIC_HOST:-VPS公网IP}" >/dev/tty
+      IFS= read -r input_dom </dev/tty || input_dom=""
+      input_dom="$(printf '%s' "$input_dom" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+      input_dom="${input_dom#https://}"
+      input_dom="${input_dom#http://}"
+      input_dom="${input_dom%%/*}"
+      if [[ -z "$input_dom" ]]; then
+        warn "未输入域名，将使用自签证书 + 公网 IP 模式（后续可在面板系统设置中补填）"
+        break
+      fi
+      if [[ "$input_dom" == *.* && "$input_dom" != .* && "$input_dom" != *. ]]; then
+        DOMAIN="$input_dom"
+        ok "已选择直连域名: ${DOMAIN}（请确保其 A 记录已指向 ${PUBLIC_HOST:-本机公网IP} 且未开启 Cloudflare 橙云）"
+        break
+      fi
+      warn "域名格式无效（例如 gw.example.com），请重新输入或直接回车跳过"
+    done
+  else
+    log "已跳过域名配置，将使用自签证书 + 公网 IP 访问（后续可在控制台系统设置中随时补填）"
+  fi
+}
+
+prompt_domain_if_interactive
 
 # 创建零 root 系统用户与目录（/opt/aimili-gateway/bin 属主 aimili 保证面板在线更新可写）
 if ! id -u "${APP_USER}" >/dev/null 2>&1; then
@@ -447,13 +512,24 @@ done
 }
 
 ACCESS_HOST="${DOMAIN:-${PUBLIC_HOST:-你的VPS公网IP}}"
+INIT_USER=""
+INIT_PASS=""
+if [[ -f "${DATA_DIR}/initial-admin.txt" ]]; then
+  INIT_USER="$(awk -F'=' '/^username=/{sub(/^username=/,""); print; exit}' "${DATA_DIR}/initial-admin.txt" | tr -d '\r')"
+  INIT_PASS="$(awk -F'=' '/^password=/{sub(/^password=/,""); print; exit}' "${DATA_DIR}/initial-admin.txt" | tr -d '\r')"
+fi
+
 echo ""
 ok "=========================================================="
 ok "Aimili Gateway (${TAG_NAME}) 安装与启动成功！"
 ok "控制台地址 : https://${ACCESS_HOST}"
-ok "系统服务   : systemctl status ${SERVICE_NAME}"
-if [[ -f "${DATA_DIR}/initial-admin.txt" ]]; then
+if [[ -n "$INIT_USER" && -n "$INIT_PASS" ]]; then
+  ok "管理员账号 : ${INIT_USER}"
+  ok "初始密码   : ${INIT_PASS}"
+  ok "凭据文件   : ${DATA_DIR}/initial-admin.txt（首次登录后请立即在系统设置中修改密码）"
+elif [[ -f "${DATA_DIR}/initial-admin.txt" ]]; then
   ok "初始凭据   : ${DATA_DIR}/initial-admin.txt（首次登录后建议在系统设置中修改密码）"
 fi
+ok "系统服务   : systemctl status ${SERVICE_NAME}"
 ok "在线更新   : 登录面板 → 系统设置 → 检查更新与在线升级（免 Token 一键升级/回滚）"
 ok "=========================================================="
