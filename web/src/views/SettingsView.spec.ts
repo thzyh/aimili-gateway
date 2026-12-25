@@ -1,0 +1,167 @@
+import { describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { createRouter, createMemoryHistory } from 'vue-router'
+import SettingsView from './SettingsView.vue'
+import { v2Api } from '../api/v2'
+
+vi.mock('../composables/useGateway', () => ({
+  useGateway: () => ({
+    state: {
+      overview: {
+        host: {
+          available: true,
+          mem_total_mib: 458,
+          mem_available_mib: 320,
+          mem_used_mib: 138,
+          swap_total_mib: 512,
+          swap_used_mib: 0,
+          process_rss_mib: 46.5,
+          process_swap_mib: 0,
+          heap_inuse_mib: 12.1,
+          goroutines: 82,
+          load1: 0.05,
+          uptime_seconds: 3600,
+        },
+        router: {
+          standby_mode: 'shared',
+          shared_standby_size: 2,
+          active_slot_count: 4,
+          slots: [],
+          shared_standbys: [],
+          draining_count: 0,
+          updated_at: '2026-12-25T01:00:00Z',
+        },
+        inbound_by_slot: {},
+        candidate_stats: { total: 72, residential: 60, favorites: 0, verified_l2: 8 },
+        has_acme: true,
+        domain: 'xjp.zyhzyh.ccwu.cc',
+        timestamp: '2026-12-25T01:00:00Z',
+      },
+      subInfo: {
+        public_host: '206.189.147.96',
+        domain: 'xjp.zyhzyh.ccwu.cc',
+        has_acme: true,
+        cf_enabled: false,
+        cf_domain: '',
+        cf_clean_ip: '',
+        hy2_up_mbps: 100,
+        hy2_down_mbps: 100,
+        urls: { v2ray: '', clash: '', shadowrocket: '' },
+        node_count: 4,
+      },
+      notices: [],
+    },
+    loadAll: vi.fn(),
+    pushNotice: vi.fn(),
+    recordOverview: vi.fn(),
+    dismissNotice: vi.fn(),
+    logout: vi.fn(),
+  }),
+}))
+
+describe('SettingsView Cloudflare Preferred IP Picker', () => {
+  it('queries official CF preferred IPs, switches ISP/domain tabs, and fills input', async () => {
+    vi.spyOn(v2Api, 'getRecovery').mockResolvedValue({
+      max_session_age_min: 45,
+      healthy_interval_sec: 90,
+      degraded_interval_sec: 20,
+      fail_threshold: 2,
+      cooldown_base_min: 15,
+    })
+    vi.spyOn(v2Api, 'updatesStatus').mockResolvedValue({
+      current_version: 'v2.3.7',
+      current_commit: 'abc1234',
+      build_time: '2026-12-25T01:30:00Z',
+      repo: 'thzyh/aimili-gateway',
+      has_token: false,
+      binary_path: '/opt/aimili-gateway/bin/aimili-gateway-v2',
+      writable: true,
+      checking: false,
+      updating: false,
+      has_update: false,
+      has_checksum: true,
+      can_rollback: false,
+    })
+    const cfSpy = vi.spyOn(v2Api, 'cfPreferredIPs').mockResolvedValue({
+      items: [
+        {
+          address: '104.18.45.170',
+          kind: 'ip',
+          isp: 'speed',
+          isp_label: '三网测速榜',
+          source: 'ip.164746.xyz',
+          metric: '77.50 MB/s',
+          note: '国内探针实测速率 77.50 MB/s',
+          official_verified: true,
+        },
+        {
+          address: '172.66.0.172',
+          kind: 'ip',
+          isp: 'ct',
+          isp_label: '电信',
+          source: '090227/电信',
+          note: '国内电信探针优选',
+          official_verified: true,
+        },
+      ],
+      domains: [
+        {
+          address: 'cf.090227.xyz',
+          kind: 'domain',
+          isp: 'domain',
+          isp_label: '优选域名',
+          source: '090227 自动优选域名',
+          metric: '104.21.71.249 等 2 个官方 IP',
+          note: '三网自动轮换官方边缘 IP，无需手动维护',
+          official_verified: true,
+        },
+      ],
+      total_returned: 2,
+      filtered_non_cf: 2,
+      sources_ok: ['ip.164746.xyz', '090227/电信'],
+      cidr_count: 15,
+      cached: false,
+      fetched_at: '2026-12-25T01:35:00Z',
+    })
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { template: '<div />' } },
+        { path: '/socks5h', component: { template: '<div />' } },
+        { path: '/settings', component: SettingsView },
+      ],
+    })
+    await router.push('/settings')
+    await router.isReady()
+
+    const wrapper = mount(SettingsView, {
+      global: { plugins: [router] },
+    })
+    await flushPromises()
+
+    const queryBtn = wrapper.findAll('button').find((b) => b.text().includes('自动查询优选'))
+    expect(queryBtn).toBeTruthy()
+    await queryBtn!.trigger('click')
+    await flushPromises()
+
+    expect(cfSpy).toHaveBeenCalledWith('all', false)
+    expect(wrapper.text()).toContain('104.18.45.170')
+    expect(wrapper.text()).toContain('已自动拦截 2 个非官方第三方反代 IP')
+    expect(wrapper.text()).not.toContain('undefined')
+    expect(wrapper.text()).not.toContain('NaN')
+
+    // 切换到「优选域名（免维护）」Tab 并一键填入
+    const domainTab = wrapper.findAll('button').find((b) => b.text().includes('优选域名（免维护）'))
+    expect(domainTab).toBeTruthy()
+    await domainTab!.trigger('click')
+    expect(wrapper.text()).toContain('cf.090227.xyz')
+
+    const fillBtn = wrapper.findAll('button').find((b) => b.text().trim() === '填入')
+    expect(fillBtn).toBeTruthy()
+    await fillBtn!.trigger('click')
+
+    const ipInput = wrapper.find('input[placeholder*="cf.090227.xyz"]')
+    expect((ipInput.element as HTMLInputElement).value).toBe('cf.090227.xyz')
+  })
+})

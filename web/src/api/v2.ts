@@ -170,6 +170,29 @@ export interface SubscriptionInfo {
   node_count: number
 }
 
+export interface CFPreferredItem {
+  address: string
+  kind: 'ip' | 'domain' | string
+  isp: 'ct' | 'cu' | 'cmcc' | 'speed' | 'domain' | string
+  isp_label: string
+  source: string
+  metric?: string
+  note?: string
+  official_verified: boolean
+}
+
+export interface CFPreferredResponse {
+  items: CFPreferredItem[]
+  domains: CFPreferredItem[]
+  total_returned: number
+  filtered_non_cf: number
+  sources_ok: string[]
+  sources_failed?: string[]
+  cidr_count: number
+  cached: boolean
+  fetched_at: string
+}
+
 export interface SlotShareInfo {
   slot_id: string
   protocol: string
@@ -470,6 +493,13 @@ export const v2Api = {
     }),
 
   subscriptionInfo: () => request<SubscriptionInfo>('/api/v2/subscriptions/info'),
+  cfPreferredIPs: (isp = 'all', refresh = false) => {
+    const params = new URLSearchParams()
+    if (isp && isp !== 'all') params.set('isp', isp)
+    if (refresh) params.set('refresh', '1')
+    const qs = params.toString()
+    return request<CFPreferredResponse>(`/api/v2/cf/preferred-ips${qs ? `?${qs}` : ''}`)
+  },
   updateSubscriptionSettings: (payload: {
     public_host?: string
     domain?: string

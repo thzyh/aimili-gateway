@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   CloudDownload,
@@ -12,11 +13,20 @@ import {
   RotateCcw,
   Save,
   Server,
+  ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
+  X,
 } from 'lucide-vue-next'
 import CyberShell from '../components/CyberShell.vue'
 import { useGateway } from '../composables/useGateway'
-import { v2Api, type RecoveryPolicyPayload, type UpdateStatusPayload } from '../api/v2'
+import {
+  v2Api,
+  type CFPreferredItem,
+  type CFPreferredResponse,
+  type RecoveryPolicyPayload,
+  type UpdateStatusPayload,
+} from '../api/v2'
 
 const { state, loadAll, pushNotice, recordOverview } = useGateway()
 
@@ -37,6 +47,101 @@ const cfCleanIP = ref('')
 const hy2UpMbps = ref(100)
 const hy2DownMbps = ref(100)
 const savingAccel = ref(false)
+
+// Cloudflare 自动优选查询面板
+type CFPreferredTab = 'speed' | 'ct' | 'cu' | 'cmcc' | 'domain' | 'all'
+const showCFPicker = ref(false)
+const loadingCFPreferred = ref(false)
+const cfPreferredError = ref('')
+const cfPreferredData = ref<CFPreferredResponse | null>(null)
+const cfPreferredTab = ref<CFPreferredTab>('speed')
+
+const cfTabCounts = computed(() => {
+  const items = cfPreferredData.value?.items ?? []
+  const domains = cfPreferredData.value?.domains ?? []
+  return {
+    speed: items.filter((i) => i.isp === 'speed').length,
+    ct: items.filter((i) => i.isp === 'ct').length,
+    cu: items.filter((i) => i.isp === 'cu').length,
+    cmcc: items.filter((i) => i.isp === 'cmcc').length,
+    domain: domains.length,
+    all: items.length,
+  }
+})
+
+const cfVisibleEntries = computed<CFPreferredItem[]>(() => {
+  const data = cfPreferredData.value
+  if (!data) return []
+  if (cfPreferredTab.value === 'domain') return data.domains ?? []
+  if (cfPreferredTab.value === 'all') return data.items ?? []
+  return (data.items ?? []).filter((i) => i.isp === cfPreferredTab.value)
+})
+
+const cfFetchedTimeLabel = computed(() => {
+  const raw = cfPreferredData.value?.fetched_at
+  if (!raw) return '—'
+  const dt = new Date(raw)
+  if (Number.isNaN(dt.getTime())) return '—'
+  return dt.toLocaleTimeString('zh-CN', { hour12: false })
+})
+
+async function fetchCFPreferred(forceRefresh = false) {
+  showCFPicker.value = true
+  loadingCFPreferred.value = true
+  cfPreferredError.value = ''
+  try {
+    const res = await v2Api.cfPreferredIPs('all', forceRefresh)
+    cfPreferredData.value = res
+    // 如果当前默认 Tab 恰好为空，自动切到有数据的首个 Tab
+    if (cfVisibleEntries.value.length === 0) {
+      const order: CFPreferredTab[] = ['speed', 'ct', 'cu', 'cmcc', 'domain', 'all']
+      const firstNonEmpty = order.find((t) => cfTabCounts.value[t] > 0)
+      if (firstNonEmpty) cfPreferredTab.value = firstNonEmpty
+    }
+    if ((res.items?.length ?? 0) === 0 && (res.domains?.length ?? 0) === 0) {
+      cfPreferredError.value = '暂未从上游拉取到可用的 Cloudflare 官方优选地址，请稍后重试或手动填写'
+    }
+  } catch (err) {
+    cfPreferredError.value = err instanceof Error ? err.message : '自动查询 Cloudflare 优选 IP 失败'
+  } finally {
+    loadingCFPreferred.value = false
+  }
+}
+
+function toggleCFPicker() {
+  if (showCFPicker.value && cfPreferredData.value) {
+    showCFPicker.value = false
+    return
+  }
+  if (!cfPreferredData.value) {
+    void fetchCFPreferred(false)
+  } else {
+    showCFPicker.value = true
+  }
+}
+
+function applyCFPreferredItem(item: CFPreferredItem) {
+  cfCleanIP.value = item.address
+  pushNotice(
+    'success',
+    `已填入${item.isp_label}优选地址 ${item.address}，点击「保存加速配置并更新订阅」即可生效`,
+  )
+}
+
+function ispBadgeClass(isp: string): string {
+  switch (isp) {
+    case 'ct':
+      return 'border-[#00F0FF]/35 bg-[#00F0FF]/12 text-[#00F0FF]'
+    case 'cu':
+      return 'border-[#FFB84D]/35 bg-[#FFB84D]/12 text-[#FFB84D]'
+    case 'cmcc':
+      return 'border-[#A78BFA]/35 bg-[#A78BFA]/12 text-[#C4B5FD]'
+    case 'domain':
+      return 'border-[#00FF9D]/40 bg-[#00FF9D]/14 text-[#00FF9D]'
+    default:
+      return 'border-[#38BDF8]/35 bg-[#38BDF8]/12 text-[#7DD3FC]'
+  }
+}
 
 // 修改管理员密码
 const curPass = ref('')
@@ -411,8 +516,8 @@ async function saveRecoveryPolicy() {
         </div>
 
         <p class="mb-4 rounded-lg border border-[#00F0FF]/15 bg-[#040814]/60 px-3 py-2 text-[11px] leading-relaxed text-[#8EA9C9]">
-          推荐在 Cloudflare 为 VPS IP 单独解析一个橙云子域名（例如 <code class="text-[#EAF6FF]">cdn.你的域名</code>，SSL 模式选「完全 / Full」），并在本地电脑用
-          <strong class="text-[#00F0FF]">CloudflareST</strong> 测出延迟最低的优选 IP 填入下方。开启后，订阅将自动为每条出口新增一条
+          推荐在 Cloudflare 为 VPS IP 单独解析一个橙云子域名（例如 <code class="text-[#EAF6FF]">cdn.你的域名</code>，SSL 模式选「完全 / Full」）。可点击右侧
+          <strong class="text-[#00F0FF]">「自动查询优选」</strong>一键获取经 Cloudflare 官方 IP 段校验的国内三网优选 IP 或免维护优选域名（如需针对本机宽带极限调优，也可手填 CloudflareST 实测 IP）。开启后订阅将自动新增
           <strong class="text-[#00FF9D]">VLESS+WS (CF优选)</strong> 高速节点（复用 443 端口、不冲突直连 REALITY / Hysteria2）。
         </p>
 
@@ -427,15 +532,178 @@ async function saveRecoveryPolicy() {
             />
           </label>
 
-          <label class="flex flex-col gap-1.5 text-xs">
+          <div class="flex flex-col gap-1.5 text-xs">
             <span class="text-[#8EA9C9]">Cloudflare 优选 IP 或优选域名（留空则直连橙云域名）</span>
-            <input
-              v-model="cfCleanIP"
-              type="text"
-              placeholder="例如 104.16.x.x 或 优选域名"
-              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
-            />
-          </label>
+            <div class="flex items-center gap-2">
+              <input
+                v-model="cfCleanIP"
+                type="text"
+                placeholder="例如 104.18.x.x 或 cf.090227.xyz"
+                class="tabular-nums h-10 min-w-0 flex-1 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+              />
+              <button
+                type="button"
+                :disabled="loadingCFPreferred"
+                class="inline-flex h-10 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/12 px-3 text-xs font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/22 disabled:opacity-50"
+                @click="toggleCFPicker"
+              >
+                <RefreshCw v-if="loadingCFPreferred" class="h-3.5 w-3.5 animate-spin" />
+                <Sparkles v-else class="h-3.5 w-3.5" />
+                <span>{{ loadingCFPreferred ? '查询中…' : '自动查询优选' }}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 自动查询 Cloudflare 优选 IP / 优选域名面板 -->
+          <div
+            v-if="showCFPicker"
+            class="rounded-xl border border-[#00F0FF]/25 bg-[#040814]/85 p-3.5 sm:col-span-2"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#00F0FF]/12 pb-2.5">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  v-for="tab in ([
+                    { key: 'speed', label: '三网测速榜' },
+                    { key: 'ct', label: '电信' },
+                    { key: 'cu', label: '联通' },
+                    { key: 'cmcc', label: '移动' },
+                    { key: 'domain', label: '优选域名（免维护）' },
+                    { key: 'all', label: '全部 IP' },
+                  ] as const)"
+                  :key="tab.key"
+                  type="button"
+                  class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition"
+                  :class="
+                    cfPreferredTab === tab.key
+                      ? 'border-[#00F0FF]/55 bg-[#00F0FF]/18 text-[#00F0FF]'
+                      : 'border-[#00F0FF]/14 bg-[#071022]/80 text-[#8EA9C9] hover:border-[#00F0FF]/35 hover:text-[#EAF6FF]'
+                  "
+                  @click="cfPreferredTab = tab.key"
+                >
+                  <span>{{ tab.label }}</span>
+                  <span class="tabular-nums opacity-75">({{ cfTabCounts[tab.key] }})</span>
+                </button>
+              </div>
+
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  :disabled="loadingCFPreferred"
+                  class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-[#00F0FF]/25 bg-[#071022]/90 px-2.5 text-[11px] text-[#8EA9C9] transition hover:border-[#00F0FF]/50 hover:text-[#00F0FF] disabled:opacity-50"
+                  @click="fetchCFPreferred(true)"
+                >
+                  <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingCFPreferred }" />
+                  <span>刷新</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="关闭优选列表"
+                  class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border border-[#00F0FF]/20 bg-[#071022]/90 text-[#8EA9C9] transition hover:border-[#00F0FF]/50 hover:text-[#EAF6FF]"
+                  @click="showCFPicker = false"
+                >
+                  <X class="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <!-- 官方段校验与来源状态栏 -->
+            <div
+              v-if="cfPreferredData"
+              class="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#8EA9C9]"
+            >
+              <span class="inline-flex items-center gap-1 text-[#00FF9D]">
+                <ShieldCheck class="h-3.5 w-3.5" />
+                已严格校验 Cloudflare 官方 {{ cfPreferredData.cidr_count }} 个 IPv4 网段
+              </span>
+              <span
+                v-if="cfPreferredData.filtered_non_cf > 0"
+                class="rounded border border-[#FFB84D]/30 bg-[#FFB84D]/10 px-1.5 py-0.5 text-[10px] text-[#FFB84D]"
+              >
+                已自动拦截 {{ cfPreferredData.filtered_non_cf }} 个非官方第三方反代 IP
+              </span>
+              <span class="tabular-nums text-[#5B7699]">
+                更新 {{ cfFetchedTimeLabel }}{{ cfPreferredData.cached ? '（10分钟缓存）' : '（实时）' }}
+              </span>
+            </div>
+
+            <p
+              v-if="cfPreferredError"
+              class="mt-2.5 rounded-lg border border-[#FF4D7D]/30 bg-[#FF4D7D]/10 px-3 py-2 text-xs text-[#FF85A5]"
+            >
+              {{ cfPreferredError }}
+            </p>
+
+            <div
+              v-else-if="loadingCFPreferred && !cfPreferredData"
+              class="flex items-center justify-center gap-2 py-6 text-xs text-[#8EA9C9]"
+            >
+              <RefreshCw class="h-4 w-4 animate-spin text-[#00F0FF]" />
+              <span>正在并行聚合国内三网优选源并校验 Cloudflare 官方网段…</span>
+            </div>
+
+            <div
+              v-else-if="cfVisibleEntries.length === 0"
+              class="py-5 text-center text-xs text-[#5B7699]"
+            >
+              当前分类暂无可用条目，可切换其他运营商或点击「刷新」重试
+            </div>
+
+            <div v-else class="mt-2.5 max-h-60 space-y-1.5 overflow-y-auto pr-1">
+              <div
+                v-for="item in cfVisibleEntries"
+                :key="`${item.isp}-${item.address}`"
+                class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition"
+                :class="
+                  cfCleanIP.trim() === item.address
+                    ? 'border-[#00FF9D]/45 bg-[#00FF9D]/8'
+                    : 'border-[#00F0FF]/12 bg-[#071022]/75 hover:border-[#00F0FF]/30'
+                "
+              >
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="tabular-nums font-mono text-xs font-semibold text-[#EAF6FF]">
+                      {{ item.address }}
+                    </span>
+                    <span
+                      class="inline-flex h-5 items-center rounded border px-1.5 text-[10px] font-medium"
+                      :class="ispBadgeClass(item.isp)"
+                    >
+                      {{ item.isp_label }}
+                    </span>
+                    <span
+                      v-if="item.official_verified"
+                      class="inline-flex h-5 items-center rounded border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-1.5 text-[10px] text-[#00FF9D]"
+                    >
+                      官方 CF 段
+                    </span>
+                    <span
+                      v-if="item.metric"
+                      class="tabular-nums text-[11px] font-medium text-[#00F0FF]"
+                    >
+                      {{ item.metric }}
+                    </span>
+                  </div>
+                  <div class="mt-0.5 truncate text-[11px] text-[#5B7699]">
+                    来源：{{ item.source }}<template v-if="item.note"> · {{ item.note }}</template>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  class="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition"
+                  :class="
+                    cfCleanIP.trim() === item.address
+                      ? 'border-[#00FF9D]/50 bg-[#00FF9D]/18 text-[#00FF9D]'
+                      : 'border-[#00F0FF]/35 bg-[#00F0FF]/12 text-[#00F0FF] hover:bg-[#00F0FF]/24'
+                  "
+                  @click="applyCFPreferredItem(item)"
+                >
+                  <Check v-if="cfCleanIP.trim() === item.address" class="h-3 w-3" />
+                  <span>{{ cfCleanIP.trim() === item.address ? '已填入' : '填入' }}</span>
+                </button>
+              </div>
+            </div>
+          </div>
 
           <label class="flex flex-col gap-1.5 text-xs">
             <span class="text-[#8EA9C9]">Hysteria2 上行目标带宽（Mbps，10～1000）</span>
