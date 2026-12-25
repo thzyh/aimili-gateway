@@ -1,0 +1,724 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	ipInspectCacheTTL     = 6 * time.Hour
+	ipInspectCacheMaxSize = 128
+	ipInspectSourceLimit  = 32 * 1024
+	ipInspectTimeout      = 4500 * time.Millisecond
+)
+
+// IPSourceReport captures one external IP intelligence provider's raw verdict.
+type IPSourceReport struct {
+	Source       string `json:"source"`
+	OK           bool   `json:"ok"`
+	LatencyMs    int64  `json:"latency_ms"`
+	Country      string `json:"country,omitempty"`
+	CountryCode  string `json:"country_code,omitempty"`
+	Region       string `json:"region,omitempty"`
+	City         string `json:"city,omitempty"`
+	ISP          string `json:"isp,omitempty"`
+	ASN          string `json:"asn,omitempty"`
+	Hostname     string `json:"hostname,omitempty"`
+	RiskScore    *int   `json:"risk_score,omitempty"`
+	IsProxy      *bool  `json:"is_proxy,omitempty"`
+	IsVPN        *bool  `json:"is_vpn,omitempty"`
+	IsTor        *bool  `json:"is_tor,omitempty"`
+	IsDatacenter *bool  `json:"is_datacenter,omitempty"`
+	IsMobile     *bool  `json:"is_mobile,omitempty"`
+	ProxyType    string `json:"proxy_type,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
+// IPInspectReport is the multi-source cross-verified IP report returned by GET /api/v2/ip/inspect.
+type IPInspectReport struct {
+	IP                   string           `json:"ip"`
+	ConsensusCountry     string           `json:"consensus_country"`
+	ConsensusCountryCode string           `json:"consensus_country_code"`
+	ConsensusRegion      string           `json:"consensus_region,omitempty"`
+	ConsensusCity        string           `json:"consensus_city,omitempty"`
+	GeoConsistent        bool             `json:"geo_consistent"`
+	GeoDivergenceNote    string           `json:"geo_divergence_note,omitempty"`
+	ISP                  string           `json:"isp,omitempty"`
+	ASN                  string           `json:"asn,omitempty"`
+	Hostname             string           `json:"hostname,omitempty"`
+	NetworkType          string           `json:"network_type"` // "residential" | "mobile" | "datacenter" | "unknown"
+	NetworkTypeLabel     string           `json:"network_type_label"`
+	CompositeRiskScore   int              `json:"composite_risk_score"` // 0-100
+	RiskLevel            string           `json:"risk_level"`           // "low" | "medium" | "high"
+	RiskLevelLabel       string           `json:"risk_level_label"`
+	ProxyHits            int              `json:"proxy_hits"`
+	DatacenterHits       int              `json:"datacenter_hits"`
+	SourcesTotal         int              `json:"sources_total"`
+	SourcesOK            int              `json:"sources_ok"`
+	Sources              []IPSourceReport `json:"sources"`
+	Ping0URL             string           `json:"ping0_url"`
+	ScamalyticsURL       string           `json:"scamalytics_url"`
+	Cached               bool             `json:"cached"`
+	CheckedAt            string           `json:"checked_at"`
+}
+
+type ipInspectCacheEntry struct {
+	report   IPInspectReport
+	cachedAt time.Time
+}
+
+type ipInspectEndpoints struct {
+	ipAPI       func(ip string) string
+	proxyCheck  func(ip string) string
+	ipQuery     func(ip string) string
+	ipAPIIs     func(ip string) string
+	ip2Location func(ip string) string
+}
+
+type ipInspectState struct {
+	mu         sync.Mutex
+	cache      map[string]ipInspectCacheEntry
+	httpClient *http.Client
+	endpoints  ipInspectEndpoints
+}
+
+func newIPInspectState() *ipInspectState {
+	return &ipInspectState{
+		cache: make(map[string]ipInspectCacheEntry),
+		httpClient: &http.Client{
+			Timeout: ipInspectTimeout,
+		},
+		endpoints: ipInspectEndpoints{
+			ipAPI: func(ip string) string {
+				return fmt.Sprintf("http://ip-api.com/json/%s?fields=status,message,country,countryCode,regionName,city,isp,org,as,mobile,proxy,hosting,query&lang=zh-CN", url.PathEscape(ip))
+			},
+			proxyCheck: func(ip string) string {
+				return fmt.Sprintf("https://proxycheck.io/v2/%s?vpn=1&asn=1&risk=1", url.PathEscape(ip))
+			},
+			ipQuery: func(ip string) string {
+				return fmt.Sprintf("https://api.ipquery.io/%s", url.PathEscape(ip))
+			},
+			ipAPIIs: func(ip string) string {
+				return fmt.Sprintf("https://api.ipapi.is/?q=%s", url.QueryEscape(ip))
+			},
+			ip2Location: func(ip string) string {
+				return fmt.Sprintf("https://api.ip2location.io/?ip=%s", url.QueryEscape(ip))
+			},
+		},
+	}
+}
+
+func isPublicUnicastIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsMulticast() || ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
+		return false
+	}
+	return true
+}
+
+func (st *ipInspectState) fetchBody(ctx context.Context, rawURL string) ([]byte, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, ipInspectTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Aimili-Gateway/2.3")
+	req.Header.Set("Accept", "application/json")
+	resp, err := st.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, ipInspectSourceLimit))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return body, nil
+}
+
+func boolPtr(v bool) *bool { return &v }
+func intPtr(v int) *int    { return &v }
+
+func (st *ipInspectState) queryIPAPI(ctx context.Context, ip string) IPSourceReport {
+	t0 := time.Now()
+	rep := IPSourceReport{Source: "ip-api.com"}
+	body, err := st.fetchBody(ctx, st.endpoints.ipAPI(ip))
+	rep.LatencyMs = time.Since(t0).Milliseconds()
+	if err != nil {
+		rep.Error = humanizeTunnelError(err)
+		return rep
+	}
+	var payload struct {
+		Status      string `json:"status"`
+		Message     string `json:"message"`
+		Country     string `json:"country"`
+		CountryCode string `json:"countryCode"`
+		RegionName  string `json:"regionName"`
+		City        string `json:"city"`
+		ISP         string `json:"isp"`
+		Org         string `json:"org"`
+		AS          string `json:"as"`
+		Mobile      bool   `json:"mobile"`
+		Proxy       bool   `json:"proxy"`
+		Hosting     bool   `json:"hosting"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		rep.Error = "返回格式解析失败"
+		return rep
+	}
+	if payload.Status != "success" {
+		rep.Error = "查询未命中"
+		return rep
+	}
+	rep.OK = true
+	rep.Country = strings.TrimSpace(payload.Country)
+	rep.CountryCode = strings.ToUpper(strings.TrimSpace(payload.CountryCode))
+	rep.Region = strings.TrimSpace(payload.RegionName)
+	rep.City = strings.TrimSpace(payload.City)
+	rep.ISP = firstNonEmptyStr(payload.ISP, payload.Org)
+	rep.ASN = strings.TrimSpace(payload.AS)
+	rep.IsMobile = boolPtr(payload.Mobile)
+	rep.IsProxy = boolPtr(payload.Proxy)
+	rep.IsDatacenter = boolPtr(payload.Hosting)
+	return rep
+}
+
+func (st *ipInspectState) queryProxyCheck(ctx context.Context, ip string) IPSourceReport {
+	t0 := time.Now()
+	rep := IPSourceReport{Source: "proxycheck.io"}
+	body, err := st.fetchBody(ctx, st.endpoints.proxyCheck(ip))
+	rep.LatencyMs = time.Since(t0).Milliseconds()
+	if err != nil {
+		rep.Error = humanizeTunnelError(err)
+		return rep
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		rep.Error = "返回格式解析失败"
+		return rep
+	}
+	entryRaw, ok := raw[ip]
+	if !ok {
+		rep.Error = "未返回目标 IP 数据"
+		return rep
+	}
+	var entry struct {
+		ASN          string `json:"asn"`
+		Hostname     string `json:"hostname"`
+		Provider     string `json:"provider"`
+		Organisation string `json:"organisation"`
+		Country      string `json:"country"`
+		ISOCode      string `json:"isocode"`
+		Region       string `json:"region"`
+		City         string `json:"city"`
+		Proxy        string `json:"proxy"`
+		Type         string `json:"type"`
+		Risk         *int   `json:"risk"`
+	}
+	if err := json.Unmarshal(entryRaw, &entry); err != nil {
+		rep.Error = "结果字段解析失败"
+		return rep
+	}
+	rep.OK = true
+	rep.Country = strings.TrimSpace(entry.Country)
+	rep.CountryCode = strings.ToUpper(strings.TrimSpace(entry.ISOCode))
+	rep.Region = strings.TrimSpace(entry.Region)
+	rep.City = strings.TrimSpace(entry.City)
+	rep.ISP = firstNonEmptyStr(entry.Provider, entry.Organisation)
+	rep.ASN = strings.TrimSpace(entry.ASN)
+	rep.Hostname = strings.TrimSpace(entry.Hostname)
+	rep.ProxyType = strings.TrimSpace(entry.Type)
+	isProxy := strings.EqualFold(strings.TrimSpace(entry.Proxy), "yes")
+	rep.IsProxy = boolPtr(isProxy)
+	if strings.Contains(strings.ToLower(entry.Type), "vpn") {
+		rep.IsVPN = boolPtr(true)
+	}
+	if entry.Risk != nil {
+		score := clampInt(*entry.Risk, 0, 100)
+		rep.RiskScore = intPtr(score)
+	}
+	return rep
+}
+
+func (st *ipInspectState) queryIPQuery(ctx context.Context, ip string) IPSourceReport {
+	t0 := time.Now()
+	rep := IPSourceReport{Source: "ipquery.io"}
+	body, err := st.fetchBody(ctx, st.endpoints.ipQuery(ip))
+	rep.LatencyMs = time.Since(t0).Milliseconds()
+	if err != nil {
+		rep.Error = humanizeTunnelError(err)
+		return rep
+	}
+	var payload struct {
+		ISP struct {
+			ASN string `json:"asn"`
+			Org string `json:"org"`
+			ISP string `json:"isp"`
+		} `json:"isp"`
+		Location struct {
+			Country     string `json:"country"`
+			CountryCode string `json:"country_code"`
+			State       string `json:"state"`
+			City        string `json:"city"`
+		} `json:"location"`
+		Risk struct {
+			IsMobile     bool `json:"is_mobile"`
+			IsVPN        bool `json:"is_vpn"`
+			IsTor        bool `json:"is_tor"`
+			IsProxy      bool `json:"is_proxy"`
+			IsDatacenter bool `json:"is_datacenter"`
+			RiskScore    int  `json:"risk_score"`
+		} `json:"risk"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		rep.Error = "返回格式解析失败"
+		return rep
+	}
+	rep.OK = true
+	rep.Country = strings.TrimSpace(payload.Location.Country)
+	rep.CountryCode = strings.ToUpper(strings.TrimSpace(payload.Location.CountryCode))
+	rep.Region = strings.TrimSpace(payload.Location.State)
+	rep.City = strings.TrimSpace(payload.Location.City)
+	rep.ISP = firstNonEmptyStr(payload.ISP.ISP, payload.ISP.Org)
+	rep.ASN = strings.TrimSpace(payload.ISP.ASN)
+	rep.IsMobile = boolPtr(payload.Risk.IsMobile)
+	rep.IsVPN = boolPtr(payload.Risk.IsVPN)
+	rep.IsTor = boolPtr(payload.Risk.IsTor)
+	rep.IsProxy = boolPtr(payload.Risk.IsProxy || payload.Risk.IsVPN || payload.Risk.IsTor)
+	rep.IsDatacenter = boolPtr(payload.Risk.IsDatacenter)
+	rep.RiskScore = intPtr(clampInt(payload.Risk.RiskScore, 0, 100))
+	return rep
+}
+
+func (st *ipInspectState) queryIPAPIIs(ctx context.Context, ip string) IPSourceReport {
+	t0 := time.Now()
+	rep := IPSourceReport{Source: "ipapi.is"}
+	body, err := st.fetchBody(ctx, st.endpoints.ipAPIIs(ip))
+	rep.LatencyMs = time.Since(t0).Milliseconds()
+	if err != nil {
+		rep.Error = humanizeTunnelError(err)
+		return rep
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		rep.Error = "返回格式解析失败"
+		return rep
+	}
+	readStr := func(k string) string {
+		if v, ok := raw[k]; ok {
+			var s string
+			if json.Unmarshal(v, &s) == nil {
+				return strings.TrimSpace(s)
+			}
+		}
+		return ""
+	}
+	readBoolPtr := func(k string) *bool {
+		if v, ok := raw[k]; ok {
+			var b bool
+			if json.Unmarshal(v, &b) == nil {
+				return &b
+			}
+		}
+		return nil
+	}
+
+	rep.Hostname = readStr("hostname")
+	rep.Country = readStr("country")
+	rep.Region = readStr("region")
+	rep.City = readStr("city")
+	rep.ISP = readStr("company")
+	rep.ASN = readStr("asn")
+
+	// Also support nested full-tier schema if returned.
+	if locRaw, ok := raw["location"]; ok {
+		var loc struct {
+			Country     string `json:"country"`
+			CountryCode string `json:"country_code"`
+			State       string `json:"state"`
+			City        string `json:"city"`
+		}
+		if json.Unmarshal(locRaw, &loc) == nil {
+			rep.Country = firstNonEmptyStr(rep.Country, loc.Country)
+			rep.CountryCode = firstNonEmptyStr(rep.CountryCode, strings.ToUpper(loc.CountryCode))
+			rep.Region = firstNonEmptyStr(rep.Region, loc.State)
+			rep.City = firstNonEmptyStr(rep.City, loc.City)
+		}
+	}
+	if compRaw, ok := raw["company"]; ok && rep.ISP == "" {
+		var comp struct {
+			Name string `json:"name"`
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(compRaw, &comp) == nil {
+			rep.ISP = strings.TrimSpace(comp.Name)
+		}
+	}
+	if asnRaw, ok := raw["asn"]; ok && rep.ASN == "" {
+		var asn struct {
+			ASN int    `json:"asn"`
+			Org string `json:"org"`
+		}
+		if json.Unmarshal(asnRaw, &asn) == nil && asn.ASN > 0 {
+			rep.ASN = fmt.Sprintf("AS%d %s", asn.ASN, strings.TrimSpace(asn.Org))
+		}
+	}
+	rep.IsDatacenter = readBoolPtr("is_datacenter")
+	rep.IsProxy = readBoolPtr("is_proxy")
+	rep.IsVPN = readBoolPtr("is_vpn")
+	rep.IsTor = readBoolPtr("is_tor")
+	rep.IsMobile = readBoolPtr("is_mobile")
+
+	if rep.Country == "" && rep.ISP == "" && rep.ASN == "" {
+		rep.Error = "未返回有效情报字段"
+		return rep
+	}
+	rep.OK = true
+	return rep
+}
+
+func (st *ipInspectState) queryIP2Location(ctx context.Context, ip string) IPSourceReport {
+	t0 := time.Now()
+	rep := IPSourceReport{Source: "ip2location.io"}
+	body, err := st.fetchBody(ctx, st.endpoints.ip2Location(ip))
+	rep.LatencyMs = time.Since(t0).Milliseconds()
+	if err != nil {
+		rep.Error = humanizeTunnelError(err)
+		return rep
+	}
+	var payload struct {
+		CountryCode string `json:"country_code"`
+		CountryName string `json:"country_name"`
+		RegionName  string `json:"region_name"`
+		CityName    string `json:"city_name"`
+		ASN         string `json:"asn"`
+		AS          string `json:"as"`
+		IsProxy     *bool  `json:"is_proxy"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		rep.Error = "返回格式解析失败"
+		return rep
+	}
+	if payload.CountryCode == "" && payload.CountryName == "" {
+		rep.Error = "未命中记录"
+		return rep
+	}
+	rep.OK = true
+	rep.CountryCode = strings.ToUpper(strings.TrimSpace(payload.CountryCode))
+	rep.Country = strings.TrimSpace(payload.CountryName)
+	rep.Region = strings.TrimSpace(payload.RegionName)
+	rep.City = strings.TrimSpace(payload.CityName)
+	rep.ISP = strings.TrimSpace(payload.AS)
+	if payload.ASN != "" {
+		rep.ASN = "AS" + strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(payload.ASN)), "AS")
+	}
+	rep.IsProxy = payload.IsProxy
+	return rep
+}
+
+func (st *ipInspectState) inspect(ctx context.Context, ip string, forceRefresh bool) IPInspectReport {
+	st.mu.Lock()
+	if !forceRefresh {
+		if ent, ok := st.cache[ip]; ok && time.Since(ent.cachedAt) < ipInspectCacheTTL {
+			rep := ent.report
+			rep.Cached = true
+			st.mu.Unlock()
+			return rep
+		}
+	}
+	st.mu.Unlock()
+
+	results := make([]IPSourceReport, 5)
+	var wg sync.WaitGroup
+	wg.Add(5)
+	go func() { defer wg.Done(); results[0] = st.queryIPAPI(ctx, ip) }()
+	go func() { defer wg.Done(); results[1] = st.queryProxyCheck(ctx, ip) }()
+	go func() { defer wg.Done(); results[2] = st.queryIPQuery(ctx, ip) }()
+	go func() { defer wg.Done(); results[3] = st.queryIPAPIIs(ctx, ip) }()
+	go func() { defer wg.Done(); results[4] = st.queryIP2Location(ctx, ip) }()
+	wg.Wait()
+
+	rep := aggregateIPInspectReports(ip, results, time.Now().UTC())
+	if rep.SourcesOK > 0 {
+		st.mu.Lock()
+		if len(st.cache) >= ipInspectCacheMaxSize {
+			// Evict oldest entry to keep RAM strictly bounded.
+			var oldestKey string
+			var oldestTime time.Time
+			for k, v := range st.cache {
+				if oldestKey == "" || v.cachedAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.cachedAt
+				}
+			}
+			if oldestKey != "" {
+				delete(st.cache, oldestKey)
+			}
+		}
+		st.cache[ip] = ipInspectCacheEntry{report: rep, cachedAt: time.Now().UTC()}
+		st.mu.Unlock()
+	}
+	return rep
+}
+
+func aggregateIPInspectReports(ip string, sources []IPSourceReport, now time.Time) IPInspectReport {
+	countryCodeVotes := make(map[string]int)
+	countryNameByCode := make(map[string]string)
+	cityVotes := make(map[string]int)
+	cityOriginal := make(map[string]string)
+	regionVotes := make(map[string]int)
+	regionOriginal := make(map[string]string)
+
+	var (
+		sourcesOK      int
+		isp            string
+		asn            string
+		hostname       string
+		proxyHits      int
+		vpnHits        int
+		torHits        int
+		datacenterHits int
+		mobileHits     int
+		riskScores     []int
+	)
+
+	for _, s := range sources {
+		if !s.OK {
+			continue
+		}
+		sourcesOK++
+		if s.CountryCode != "" {
+			countryCodeVotes[s.CountryCode]++
+			// Prefer Chinese country name from ip-api.com when available.
+			if s.Source == "ip-api.com" && s.Country != "" {
+				countryNameByCode[s.CountryCode] = s.Country
+			} else if _, exists := countryNameByCode[s.CountryCode]; !exists && s.Country != "" {
+				countryNameByCode[s.CountryCode] = s.Country
+			}
+		}
+		if s.City != "" {
+			norm := strings.ToLower(strings.TrimSpace(s.City))
+			cityVotes[norm]++
+			if _, exists := cityOriginal[norm]; !exists {
+				cityOriginal[norm] = s.City
+			}
+		}
+		if s.Region != "" {
+			norm := strings.ToLower(strings.TrimSpace(s.Region))
+			regionVotes[norm]++
+			if _, exists := regionOriginal[norm]; !exists {
+				regionOriginal[norm] = s.Region
+			}
+		}
+		if isp == "" && s.ISP != "" {
+			isp = s.ISP
+		}
+		if asn == "" && s.ASN != "" {
+			asn = s.ASN
+		}
+		if hostname == "" && s.Hostname != "" {
+			hostname = s.Hostname
+		}
+		if s.IsProxy != nil && *s.IsProxy {
+			proxyHits++
+		}
+		if s.IsVPN != nil && *s.IsVPN {
+			vpnHits++
+		}
+		if s.IsTor != nil && *s.IsTor {
+			torHits++
+		}
+		if s.IsDatacenter != nil && *s.IsDatacenter {
+			datacenterHits++
+		}
+		if s.IsMobile != nil && *s.IsMobile {
+			mobileHits++
+		}
+		if s.RiskScore != nil {
+			riskScores = append(riskScores, *s.RiskScore)
+		}
+	}
+
+	consCode := pickTopVote(countryCodeVotes)
+	consCountry := countryNameByCode[consCode]
+	if consCountry == "" {
+		consCountry = consCode
+	}
+	consCityNorm := pickTopVote(cityVotes)
+	consCity := cityOriginal[consCityNorm]
+	consRegionNorm := pickTopVote(regionVotes)
+	consRegion := regionOriginal[consRegionNorm]
+
+	// Detect geo consistency across reporting sources.
+	geoConsistent := true
+	geoDivergenceNote := ""
+	if len(countryCodeVotes) > 1 {
+		geoConsistent = false
+		codes := sortedMapKeys(countryCodeVotes)
+		geoDivergenceNote = "不同情报库对国家归属存在分歧：" + strings.Join(codes, " / ")
+	} else if len(cityVotes) > 1 {
+		geoConsistent = false
+		var cities []string
+		for _, k := range sortedMapKeys(cityVotes) {
+			cities = append(cities, cityOriginal[k])
+		}
+		geoDivergenceNote = fmt.Sprintf("各库国家一致（%s），但城市定位有差异：%s", firstNonEmptyStr(consCountry, consCode), strings.Join(cities, " / "))
+	}
+
+	// Network type classification.
+	networkType := "unknown"
+	networkLabel := "待识别"
+	if sourcesOK > 0 {
+		switch {
+		case datacenterHits > 0 || looksLikeDatacenterISP(isp, hostname):
+			networkType = "datacenter"
+			networkLabel = "机房 / 托管商宽"
+		case mobileHits > 0:
+			networkType = "mobile"
+			networkLabel = "移动蜂窝宽带"
+		default:
+			networkType = "residential"
+			networkLabel = "住宅家宽"
+		}
+	}
+
+	// Composite risk score (0-100): transparent combination of numeric risk feeds + cross-source flags.
+	compositeScore := 0
+	if len(riskScores) > 0 {
+		sum := 0
+		for _, sc := range riskScores {
+			sum += sc
+		}
+		compositeScore = sum / len(riskScores)
+	}
+	if torHits > 0 && compositeScore < 85 {
+		compositeScore = 85
+	}
+	if datacenterHits > 0 && compositeScore < 35 {
+		compositeScore = 35
+	}
+	if len(riskScores) == 0 && (proxyHits > 0 || vpnHits > 0) {
+		compositeScore = clampInt(proxyHits*30+vpnHits*25, 0, 95)
+	}
+	compositeScore = clampInt(compositeScore, 0, 100)
+
+	riskLevel := "low"
+	riskLabel := "低风险 · 较纯净"
+	switch {
+	case compositeScore >= 61:
+		riskLevel = "high"
+		riskLabel = "高风险 · 易触发验证码/风控"
+	case compositeScore >= 26:
+		riskLevel = "medium"
+		riskLabel = "中风险 · 含代理历史或波动"
+	}
+
+	return IPInspectReport{
+		IP:                   ip,
+		ConsensusCountry:     consCountry,
+		ConsensusCountryCode: consCode,
+		ConsensusRegion:      consRegion,
+		ConsensusCity:        consCity,
+		GeoConsistent:        geoConsistent,
+		GeoDivergenceNote:    geoDivergenceNote,
+		ISP:                  isp,
+		ASN:                  asn,
+		Hostname:             hostname,
+		NetworkType:          networkType,
+		NetworkTypeLabel:     networkLabel,
+		CompositeRiskScore:   compositeScore,
+		RiskLevel:            riskLevel,
+		RiskLevelLabel:       riskLabel,
+		ProxyHits:            proxyHits,
+		DatacenterHits:       datacenterHits,
+		SourcesTotal:         len(sources),
+		SourcesOK:            sourcesOK,
+		Sources:              sources,
+		Ping0URL:             "https://ping0.cc/ip/" + url.PathEscape(ip),
+		ScamalyticsURL:       "https://scamalytics.com/ip/" + url.PathEscape(ip),
+		Cached:               false,
+		CheckedAt:            now.Format(time.RFC3339),
+	}
+}
+
+func looksLikeDatacenterISP(isp, hostname string) bool {
+	s := strings.ToLower(isp + " " + hostname)
+	for _, kw := range []string{
+		"amazon", "aws", "digitalocean", "vultr", "linode", "akamai connected cloud",
+		"hetzner", "ovh", "oracle cloud", "google cloud", "microsoft azure", "alibaba", "tencent cloud",
+		"datacenter", "hosting", "colo", "vps",
+	} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func pickTopVote(votes map[string]int) string {
+	bestKey := ""
+	bestVal := 0
+	for k, v := range votes {
+		if v > bestVal || (v == bestVal && k < bestKey) {
+			bestKey = k
+			bestVal = v
+		}
+	}
+	return bestKey
+}
+
+func sortedMapKeys(m map[string]int) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func (s *Server) handleIPInspect(w http.ResponseWriter, r *http.Request) {
+	ipStr := strings.TrimSpace(r.URL.Query().Get("ip"))
+	parsed := net.ParseIP(ipStr)
+	if !isPublicUnicastIP(parsed) {
+		writeErr(w, http.StatusBadRequest, "请输入有效的公网 IPv4 或 IPv6 地址")
+		return
+	}
+	forceRefresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	rep := s.ipInspectState.inspect(r.Context(), parsed.String(), forceRefresh)
+	writeJSON(w, http.StatusOK, rep)
+}

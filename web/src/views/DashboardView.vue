@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { Gauge, Layers, PlusCircle, RefreshCw, X } from 'lucide-vue-next'
+import { Gauge, Layers, PlusCircle, RefreshCw, ShieldCheck, X } from 'lucide-vue-next'
 import CyberShell from '../components/CyberShell.vue'
 import ExitSlotCard from '../components/ExitSlotCard.vue'
 import SubscribeCard from '../components/SubscribeCard.vue'
@@ -10,6 +10,7 @@ import ReplaceNodeModal from '../components/ReplaceNodeModal.vue'
 import SwapStandbyModal from '../components/SwapStandbyModal.vue'
 import FavoritesModal from '../components/FavoritesModal.vue'
 import QrCodeModal from '../components/QrCodeModal.vue'
+import IpInspectModal from '../components/IpInspectModal.vue'
 import { useGateway } from '../composables/useGateway'
 import { enrichSpeedtestWithClientLink, formatSmartSpeedToast } from '../utils/smartSpeedtest'
 import {
@@ -41,6 +42,11 @@ const modalBusy = ref(false)
 const swapBusy = ref(false)
 const testingCandidateIds = reactive<Record<string, boolean>>({})
 const testingSharedIds = reactive<Record<string, boolean>>({})
+const ipInspectModal = ref<{ ip: string; label?: string } | null>(null)
+
+function openIpInspect(ip = '', label = '') {
+  ipInspectModal.value = { ip: ip.trim(), label: label.trim() || undefined }
+}
 
 const replaceModal = ref<{
   targetId: string
@@ -435,6 +441,14 @@ async function handleCandidateSpeedtest(nodeId: string) {
               </span>
               <button
                 type="button"
+                class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/35 bg-[#00F0FF]/12 px-3 text-xs font-medium leading-none text-[#00F0FF] transition hover:bg-[#00F0FF]/22"
+                @click="openIpInspect('', '自定义 / 本机出口')"
+              >
+                <ShieldCheck class="h-3.5 w-3.5" />
+                <span>IP 体检</span>
+              </button>
+              <button
+                type="button"
                 :disabled="batchTesting"
                 class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00FF9D]/35 bg-[#00FF9D]/12 px-3 text-xs font-medium leading-none text-[#00FF9D] transition hover:bg-[#00FF9D]/22 disabled:opacity-50"
                 @click="handleBatchSpeedtest"
@@ -472,6 +486,7 @@ async function handleCandidateSpeedtest(nodeId: string) {
               @force-refresh="handleSlotForceRefresh"
               @copy-link="handleSlotCopyLink"
               @show-qr="handleSlotShowQr"
+              @inspect-ip="(ip, label) => openIpInspect(ip, label)"
               @change-protocol="handleSlotProtocol"
               @change-country="handleSlotCountry"
             />
@@ -626,6 +641,7 @@ async function handleCandidateSpeedtest(nodeId: string) {
         @open-favorites="favoritesOpen = true"
         @speedtest="handleCandidateSpeedtest"
         @dismiss-speedtest="(nid, rec) => dismissSpeedtest('candidate', nid, rec)"
+        @inspect-ip="(ip, label) => openIpInspect(ip, label)"
         @assign-slot="handleAssignFromTable"
         @clear-cooldown="handleClearCooldown"
       />
@@ -681,6 +697,15 @@ async function handleCandidateSpeedtest(nodeId: string) {
       :subtitle="qrModal.subtitle"
       :uri="qrModal.uri"
       @close="qrModal = null"
+    />
+
+    <!-- 五源交叉代理 IP 深度体检弹窗 -->
+    <IpInspectModal
+      v-if="ipInspectModal"
+      :initial-ip="ipInspectModal.ip"
+      :initial-label="ipInspectModal.label"
+      :slots="slots"
+      @close="ipInspectModal = null"
     />
   </CyberShell>
 </template>

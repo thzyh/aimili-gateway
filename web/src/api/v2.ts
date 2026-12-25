@@ -193,6 +193,54 @@ export interface CFPreferredResponse {
   fetched_at: string
 }
 
+export interface IPSourceReport {
+  source: string
+  ok: boolean
+  latency_ms: number
+  country?: string
+  country_code?: string
+  region?: string
+  city?: string
+  isp?: string
+  asn?: string
+  hostname?: string
+  risk_score?: number | null
+  is_proxy?: boolean | null
+  is_vpn?: boolean | null
+  is_tor?: boolean | null
+  is_datacenter?: boolean | null
+  is_mobile?: boolean | null
+  proxy_type?: string
+  error?: string
+}
+
+export interface IPInspectReport {
+  ip: string
+  consensus_country: string
+  consensus_country_code: string
+  consensus_region?: string
+  consensus_city?: string
+  geo_consistent: boolean
+  geo_divergence_note?: string
+  isp?: string
+  asn?: string
+  hostname?: string
+  network_type: 'residential' | 'mobile' | 'datacenter' | 'unknown' | string
+  network_type_label: string
+  composite_risk_score: number
+  risk_level: 'low' | 'medium' | 'high' | string
+  risk_level_label: string
+  proxy_hits: number
+  datacenter_hits: number
+  sources_total: number
+  sources_ok: number
+  sources: IPSourceReport[]
+  ping0_url: string
+  scamalytics_url: string
+  cached: boolean
+  checked_at: string
+}
+
 export interface SlotShareInfo {
   slot_id: string
   protocol: string
@@ -588,6 +636,11 @@ export const v2Api = {
     if (refresh) params.set('refresh', '1')
     const qs = params.toString()
     return request<CFPreferredResponse>(`/api/v2/cf/preferred-ips${qs ? `?${qs}` : ''}`)
+  },
+  inspectIP: (ip: string, refresh = false) => {
+    const params = new URLSearchParams({ ip: ip.trim() })
+    if (refresh) params.set('refresh', '1')
+    return request<IPInspectReport>(`/api/v2/ip/inspect?${params.toString()}`)
   },
   updateSubscriptionSettings: (payload: {
     public_host?: string

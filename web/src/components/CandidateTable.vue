@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ChevronDown, ChevronRight, Gauge, Globe2, RefreshCw, Search, ShieldOff, Star, X } from 'lucide-vue-next'
+import { ChevronDown, ChevronRight, Gauge, Globe2, RefreshCw, Search, ShieldCheck, ShieldOff, Star, X } from 'lucide-vue-next'
 import CountryFlag from './CountryFlag.vue'
 import {
   countryLabel,
@@ -44,6 +44,7 @@ const emit = defineEmits<{
   openFavorites: []
   speedtest: [nodeId: string]
   dismissSpeedtest: [nodeId: string, rec: SpeedtestResult]
+  inspectIp: [ip: string, label: string]
   assignSlot: [slotId: string, nodeId: string]
   clearCooldown: [nodeId?: string]
 }>()
@@ -477,6 +478,15 @@ function cooldownRemaining(until?: string | null): string {
                   @click="emit('clearCooldown', node.node_id)"
                 >
                   解封
+                </button>
+                <button
+                  type="button"
+                  title="五源交叉体检该节点 IP 的归属地、住宅属性与风控分"
+                  class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-[#00F0FF]/25 bg-[#040814]/80 px-2 text-[11px] text-[#00F0FF] transition hover:border-[#00F0FF] hover:bg-[#00F0FF]/12"
+                  @click="emit('inspectIp', node.ip, `${countryLabel(node.country)} · ${node.ip}`)"
+                >
+                  <ShieldCheck class="h-3 w-3" />
+                  体检
                 </button>
                 <button
                   type="button"

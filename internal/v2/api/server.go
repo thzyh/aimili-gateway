@@ -70,7 +70,8 @@ type Server struct {
 	sharedStandbySpeedtests map[string]SpeedtestRecord
 	candSpeedtests          map[string]SpeedtestRecord
 
-	cfState *cfPreferredState
+	cfState        *cfPreferredState
+	ipInspectState *ipInspectState
 }
 
 // NewServer constructs the v2 HTTP + SSE control-plane router.
@@ -90,6 +91,7 @@ func NewServer(cfg ServerConfig) *Server {
 		sharedStandbySpeedtests: make(map[string]SpeedtestRecord),
 		candSpeedtests:          make(map[string]SpeedtestRecord),
 		cfState:                 newCFPreferredState(),
+		ipInspectState:          newIPInspectState(),
 	}
 	s.registerRoutes()
 	return s
@@ -161,6 +163,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v2/subscriptions/info", s.requireAuth(s.handleSubscriptionInfo))
 	s.mux.HandleFunc("PUT /api/v2/subscriptions/settings", s.requireAuth(s.handleSubscriptionSettings))
 	s.mux.HandleFunc("GET /api/v2/cf/preferred-ips", s.requireAuth(s.handleCFPreferredIPs))
+	s.mux.HandleFunc("GET /api/v2/ip/inspect", s.requireAuth(s.handleIPInspect))
 
 	if s.cfg.StaticUI != nil {
 		s.mux.Handle("/", s.cfg.StaticUI)
