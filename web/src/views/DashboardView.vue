@@ -469,7 +469,7 @@ async function handleCandidateSpeedtest(nodeId: string) {
           </div>
         </div>
 
-        <div class="grid auto-rows-fr grid-cols-1 gap-3 md:grid-cols-2 min-[1360px]:grid-cols-4">
+        <div class="grid auto-rows-fr grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
           <ExitSlotCard
             v-for="slot in slots"
             :key="slot.slot_id"

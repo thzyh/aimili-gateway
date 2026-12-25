@@ -168,78 +168,80 @@ async function handleLogout() {
               <span>一键订阅 / 扫码</span>
             </button>
 
-            <!-- 悬浮玻璃订阅卡片 -->
+            <!-- 悬浮玻璃订阅卡片（外层纯 absolute 容器避免被 .hud-card 的 position:relative 覆盖） -->
             <div
               v-if="subPopoverOpen"
-              class="hud-card absolute right-0 z-40 mt-2.5 w-[348px] max-w-[calc(100vw-2rem)] border-[#00F0FF]/45 bg-[#050C1D]/96 p-4 shadow-[0_18px_48px_rgba(0,0,0,0.68)] backdrop-blur-xl"
+              class="absolute top-full right-0 z-50 mt-2.5 w-[348px] max-w-[calc(100vw-2rem)]"
             >
-              <div class="mb-3 flex items-center justify-between gap-2">
-                <div class="flex items-center gap-2">
-                  <QrCode class="h-4 w-4 text-[#00F0FF]" />
-                  <span class="text-xs font-semibold text-[#EAF6FF]">一键三端订阅</span>
-                  <span
-                    v-if="state.subInfo?.has_acme"
-                    class="inline-flex h-5 items-center gap-1 rounded-full border border-[#00FF9D]/35 bg-[#00FF9D]/10 px-2 text-[10px] font-medium text-[#00FF9D]"
+              <div class="hud-card border-[#00F0FF]/45 bg-[#050C1D]/96 p-4 shadow-[0_18px_48px_rgba(0,0,0,0.68)] backdrop-blur-xl">
+                <div class="mb-3 flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-2">
+                    <QrCode class="h-4 w-4 text-[#00F0FF]" />
+                    <span class="text-xs font-semibold text-[#EAF6FF]">一键三端订阅</span>
+                    <span
+                      v-if="state.subInfo?.has_acme"
+                      class="inline-flex h-5 items-center gap-1 rounded-full border border-[#00FF9D]/35 bg-[#00FF9D]/10 px-2 text-[10px] font-medium text-[#00FF9D]"
+                    >
+                      <ShieldCheck class="h-2.5 w-2.5" />
+                      ACME 复用
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="关闭订阅抽屉"
+                    class="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-[#00F0FF]/20 text-[#8EA9C9] transition hover:border-[#00F0FF]/55 hover:text-[#EAF6FF]"
+                    @click="subPopoverOpen = false"
                   >
-                    <ShieldCheck class="h-2.5 w-2.5" />
-                    ACME 复用
-                  </span>
+                    <X class="h-3.5 w-3.5" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  aria-label="关闭订阅抽屉"
-                  class="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-[#00F0FF]/20 text-[#8EA9C9] transition hover:border-[#00F0FF]/55 hover:text-[#EAF6FF]"
-                  @click="subPopoverOpen = false"
-                >
-                  <X class="h-3.5 w-3.5" />
-                </button>
-              </div>
 
-              <!-- 三端客户端切换 -->
-              <div class="mb-3 grid h-8 grid-cols-3 gap-1 rounded-lg border border-[#00F0FF]/18 bg-[#040814]/80 p-0.5">
-                <button
-                  v-for="tab in subTabs"
-                  :key="tab.key"
-                  type="button"
-                  class="inline-flex h-full cursor-pointer items-center justify-center rounded-md px-2 text-[11px] font-medium transition-colors"
-                  :class="
-                    subTab === tab.key
-                      ? 'bg-[#00F0FF]/20 text-[#00F0FF]'
-                      : 'text-[#8EA9C9] hover:text-[#EAF6FF]'
-                  "
-                  @click="subTab = tab.key"
-                >
-                  {{ tab.label }}
-                </button>
-              </div>
+                <!-- 三端客户端切换 -->
+                <div class="mb-3 grid h-8 grid-cols-3 gap-1 rounded-lg border border-[#00F0FF]/18 bg-[#040814]/80 p-0.5">
+                  <button
+                    v-for="tab in subTabs"
+                    :key="tab.key"
+                    type="button"
+                    class="inline-flex h-full cursor-pointer items-center justify-center rounded-md px-2 text-[11px] font-medium transition-colors"
+                    :class="
+                      subTab === tab.key
+                        ? 'bg-[#00F0FF]/20 text-[#00F0FF]'
+                        : 'text-[#8EA9C9] hover:text-[#EAF6FF]'
+                    "
+                    @click="subTab = tab.key"
+                  >
+                    {{ tab.label }}
+                  </button>
+                </div>
 
-              <!-- 高清本地二维码 -->
-              <div class="mb-3 flex flex-col items-center justify-center rounded-xl border border-[#00F0FF]/16 bg-[#040814]/70 px-4 py-3.5">
-                <LocalQrCode :value="currentSubUrl" :size="192" />
-                <p class="mt-2.5 text-[11px] text-[#8EA9C9]">
-                  本地实时渲染 · 覆盖 <strong class="tabular-nums text-[#EAF6FF]">{{ state.subInfo?.node_count ?? 0 }}</strong> 条活跃入站
-                </p>
-              </div>
+                <!-- 高清本地二维码 -->
+                <div class="mb-3 flex flex-col items-center justify-center rounded-xl border border-[#00F0FF]/16 bg-[#040814]/70 px-4 py-3.5">
+                  <LocalQrCode :value="currentSubUrl" :size="192" />
+                  <p class="mt-2.5 text-[11px] text-[#8EA9C9]">
+                    本地实时渲染 · 覆盖 <strong class="tabular-nums text-[#EAF6FF]">{{ state.subInfo?.node_count ?? 0 }}</strong> 条活跃入站
+                  </p>
+                </div>
 
-              <!-- 订阅链接复制 -->
-              <div class="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  readonly
-                  :value="currentSubUrl || '请先在系统设置中保存公网主机或域名'"
-                  class="tabular-nums h-8 w-full min-w-0 truncate rounded-lg border border-[#00F0FF]/20 bg-[#040814]/85 px-2.5 text-[11px] text-[#8EA9C9] outline-none"
-                  aria-label="订阅地址"
-                />
-                <button
-                  type="button"
-                  :disabled="!currentSubUrl"
-                  class="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-[#00F0FF]/45 bg-[#00F0FF]/16 px-3 text-[11px] font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/28 disabled:opacity-40"
-                  @click="copySubUrl"
-                >
-                  <Check v-if="subCopied" class="h-3 w-3 text-[#00FF9D]" />
-                  <Copy v-else class="h-3 w-3" />
-                  <span>{{ subCopied ? '已复制' : '复制' }}</span>
-                </button>
+                <!-- 订阅链接复制 -->
+                <div class="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    readonly
+                    :value="currentSubUrl || '请先在系统设置中保存公网主机或域名'"
+                    class="tabular-nums h-8 w-full min-w-0 truncate rounded-lg border border-[#00F0FF]/20 bg-[#040814]/85 px-2.5 text-[11px] text-[#8EA9C9] outline-none"
+                    aria-label="订阅地址"
+                  />
+                  <button
+                    type="button"
+                    :disabled="!currentSubUrl"
+                    class="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-[#00F0FF]/45 bg-[#00F0FF]/16 px-3 text-[11px] font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/28 disabled:opacity-40"
+                    @click="copySubUrl"
+                  >
+                    <Check v-if="subCopied" class="h-3 w-3 text-[#00FF9D]" />
+                    <Copy v-else class="h-3 w-3" />
+                    <span>{{ subCopied ? '已复制' : '复制' }}</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
