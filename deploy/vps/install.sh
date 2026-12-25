@@ -98,6 +98,7 @@ setup_bbr_and_swap() {
   if [[ "$SKIP_BBR" -eq 1 ]]; then
     return 0
   fi
+  modprobe tcp_bbr 2>/dev/null || true
   if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
     cat >/etc/sysctl.d/99-aimili-bbr.conf <<'EOF'
 net.core.default_qdisc = fq
