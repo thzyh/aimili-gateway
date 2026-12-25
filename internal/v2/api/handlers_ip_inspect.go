@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/thzyh/aimili-gateway/internal/store"
 )
 
 const (
@@ -23,28 +27,99 @@ const (
 	ipInspectSourceLimit  = 32 * 1024
 	ipInspectHTMLLimit    = 96 * 1024
 	ipInspectTimeout      = 4500 * time.Millisecond
+	ipKeyTestProbeIP      = "1.1.1.1"
 )
 
-// IPSourceReport captures one external IP intelligence provider's raw verdict.
+const (
+	providerIPAPIIs     = "ipapi_is"
+	providerProxyCheck  = "proxycheck"
+	providerScamalytics = "scamalytics"
+	providerIP2Location = "ip2location"
+)
+
+type ipProviderMeta struct {
+	Provider         string
+	Name             string
+	QuotaLimit       int
+	QuotaPeriod      string // "daily" | "monthly"
+	FreeNote         string
+	RequiresUsername bool
+	RegisterURL      string
+}
+
+var ipProviderOrder = []string{
+	providerIPAPIIs,
+	providerProxyCheck,
+	providerScamalytics,
+	providerIP2Location,
+}
+
+var ipProviderCatalog = map[string]ipProviderMeta{
+	providerIPAPIIs: {
+		Provider:         providerIPAPIIs,
+		Name:             "ipapi.is",
+		QuotaLimit:       1000,
+		QuotaPeriod:      "daily",
+		FreeNote:         "1,000 次/天 · 解锁第 4 个独立风险分（服务商实时返回剩余次数）",
+		RequiresUsername: false,
+		RegisterURL:      "https://ipapi.is/",
+	},
+	providerProxyCheck: {
+		Provider:         providerProxyCheck,
+		Name:             "proxycheck.io",
+		QuotaLimit:       1000,
+		QuotaPeriod:      "daily",
+		FreeNote:         "免 Key 100 次/天 → 填 Key 1,000 次/天（多 Key 用完自动轮换）",
+		RequiresUsername: false,
+		RegisterURL:      "https://proxycheck.io/",
+	},
+	providerScamalytics: {
+		Provider:         providerScamalytics,
+		Name:             "scamalytics.com",
+		QuotaLimit:       5000,
+		QuotaPeriod:      "monthly",
+		FreeNote:         "5,000 次/月 · 走官方 JSON API，避免网页解析波动",
+		RequiresUsername: true,
+		RegisterURL:      "https://scamalytics.com/ip/api/pricing",
+	},
+	providerIP2Location: {
+		Provider:         providerIP2Location,
+		Name:             "ip2location.io",
+		QuotaLimit:       50000,
+		QuotaPeriod:      "monthly",
+		FreeNote:         "免 Key 1,000 次/天 → 填 Key 50,000 次/月（精准地理库）",
+		RequiresUsername: false,
+		RegisterURL:      "https://www.ip2location.io/",
+	},
+}
+
+// IPSourceReport captures one external IP intelligence provider's raw verdict and API key usage.
 type IPSourceReport struct {
-	Source       string `json:"source"`
-	OK           bool   `json:"ok"`
-	LatencyMs    int64  `json:"latency_ms"`
-	Country      string `json:"country,omitempty"`
-	CountryCode  string `json:"country_code,omitempty"`
-	Region       string `json:"region,omitempty"`
-	City         string `json:"city,omitempty"`
-	ISP          string `json:"isp,omitempty"`
-	ASN          string `json:"asn,omitempty"`
-	Hostname     string `json:"hostname,omitempty"`
-	RiskScore    *int   `json:"risk_score,omitempty"`
-	IsProxy      *bool  `json:"is_proxy,omitempty"`
-	IsVPN        *bool  `json:"is_vpn,omitempty"`
-	IsTor        *bool  `json:"is_tor,omitempty"`
-	IsDatacenter *bool  `json:"is_datacenter,omitempty"`
-	IsMobile     *bool  `json:"is_mobile,omitempty"`
-	ProxyType    string `json:"proxy_type,omitempty"`
-	Error        string `json:"error,omitempty"`
+	Source               string `json:"source"`
+	OK                   bool   `json:"ok"`
+	LatencyMs            int64  `json:"latency_ms"`
+	Country              string `json:"country,omitempty"`
+	CountryCode          string `json:"country_code,omitempty"`
+	Region               string `json:"region,omitempty"`
+	City                 string `json:"city,omitempty"`
+	ISP                  string `json:"isp,omitempty"`
+	ASN                  string `json:"asn,omitempty"`
+	Hostname             string `json:"hostname,omitempty"`
+	RiskScore            *int   `json:"risk_score,omitempty"`
+	IsProxy              *bool  `json:"is_proxy,omitempty"`
+	IsVPN                *bool  `json:"is_vpn,omitempty"`
+	IsTor                *bool  `json:"is_tor,omitempty"`
+	IsDatacenter         *bool  `json:"is_datacenter,omitempty"`
+	IsMobile             *bool  `json:"is_mobile,omitempty"`
+	ProxyType            string `json:"proxy_type,omitempty"`
+	Error                string `json:"error,omitempty"`
+	UsedAPIKey           bool   `json:"used_api_key"`
+	KeyLabel             string `json:"key_label,omitempty"`
+	QuotaRemaining       *int   `json:"quota_remaining,omitempty"`
+	QuotaLimit           int    `json:"quota_limit,omitempty"`
+	QuotaPeriod          string `json:"quota_period,omitempty"`
+	QuotaExact           bool   `json:"quota_exact,omitempty"`
+	RotatedFromExhausted bool   `json:"rotated_from_exhausted,omitempty"`
 }
 
 // IPInspectReport is the multi-source cross-verified IP report returned by GET /api/v2/ip/inspect.
@@ -75,17 +150,68 @@ type IPInspectReport struct {
 	CheckedAt            string           `json:"checked_at"`
 }
 
+// IPIntelKeyView is the safe, masked representation of one API key in the pool.
+type IPIntelKeyView struct {
+	ID             string `json:"id"`
+	Provider       string `json:"provider"`
+	Label          string `json:"label"`
+	Username       string `json:"username,omitempty"`
+	MaskedKey      string `json:"masked_key"`
+	QuotaLimit     int    `json:"quota_limit"`
+	QuotaPeriod    string `json:"quota_period"`
+	UsedCount      int    `json:"used_count"`
+	Remaining      int    `json:"remaining"`
+	QuotaExact     bool   `json:"quota_exact"`
+	LastStatus     string `json:"last_status"` // "untested" | "valid" | "exhausted" | "invalid"
+	LastError      string `json:"last_error,omitempty"`
+	ExhaustedUntil string `json:"exhausted_until,omitempty"`
+	LastUsedAt     string `json:"last_used_at,omitempty"`
+	CreatedAt      string `json:"created_at"`
+}
+
+// IPProviderPoolView summarizes one provider's key pool and remaining aggregate quota.
+type IPProviderPoolView struct {
+	Provider         string           `json:"provider"`
+	Name             string           `json:"name"`
+	QuotaLimit       int              `json:"quota_limit"`
+	QuotaPeriod      string           `json:"quota_period"`
+	FreeNote         string           `json:"free_note"`
+	RequiresUsername bool             `json:"requires_username"`
+	RegisterURL      string           `json:"register_url"`
+	TotalKeys        int              `json:"total_keys"`
+	ActiveKeys       int              `json:"active_keys"`
+	ExhaustedKeys    int              `json:"exhausted_keys"`
+	InvalidKeys      int              `json:"invalid_keys"`
+	TotalRemaining   int              `json:"total_remaining"`
+	TotalQuota       int              `json:"total_quota"`
+	Keys             []IPIntelKeyView `json:"keys"`
+}
+
+// IPKeysPoolResponse is returned by GET / POST / DELETE /api/v2/ip/keys.
+type IPKeysPoolResponse struct {
+	Providers       []IPProviderPoolView `json:"providers"`
+	ConfiguredCount int                  `json:"configured_count"`
+	TotalKeys       int                  `json:"total_keys"`
+	Added           int                  `json:"added,omitempty"`
+	Skipped         int                  `json:"skipped,omitempty"`
+}
+
+// IPKeyTestResult is returned by POST /api/v2/ip/keys/test.
+type IPKeyTestResult struct {
+	OK            bool   `json:"ok"`
+	Status        string `json:"status"` // "valid" | "exhausted" | "invalid" | "error"
+	Message       string `json:"message"`
+	LatencyMs     int64  `json:"latency_ms"`
+	Remaining     *int   `json:"remaining,omitempty"`
+	QuotaLimit    int    `json:"quota_limit"`
+	QuotaPeriod   string `json:"quota_period"`
+	QuotaExact    bool   `json:"quota_exact"`
+	SampleSummary string `json:"sample_summary,omitempty"`
+}
+
 type ipInspectCacheEntry struct {
 	report   IPInspectReport
 	cachedAt time.Time
-}
-
-type ipIntelKeys struct {
-	IPAPIIsKey      string
-	ProxyCheckKey   string
-	ScamalyticsUser string
-	ScamalyticsKey  string
-	IP2LocationKey  string
 }
 
 type ipInspectEndpoints struct {
@@ -101,18 +227,22 @@ type ipInspectEndpoints struct {
 
 type ipInspectState struct {
 	mu         sync.Mutex
+	store      *store.Store
 	cache      map[string]ipInspectCacheEntry
-	keys       ipIntelKeys
+	pool       map[string][]store.V2IPIntelKey
 	httpClient *http.Client
 	endpoints  ipInspectEndpoints
+	nowFn      func() time.Time
 }
 
 func newIPInspectState() *ipInspectState {
 	return &ipInspectState{
 		cache: make(map[string]ipInspectCacheEntry),
+		pool:  make(map[string][]store.V2IPIntelKey),
 		httpClient: &http.Client{
 			Timeout: ipInspectTimeout,
 		},
+		nowFn: func() time.Time { return time.Now().UTC() },
 		endpoints: ipInspectEndpoints{
 			ipAPI: func(ip string) string {
 				return fmt.Sprintf("http://ip-api.com/json/%s?fields=status,message,country,countryCode,regionName,city,isp,org,as,mobile,proxy,hosting,query&lang=zh-CN", url.PathEscape(ip))
@@ -157,18 +287,414 @@ func newIPInspectState() *ipInspectState {
 	}
 }
 
-func (st *ipInspectState) setKeys(keys ipIntelKeys) {
-	st.mu.Lock()
-	st.keys = keys
-	// Clear cached reports so new API keys take effect immediately on next inspection.
-	st.cache = make(map[string]ipInspectCacheEntry)
-	st.mu.Unlock()
+func generateIPKeyID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return "ipk_" + hex.EncodeToString(b)
 }
 
-func (st *ipInspectState) getKeys() ipIntelKeys {
+func maskSecretKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= 8 {
+		if len(r) <= 2 {
+			return "••••"
+		}
+		return string(r[:1]) + "••••" + string(r[len(r)-1:])
+	}
+	return string(r[:4]) + "••••" + string(r[len(r)-4:])
+}
+
+func currentPeriodKey(period string, now time.Time) string {
+	u := now.UTC()
+	if period == "monthly" {
+		return u.Format("2006-01")
+	}
+	return u.Format("2006-01-02")
+}
+
+func nextPeriodReset(period string, now time.Time) time.Time {
+	u := now.UTC()
+	if period == "monthly" {
+		return time.Date(u.Year(), u.Month()+1, 1, 0, 0, 0, 0, time.UTC)
+	}
+	return time.Date(u.Year(), u.Month(), u.Day()+1, 0, 0, 0, 0, time.UTC)
+}
+
+func periodLabelCN(period string) string {
+	if period == "monthly" {
+		return "本月"
+	}
+	return "今日"
+}
+
+func normalizeKeyForNow(k *store.V2IPIntelKey, now time.Time) bool {
+	meta, ok := ipProviderCatalog[k.Provider]
+	changed := false
+	if ok {
+		if k.QuotaLimit <= 0 {
+			k.QuotaLimit = meta.QuotaLimit
+			changed = true
+		}
+		if k.QuotaPeriod == "" {
+			k.QuotaPeriod = meta.QuotaPeriod
+			changed = true
+		}
+	}
+	if k.QuotaPeriod == "" {
+		k.QuotaPeriod = "daily"
+		changed = true
+	}
+	curPeriod := currentPeriodKey(k.QuotaPeriod, now)
+	if k.PeriodKey != curPeriod {
+		k.PeriodKey = curPeriod
+		k.UsedCount = 0
+		k.RemoteRemaining = -1
+		if k.LastStatus == "exhausted" {
+			k.LastStatus = "valid"
+			k.LastError = ""
+		}
+		k.ExhaustedUntil = time.Time{}
+		changed = true
+	}
+	if k.LastStatus == "exhausted" && !k.ExhaustedUntil.IsZero() && !now.Before(k.ExhaustedUntil) {
+		k.LastStatus = "valid"
+		k.LastError = ""
+		k.ExhaustedUntil = time.Time{}
+		if k.RemoteRemaining == 0 {
+			k.RemoteRemaining = -1
+		}
+		changed = true
+	}
+	if k.LastStatus == "" {
+		k.LastStatus = "untested"
+		changed = true
+	}
+	return changed
+}
+
+func computeKeyRemaining(k store.V2IPIntelKey, now time.Time) (remaining int, exact bool) {
+	copyKey := k
+	normalizeKeyForNow(&copyKey, now)
+	if copyKey.LastStatus == "invalid" {
+		return 0, false
+	}
+	if copyKey.LastStatus == "exhausted" {
+		return 0, copyKey.RemoteRemaining >= 0
+	}
+	if copyKey.RemoteRemaining >= 0 {
+		return copyKey.RemoteRemaining, true
+	}
+	rem := copyKey.QuotaLimit - copyKey.UsedCount
+	if rem < 0 {
+		rem = 0
+	}
+	return rem, false
+}
+
+func formatKeyDisplayLabel(k store.V2IPIntelKey, index int) string {
+	masked := maskSecretKey(k.APIKey)
+	if strings.TrimSpace(k.Label) != "" {
+		return fmt.Sprintf("%s (%s)", strings.TrimSpace(k.Label), masked)
+	}
+	return fmt.Sprintf("Key %d (%s)", index+1, masked)
+}
+
+func (st *ipInspectState) loadFromStore(s *store.Store) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	return st.keys
+	st.store = s
+	st.pool = make(map[string][]store.V2IPIntelKey)
+	if s == nil {
+		return
+	}
+	ctx := context.Background()
+	now := st.nowFn()
+
+	existing, err := s.ListV2IPIntelKeys(ctx)
+	if err == nil {
+		for _, k := range existing {
+			if _, ok := ipProviderCatalog[k.Provider]; !ok {
+				continue
+			}
+			if normalizeKeyForNow(&k, now) {
+				_ = s.UpsertV2IPIntelKey(ctx, k)
+			}
+			st.pool[k.Provider] = append(st.pool[k.Provider], k)
+		}
+	}
+
+	// One-time seamless migration from legacy single-key columns in v2_subscription_config.
+	if subCfg, ok, err := s.GetV2SubscriptionConfig(ctx); err == nil && ok {
+		migrate := func(provider, username, apiKey string) {
+			apiKey = strings.TrimSpace(apiKey)
+			username = strings.TrimSpace(username)
+			if apiKey == "" {
+				return
+			}
+			if provider == providerScamalytics && username == "" {
+				return
+			}
+			for _, cur := range st.pool[provider] {
+				if cur.APIKey == apiKey && cur.Username == username {
+					return
+				}
+			}
+			meta := ipProviderCatalog[provider]
+			entry := store.V2IPIntelKey{
+				ID:              generateIPKeyID(),
+				Provider:        provider,
+				Label:           fmt.Sprintf("Key %d", len(st.pool[provider])+1),
+				Username:        username,
+				APIKey:          apiKey,
+				QuotaLimit:      meta.QuotaLimit,
+				QuotaPeriod:     meta.QuotaPeriod,
+				PeriodKey:       currentPeriodKey(meta.QuotaPeriod, now),
+				UsedCount:       0,
+				RemoteRemaining: -1,
+				LastStatus:      "untested",
+				CreatedAt:       now,
+			}
+			_ = s.UpsertV2IPIntelKey(ctx, entry)
+			st.pool[provider] = append(st.pool[provider], entry)
+		}
+		migrate(providerIPAPIIs, "", subCfg.IPAPIIsKey)
+		migrate(providerProxyCheck, "", subCfg.ProxyCheckKey)
+		migrate(providerScamalytics, subCfg.ScamalyticsUser, subCfg.ScamalyticsKey)
+		migrate(providerIP2Location, "", subCfg.IP2LocationKey)
+	}
+}
+
+func (st *ipInspectState) persistKeyLocked(ctx context.Context, k store.V2IPIntelKey) {
+	if st.store != nil {
+		_ = st.store.UpsertV2IPIntelKey(ctx, k)
+	}
+}
+
+func (st *ipInspectState) clearCacheLocked() {
+	st.cache = make(map[string]ipInspectCacheEntry)
+}
+
+type addIPKeyItem struct {
+	Label    string `json:"label"`
+	Username string `json:"username"`
+	APIKey   string `json:"api_key"`
+}
+
+func (st *ipInspectState) addKeys(ctx context.Context, provider string, items []addIPKeyItem) (added int, skipped int, err error) {
+	meta, ok := ipProviderCatalog[provider]
+	if !ok {
+		return 0, 0, fmt.Errorf("不支持的情报源类型：%s", provider)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	now := st.nowFn()
+	list := st.pool[provider]
+
+	for _, item := range items {
+		keyVal := strings.TrimSpace(item.APIKey)
+		userVal := strings.TrimSpace(item.Username)
+		labelVal := strings.TrimSpace(item.Label)
+		if keyVal == "" {
+			continue
+		}
+		if meta.RequiresUsername && userVal == "" {
+			return added, skipped, fmt.Errorf("%s 需要同时填写 API 用户名与 API Key", meta.Name)
+		}
+		dup := false
+		for _, cur := range list {
+			if cur.APIKey == keyVal && cur.Username == userVal {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			skipped++
+			continue
+		}
+		if labelVal == "" {
+			labelVal = fmt.Sprintf("Key %d", len(list)+1)
+		}
+		entry := store.V2IPIntelKey{
+			ID:              generateIPKeyID(),
+			Provider:        provider,
+			Label:           labelVal,
+			Username:        userVal,
+			APIKey:          keyVal,
+			QuotaLimit:      meta.QuotaLimit,
+			QuotaPeriod:     meta.QuotaPeriod,
+			PeriodKey:       currentPeriodKey(meta.QuotaPeriod, now),
+			UsedCount:       0,
+			RemoteRemaining: -1,
+			LastStatus:      "untested",
+			CreatedAt:       now.Add(time.Duration(added) * time.Millisecond),
+		}
+		if st.store != nil {
+			if err := st.store.UpsertV2IPIntelKey(ctx, entry); err != nil {
+				return added, skipped, err
+			}
+		}
+		list = append(list, entry)
+		added++
+	}
+	st.pool[provider] = list
+	if added > 0 {
+		st.clearCacheLocked()
+	}
+	return added, skipped, nil
+}
+
+func (st *ipInspectState) deleteKey(ctx context.Context, id string) (bool, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false, nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	found := false
+	for prov, list := range st.pool {
+		next := make([]store.V2IPIntelKey, 0, len(list))
+		for _, k := range list {
+			if k.ID == id {
+				found = true
+				continue
+			}
+			next = append(next, k)
+		}
+		if len(next) != len(list) {
+			st.pool[prov] = next
+		}
+	}
+	if !found {
+		return false, nil
+	}
+	if st.store != nil {
+		if err := st.store.DeleteV2IPIntelKey(ctx, id); err != nil {
+			return false, err
+		}
+	}
+	st.clearCacheLocked()
+	return true, nil
+}
+
+func (st *ipInspectState) clearProviderKeys(ctx context.Context, provider string) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	list := st.pool[provider]
+	for _, k := range list {
+		if st.store != nil {
+			if err := st.store.DeleteV2IPIntelKey(ctx, k.ID); err != nil {
+				return err
+			}
+		}
+	}
+	delete(st.pool, provider)
+	st.clearCacheLocked()
+	return nil
+}
+
+func (st *ipInspectState) findKeyByID(id string) (store.V2IPIntelKey, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	now := st.nowFn()
+	for prov, list := range st.pool {
+		for i := range list {
+			if list[i].ID == id {
+				if normalizeKeyForNow(&list[i], now) {
+					st.pool[prov] = list
+					st.persistKeyLocked(context.Background(), list[i])
+				}
+				return list[i], true
+			}
+		}
+	}
+	return store.V2IPIntelKey{}, false
+}
+
+func (st *ipInspectState) poolSnapshot() IPKeysPoolResponse {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	now := st.nowFn()
+
+	providers := make([]IPProviderPoolView, 0, len(ipProviderOrder))
+	configuredCount := 0
+	totalKeys := 0
+
+	for _, prov := range ipProviderOrder {
+		meta := ipProviderCatalog[prov]
+		list := st.pool[prov]
+		pv := IPProviderPoolView{
+			Provider:         meta.Provider,
+			Name:             meta.Name,
+			QuotaLimit:       meta.QuotaLimit,
+			QuotaPeriod:      meta.QuotaPeriod,
+			FreeNote:         meta.FreeNote,
+			RequiresUsername: meta.RequiresUsername,
+			RegisterURL:      meta.RegisterURL,
+			Keys:             make([]IPIntelKeyView, 0, len(list)),
+		}
+		for i := range list {
+			if normalizeKeyForNow(&list[i], now) {
+				st.persistKeyLocked(context.Background(), list[i])
+			}
+			k := list[i]
+			rem, exact := computeKeyRemaining(k, now)
+			pv.TotalKeys++
+			totalKeys++
+			switch k.LastStatus {
+			case "exhausted":
+				pv.ExhaustedKeys++
+			case "invalid":
+				pv.InvalidKeys++
+			default:
+				pv.ActiveKeys++
+				pv.TotalRemaining += rem
+				pv.TotalQuota += k.QuotaLimit
+			}
+			exhaustedStr := ""
+			if !k.ExhaustedUntil.IsZero() && k.LastStatus == "exhausted" {
+				exhaustedStr = k.ExhaustedUntil.UTC().Format(time.RFC3339)
+			}
+			lastUsedStr := ""
+			if !k.LastUsedAt.IsZero() {
+				lastUsedStr = k.LastUsedAt.UTC().Format(time.RFC3339)
+			}
+			label := strings.TrimSpace(k.Label)
+			if label == "" {
+				label = fmt.Sprintf("Key %d", i+1)
+			}
+			pv.Keys = append(pv.Keys, IPIntelKeyView{
+				ID:             k.ID,
+				Provider:       k.Provider,
+				Label:          label,
+				Username:       k.Username,
+				MaskedKey:      maskSecretKey(k.APIKey),
+				QuotaLimit:     k.QuotaLimit,
+				QuotaPeriod:    k.QuotaPeriod,
+				UsedCount:      k.UsedCount,
+				Remaining:      rem,
+				QuotaExact:     exact,
+				LastStatus:     k.LastStatus,
+				LastError:      k.LastError,
+				ExhaustedUntil: exhaustedStr,
+				LastUsedAt:     lastUsedStr,
+				CreatedAt:      k.CreatedAt.UTC().Format(time.RFC3339),
+			})
+		}
+		if pv.TotalKeys > 0 {
+			configuredCount++
+		}
+		providers = append(providers, pv)
+	}
+
+	return IPKeysPoolResponse{
+		Providers:       providers,
+		ConfiguredCount: configuredCount,
+		TotalKeys:       totalKeys,
+	}
 }
 
 func isPublicUnicastIP(ip net.IP) bool {
@@ -182,12 +708,12 @@ func isPublicUnicastIP(ip net.IP) bool {
 	return true
 }
 
-func (st *ipInspectState) fetchBodyLimit(ctx context.Context, rawURL string, maxBytes int64, accept string) ([]byte, error) {
+func (st *ipInspectState) fetchHTTP(ctx context.Context, rawURL string, maxBytes int64, accept string) (int, http.Header, []byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, ipInspectTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, err
+		return 0, nil, nil, err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 	if accept != "" {
@@ -195,15 +721,23 @@ func (st *ipInspectState) fetchBodyLimit(ctx context.Context, rawURL string, max
 	}
 	resp, err := st.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 	if err != nil {
+		return resp.StatusCode, resp.Header, nil, err
+	}
+	return resp.StatusCode, resp.Header, body, nil
+}
+
+func (st *ipInspectState) fetchBodyLimit(ctx context.Context, rawURL string, maxBytes int64, accept string) ([]byte, error) {
+	code, _, body, err := st.fetchHTTP(ctx, rawURL, maxBytes, accept)
+	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", code)
 	}
 	return body, nil
 }
@@ -214,6 +748,191 @@ func (st *ipInspectState) fetchBody(ctx context.Context, rawURL string) ([]byte,
 
 func boolPtr(v bool) *bool { return &v }
 func intPtr(v int) *int    { return &v }
+
+type keyAttemptOutcome int
+
+const (
+	outcomeOK keyAttemptOutcome = iota
+	outcomeExhausted
+	outcomeInvalid
+	outcomeTransientError
+)
+
+type keyAttemptResult struct {
+	Report          IPSourceReport
+	Outcome         keyAttemptOutcome
+	RemoteRemaining int       // >= 0 if provider returned exact remaining quota; -1 otherwise
+	ResetAt         time.Time // optional exact reset time from provider headers
+	ErrorMessage    string
+}
+
+func parseQuotaHeaderInt(h http.Header, keys ...string) int {
+	if h == nil {
+		return -1
+	}
+	for _, k := range keys {
+		if v := strings.TrimSpace(h.Get(k)); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				return n
+			}
+		}
+	}
+	return -1
+}
+
+func parseQuotaResetHeader(h http.Header, keys ...string) time.Time {
+	if h == nil {
+		return time.Time{}
+	}
+	for _, k := range keys {
+		if v := strings.TrimSpace(h.Get(k)); v != "" {
+			if ts, err := strconv.ParseInt(v, 10, 64); err == nil && ts > 1_700_000_000 {
+				return time.Unix(ts, 0).UTC()
+			}
+			if t, err := time.Parse(time.RFC3339, v); err == nil {
+				return t.UTC()
+			}
+		}
+	}
+	return time.Time{}
+}
+
+func (st *ipInspectState) candidateKeysForProvider(provider string) (candidates []store.V2IPIntelKey, indexMap map[string]int, hadAnyConfigured bool, hadExhaustedBefore bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	now := st.nowFn()
+	list := st.pool[provider]
+	hadAnyConfigured = len(list) > 0
+	indexMap = make(map[string]int, len(list))
+	for i := range list {
+		if normalizeKeyForNow(&list[i], now) {
+			st.persistKeyLocked(context.Background(), list[i])
+		}
+		k := list[i]
+		indexMap[k.ID] = i
+		if k.LastStatus == "invalid" {
+			continue
+		}
+		if k.LastStatus == "exhausted" {
+			hadExhaustedBefore = true
+			continue
+		}
+		candidates = append(candidates, k)
+	}
+	return candidates, indexMap, hadAnyConfigured, hadExhaustedBefore
+}
+
+func (st *ipInspectState) recordKeyOutcome(ctx context.Context, provider, keyID string, res keyAttemptResult) (updated store.V2IPIntelKey, remaining int, exact bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	now := st.nowFn()
+	list := st.pool[provider]
+	for i := range list {
+		if list[i].ID != keyID {
+			continue
+		}
+		normalizeKeyForNow(&list[i], now)
+		list[i].LastUsedAt = now
+		switch res.Outcome {
+		case outcomeOK:
+			list[i].UsedCount++
+			list[i].LastStatus = "valid"
+			list[i].LastError = ""
+			list[i].ExhaustedUntil = time.Time{}
+			if res.RemoteRemaining >= 0 {
+				list[i].RemoteRemaining = res.RemoteRemaining
+			}
+			rem, ex := computeKeyRemaining(list[i], now)
+			if rem == 0 {
+				list[i].LastStatus = "exhausted"
+				list[i].LastError = "本周期额度已用尽，下次将自动轮换下一把 Key"
+				if !res.ResetAt.IsZero() {
+					list[i].ExhaustedUntil = res.ResetAt
+				} else {
+					list[i].ExhaustedUntil = nextPeriodReset(list[i].QuotaPeriod, now)
+				}
+			}
+			st.pool[provider] = list
+			st.persistKeyLocked(ctx, list[i])
+			return list[i], rem, ex
+		case outcomeExhausted:
+			list[i].LastStatus = "exhausted"
+			list[i].RemoteRemaining = 0
+			if list[i].UsedCount < list[i].QuotaLimit {
+				list[i].UsedCount = list[i].QuotaLimit
+			}
+			if !res.ResetAt.IsZero() {
+				list[i].ExhaustedUntil = res.ResetAt
+			} else {
+				list[i].ExhaustedUntil = nextPeriodReset(list[i].QuotaPeriod, now)
+			}
+			list[i].LastError = firstNonEmptyStr(res.ErrorMessage, "额度已耗尽")
+			st.pool[provider] = list
+			st.persistKeyLocked(ctx, list[i])
+			return list[i], 0, true
+		case outcomeInvalid:
+			list[i].LastStatus = "invalid"
+			list[i].LastError = firstNonEmptyStr(res.ErrorMessage, "API Key 无效或未授权")
+			st.pool[provider] = list
+			st.persistKeyLocked(ctx, list[i])
+			return list[i], 0, false
+		}
+		return list[i], 0, false
+	}
+	return store.V2IPIntelKey{}, 0, false
+}
+
+func (st *ipInspectState) runWithKeyPool(
+	ctx context.Context,
+	provider string,
+	tryWithKey func(ctx context.Context, k store.V2IPIntelKey) keyAttemptResult,
+	fallbackKeyless func(ctx context.Context) IPSourceReport,
+) IPSourceReport {
+	candidates, indexMap, hadAnyConfigured, hadExhaustedBefore := st.candidateKeysForProvider(provider)
+	rotated := hadExhaustedBefore
+	var lastErrReport *IPSourceReport
+
+	for _, k := range candidates {
+		attempt := tryWithKey(ctx, k)
+		switch attempt.Outcome {
+		case outcomeOK:
+			updated, rem, exact := st.recordKeyOutcome(ctx, provider, k.ID, attempt)
+			rep := attempt.Report
+			rep.UsedAPIKey = true
+			rep.KeyLabel = formatKeyDisplayLabel(updated, indexMap[k.ID])
+			rep.QuotaRemaining = intPtr(rem)
+			rep.QuotaLimit = updated.QuotaLimit
+			rep.QuotaPeriod = updated.QuotaPeriod
+			rep.QuotaExact = exact
+			rep.RotatedFromExhausted = rotated
+			return rep
+		case outcomeExhausted:
+			st.recordKeyOutcome(ctx, provider, k.ID, attempt)
+			rotated = true
+			r := attempt.Report
+			lastErrReport = &r
+			continue
+		case outcomeInvalid:
+			st.recordKeyOutcome(ctx, provider, k.ID, attempt)
+			r := attempt.Report
+			lastErrReport = &r
+			continue
+		default:
+			r := attempt.Report
+			lastErrReport = &r
+			// Transient network/5xx error: do not mark key bad; fall back or return.
+			return r
+		}
+	}
+
+	// No usable key left (either unconfigured or all keys exhausted/invalid): fall back to keyless mode.
+	rep := fallbackKeyless(ctx)
+	rep.UsedAPIKey = false
+	if !rep.OK && hadAnyConfigured && lastErrReport != nil && lastErrReport.Error != "" {
+		rep.Error = fmt.Sprintf("Key 池均不可用（%s），免 Key 回退亦失败：%s", lastErrReport.Error, rep.Error)
+	}
+	return rep
+}
 
 func (st *ipInspectState) queryIPAPI(ctx context.Context, ip string) IPSourceReport {
 	t0 := time.Now()
@@ -259,24 +978,61 @@ func (st *ipInspectState) queryIPAPI(ctx context.Context, ip string) IPSourceRep
 	return rep
 }
 
-func (st *ipInspectState) queryProxyCheck(ctx context.Context, ip string, keys ipIntelKeys) IPSourceReport {
+func (st *ipInspectState) attemptProxyCheck(ctx context.Context, ip, key string) keyAttemptResult {
 	t0 := time.Now()
 	rep := IPSourceReport{Source: "proxycheck.io"}
-	body, err := st.fetchBody(ctx, st.endpoints.proxyCheck(ip, keys.ProxyCheckKey))
+	code, headers, body, err := st.fetchHTTP(ctx, st.endpoints.proxyCheck(ip, key), ipInspectSourceLimit, "application/json")
 	rep.LatencyMs = time.Since(t0).Milliseconds()
 	if err != nil {
 		rep.Error = humanizeTunnelError(err)
-		return rep
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+	if code == http.StatusTooManyRequests {
+		rep.Error = "今日查询额度已耗尽（HTTP 429）"
+		return keyAttemptResult{Report: rep, Outcome: outcomeExhausted, RemoteRemaining: 0, ResetAt: parseQuotaResetHeader(headers, "X-RateLimit-Reset"), ErrorMessage: rep.Error}
+	}
+	if code == http.StatusUnauthorized || code == http.StatusForbidden {
+		rep.Error = fmt.Sprintf("API Key 无效或被拒绝（HTTP %d）", code)
+		return keyAttemptResult{Report: rep, Outcome: outcomeInvalid, RemoteRemaining: -1, ErrorMessage: rep.Error}
 	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
+		if code != http.StatusOK {
+			rep.Error = fmt.Sprintf("服务返回 HTTP %d", code)
+			return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
+		}
 		rep.Error = "返回格式解析失败"
-		return rep
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+	var statusStr, msgStr string
+	if v, ok := raw["status"]; ok {
+		_ = json.Unmarshal(v, &statusStr)
+	}
+	if v, ok := raw["message"]; ok {
+		_ = json.Unmarshal(v, &msgStr)
+	}
+	lowerStatus := strings.ToLower(strings.TrimSpace(statusStr))
+	lowerMsg := strings.ToLower(strings.TrimSpace(msgStr))
+	if lowerStatus == "denied" || lowerStatus == "error" {
+		if strings.Contains(lowerMsg, "exhausted") || strings.Contains(lowerMsg, "limit") || strings.Contains(lowerMsg, "exceeded") || strings.Contains(lowerMsg, "queries") {
+			rep.Error = "今日查询额度已耗尽"
+			return keyAttemptResult{Report: rep, Outcome: outcomeExhausted, RemoteRemaining: 0, ErrorMessage: rep.Error}
+		}
+		if strings.Contains(lowerMsg, "key") || strings.Contains(lowerMsg, "invalid") || strings.Contains(lowerMsg, "denied") {
+			rep.Error = "API Key 无效或未启用"
+			return keyAttemptResult{Report: rep, Outcome: outcomeInvalid, RemoteRemaining: -1, ErrorMessage: rep.Error}
+		}
+		rep.Error = "接口返回拒绝：" + firstNonEmptyStr(msgStr, statusStr)
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+	if code != http.StatusOK {
+		rep.Error = fmt.Sprintf("HTTP %d", code)
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
 	}
 	entryRaw, ok := raw[ip]
 	if !ok {
 		rep.Error = "未返回目标 IP 数据"
-		return rep
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
 	}
 	var entry struct {
 		ASN          string `json:"asn"`
@@ -293,7 +1049,7 @@ func (st *ipInspectState) queryProxyCheck(ctx context.Context, ip string, keys i
 	}
 	if err := json.Unmarshal(entryRaw, &entry); err != nil {
 		rep.Error = "结果字段解析失败"
-		return rep
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
 	}
 	rep.OK = true
 	rep.Country = strings.TrimSpace(entry.Country)
@@ -313,7 +1069,20 @@ func (st *ipInspectState) queryProxyCheck(ctx context.Context, ip string, keys i
 		score := clampInt(*entry.Risk, 0, 100)
 		rep.RiskScore = intPtr(score)
 	}
-	return rep
+	return keyAttemptResult{Report: rep, Outcome: outcomeOK, RemoteRemaining: -1}
+}
+
+func (st *ipInspectState) queryProxyCheck(ctx context.Context, ip string) IPSourceReport {
+	return st.runWithKeyPool(
+		ctx,
+		providerProxyCheck,
+		func(ctx context.Context, k store.V2IPIntelKey) keyAttemptResult {
+			return st.attemptProxyCheck(ctx, ip, k.APIKey)
+		},
+		func(ctx context.Context) IPSourceReport {
+			return st.attemptProxyCheck(ctx, ip, "").Report
+		},
+	)
 }
 
 func (st *ipInspectState) queryIPQuery(ctx context.Context, ip string) IPSourceReport {
@@ -383,20 +1152,56 @@ func parseAbuserScoreTo100(raw string) (int, bool) {
 	return clampInt(int(math.Round(f)), 0, 100), true
 }
 
-func (st *ipInspectState) queryIPAPIIs(ctx context.Context, ip string, keys ipIntelKeys) IPSourceReport {
+func (st *ipInspectState) attemptIPAPIIs(ctx context.Context, ip, key string) keyAttemptResult {
 	t0 := time.Now()
 	rep := IPSourceReport{Source: "ipapi.is"}
-	body, err := st.fetchBody(ctx, st.endpoints.ipAPIIs(ip, keys.IPAPIIsKey))
+	code, headers, body, err := st.fetchHTTP(ctx, st.endpoints.ipAPIIs(ip, key), ipInspectSourceLimit, "application/json")
 	rep.LatencyMs = time.Since(t0).Milliseconds()
 	if err != nil {
 		rep.Error = humanizeTunnelError(err)
-		return rep
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
 	}
+	remoteRem := parseQuotaHeaderInt(headers, "X-Quota-Remaining", "X-RateLimit-Remaining")
+	resetAt := parseQuotaResetHeader(headers, "X-Quota-Reset", "X-RateLimit-Reset")
+
+	if code == http.StatusTooManyRequests {
+		rep.Error = "今日查询额度已耗尽（HTTP 429）"
+		return keyAttemptResult{Report: rep, Outcome: outcomeExhausted, RemoteRemaining: 0, ResetAt: resetAt, ErrorMessage: rep.Error}
+	}
+	if code == http.StatusUnauthorized || code == http.StatusForbidden {
+		rep.Error = fmt.Sprintf("API Key 无效或未授权（HTTP %d）", code)
+		return keyAttemptResult{Report: rep, Outcome: outcomeInvalid, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
+		if code != http.StatusOK {
+			rep.Error = fmt.Sprintf("HTTP %d", code)
+			return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
+		}
 		rep.Error = "返回格式解析失败"
-		return rep
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
 	}
+	if errRaw, hasErr := raw["error"]; hasErr {
+		var errStr string
+		_ = json.Unmarshal(errRaw, &errStr)
+		low := strings.ToLower(errStr)
+		if strings.Contains(low, "quota") || strings.Contains(low, "limit") || strings.Contains(low, "exceeded") || strings.Contains(low, "429") {
+			rep.Error = "今日查询额度已耗尽"
+			return keyAttemptResult{Report: rep, Outcome: outcomeExhausted, RemoteRemaining: 0, ResetAt: resetAt, ErrorMessage: rep.Error}
+		}
+		if strings.Contains(low, "key") || strings.Contains(low, "auth") || strings.Contains(low, "invalid") || strings.Contains(low, "unauthorized") {
+			rep.Error = "API Key 无效"
+			return keyAttemptResult{Report: rep, Outcome: outcomeInvalid, RemoteRemaining: -1, ErrorMessage: rep.Error}
+		}
+		rep.Error = firstNonEmptyStr(errStr, fmt.Sprintf("HTTP %d", code))
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+	if code != http.StatusOK {
+		rep.Error = fmt.Sprintf("HTTP %d", code)
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+
 	readStr := func(k string) string {
 		if v, ok := raw[k]; ok {
 			var s string
@@ -423,7 +1228,6 @@ func (st *ipInspectState) queryIPAPIIs(ctx context.Context, ip string, keys ipIn
 	rep.ISP = readStr("company")
 	rep.ASN = readStr("asn")
 
-	// Also support nested full-tier schema if returned.
 	if locRaw, ok := raw["location"]; ok {
 		var loc struct {
 			Country     string `json:"country"`
@@ -438,7 +1242,7 @@ func (st *ipInspectState) queryIPAPIIs(ctx context.Context, ip string, keys ipIn
 			rep.City = firstNonEmptyStr(rep.City, loc.City)
 		}
 	}
-	var maxAbuserScore = -1
+	maxAbuserScore := -1
 	if compRaw, ok := raw["company"]; ok {
 		var comp struct {
 			Name        string `json:"name"`
@@ -488,10 +1292,23 @@ func (st *ipInspectState) queryIPAPIIs(ctx context.Context, ip string, keys ipIn
 	}
 	if rep.Country == "" && rep.ISP == "" && rep.ASN == "" {
 		rep.Error = "未返回有效情报字段"
-		return rep
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: remoteRem, ResetAt: resetAt, ErrorMessage: rep.Error}
 	}
 	rep.OK = true
-	return rep
+	return keyAttemptResult{Report: rep, Outcome: outcomeOK, RemoteRemaining: remoteRem, ResetAt: resetAt}
+}
+
+func (st *ipInspectState) queryIPAPIIs(ctx context.Context, ip string) IPSourceReport {
+	return st.runWithKeyPool(
+		ctx,
+		providerIPAPIIs,
+		func(ctx context.Context, k store.V2IPIntelKey) keyAttemptResult {
+			return st.attemptIPAPIIs(ctx, ip, k.APIKey)
+		},
+		func(ctx context.Context) IPSourceReport {
+			return st.attemptIPAPIIs(ctx, ip, "").Report
+		},
+	)
 }
 
 var (
@@ -500,43 +1317,88 @@ var (
 	scamRiskRe  = regexp.MustCompile(`"risk"\s*:\s*"([^"]+)"`)
 )
 
-func (st *ipInspectState) queryScamalytics(ctx context.Context, ip string, keys ipIntelKeys) IPSourceReport {
+func (st *ipInspectState) attemptScamalyticsAPI(ctx context.Context, ip, user, key string) keyAttemptResult {
 	t0 := time.Now()
 	rep := IPSourceReport{Source: "scamalytics.com"}
-	// Prefer official JSON API when user configured free Scamalytics credentials.
-	if keys.ScamalyticsUser != "" && keys.ScamalyticsKey != "" && st.endpoints.scamalyticsAPI != nil {
-		if body, err := st.fetchBody(ctx, st.endpoints.scamalyticsAPI(ip, keys.ScamalyticsUser, keys.ScamalyticsKey)); err == nil {
-			var apiResp struct {
-				Status       string `json:"status"`
-				Score        *int   `json:"score"`
-				Risk         string `json:"risk"`
-				IsDatacenter *bool  `json:"is_datacenter"`
-				IsVPN        *bool  `json:"is_vpn"`
-				IsProxy      *bool  `json:"is_proxy"`
-				IsTor        *bool  `json:"is_tor"`
-			}
-			if json.Unmarshal(body, &apiResp) == nil && apiResp.Score != nil {
-				rep.LatencyMs = time.Since(t0).Milliseconds()
-				rep.OK = true
-				rep.RiskScore = intPtr(clampInt(*apiResp.Score, 0, 100))
-				rep.IsDatacenter = apiResp.IsDatacenter
-				rep.IsVPN = apiResp.IsVPN
-				rep.IsProxy = apiResp.IsProxy
-				rep.IsTor = apiResp.IsTor
-				switch strings.ToLower(strings.TrimSpace(apiResp.Risk)) {
-				case "very high":
-					rep.ProxyType = "极高欺诈风险（官方 API）"
-				case "high":
-					rep.ProxyType = "高欺诈风险（官方 API）"
-				case "medium":
-					rep.ProxyType = "中等欺诈风险（官方 API）"
-				default:
-					rep.ProxyType = "低欺诈风险（官方 API）"
-				}
-				return rep
-			}
-		}
+	if st.endpoints.scamalyticsAPI == nil {
+		rep.Error = "未配置官方 API 端点"
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
 	}
+	code, _, body, err := st.fetchHTTP(ctx, st.endpoints.scamalyticsAPI(ip, user, key), ipInspectSourceLimit, "application/json")
+	rep.LatencyMs = time.Since(t0).Milliseconds()
+	if err != nil {
+		rep.Error = humanizeTunnelError(err)
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+	if code == http.StatusTooManyRequests {
+		rep.Error = "本月查询额度已耗尽（HTTP 429）"
+		return keyAttemptResult{Report: rep, Outcome: outcomeExhausted, RemoteRemaining: 0, ErrorMessage: rep.Error}
+	}
+	if code == http.StatusUnauthorized || code == http.StatusForbidden {
+		rep.Error = fmt.Sprintf("用户名或 API Key 无效（HTTP %d）", code)
+		return keyAttemptResult{Report: rep, Outcome: outcomeInvalid, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+	var apiResp struct {
+		Status       string `json:"status"`
+		Error        string `json:"error"`
+		Score        *int   `json:"score"`
+		Risk         string `json:"risk"`
+		IsDatacenter *bool  `json:"is_datacenter"`
+		IsVPN        *bool  `json:"is_vpn"`
+		IsProxy      *bool  `json:"is_proxy"`
+		IsTor        *bool  `json:"is_tor"`
+		Credits      *struct {
+			Used      *int `json:"used"`
+			Remaining *int `json:"remaining"`
+		} `json:"credits"`
+	}
+	if err := json.Unmarshal(body, &apiResp); err != nil {
+		rep.Error = fmt.Sprintf("返回格式解析失败（HTTP %d）", code)
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+	if strings.EqualFold(apiResp.Status, "error") || apiResp.Error != "" {
+		low := strings.ToLower(apiResp.Error)
+		if strings.Contains(low, "credit") || strings.Contains(low, "quota") || strings.Contains(low, "limit") || strings.Contains(low, "exhausted") {
+			rep.Error = "本月查询额度已耗尽"
+			return keyAttemptResult{Report: rep, Outcome: outcomeExhausted, RemoteRemaining: 0, ErrorMessage: rep.Error}
+		}
+		if strings.Contains(low, "invalid") || strings.Contains(low, "auth") || strings.Contains(low, "key") || strings.Contains(low, "denied") || strings.Contains(low, "forbidden") || strings.Contains(low, "user") {
+			rep.Error = "API 用户名或 Key 无效"
+			return keyAttemptResult{Report: rep, Outcome: outcomeInvalid, RemoteRemaining: -1, ErrorMessage: rep.Error}
+		}
+		rep.Error = firstNonEmptyStr(apiResp.Error, "官方 API 返回异常")
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+	if code != http.StatusOK || apiResp.Score == nil {
+		rep.Error = fmt.Sprintf("未返回欺诈分（HTTP %d）", code)
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+	remoteRem := -1
+	if apiResp.Credits != nil && apiResp.Credits.Remaining != nil && *apiResp.Credits.Remaining >= 0 {
+		remoteRem = *apiResp.Credits.Remaining
+	}
+	rep.OK = true
+	rep.RiskScore = intPtr(clampInt(*apiResp.Score, 0, 100))
+	rep.IsDatacenter = apiResp.IsDatacenter
+	rep.IsVPN = apiResp.IsVPN
+	rep.IsProxy = apiResp.IsProxy
+	rep.IsTor = apiResp.IsTor
+	switch strings.ToLower(strings.TrimSpace(apiResp.Risk)) {
+	case "very high":
+		rep.ProxyType = "极高欺诈风险（官方 API）"
+	case "high":
+		rep.ProxyType = "高欺诈风险（官方 API）"
+	case "medium":
+		rep.ProxyType = "中等欺诈风险（官方 API）"
+	default:
+		rep.ProxyType = "低欺诈风险（官方 API）"
+	}
+	return keyAttemptResult{Report: rep, Outcome: outcomeOK, RemoteRemaining: remoteRem}
+}
+
+func (st *ipInspectState) queryScamalyticsKeyless(ctx context.Context, ip string) IPSourceReport {
+	t0 := time.Now()
+	rep := IPSourceReport{Source: "scamalytics.com"}
 	if st.endpoints.scamalytics == nil {
 		rep.Error = "未配置数据源"
 		return rep
@@ -582,6 +1444,19 @@ func (st *ipInspectState) queryScamalytics(ctx context.Context, ip string, keys 
 		}
 	}
 	return rep
+}
+
+func (st *ipInspectState) queryScamalytics(ctx context.Context, ip string) IPSourceReport {
+	return st.runWithKeyPool(
+		ctx,
+		providerScamalytics,
+		func(ctx context.Context, k store.V2IPIntelKey) keyAttemptResult {
+			return st.attemptScamalyticsAPI(ctx, ip, k.Username, k.APIKey)
+		},
+		func(ctx context.Context) IPSourceReport {
+			return st.queryScamalyticsKeyless(ctx, ip)
+		},
+	)
 }
 
 func (st *ipInspectState) queryIPInfoBlackbox(ctx context.Context, ip string) IPSourceReport {
@@ -656,16 +1531,24 @@ func countryNameToCode(name string) string {
 	}
 }
 
-func (st *ipInspectState) queryIP2Location(ctx context.Context, ip string, keys ipIntelKeys) IPSourceReport {
+func (st *ipInspectState) attemptIP2Location(ctx context.Context, ip, key string) keyAttemptResult {
 	t0 := time.Now()
 	rep := IPSourceReport{Source: "ip2location.io"}
-	body, err := st.fetchBody(ctx, st.endpoints.ip2Location(ip, keys.IP2LocationKey))
+	code, headers, body, err := st.fetchHTTP(ctx, st.endpoints.ip2Location(ip, key), ipInspectSourceLimit, "application/json")
 	rep.LatencyMs = time.Since(t0).Milliseconds()
 	if err != nil {
 		rep.Error = humanizeTunnelError(err)
-		return rep
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+	if code == http.StatusTooManyRequests {
+		rep.Error = "本月查询额度已耗尽（HTTP 429）"
+		return keyAttemptResult{Report: rep, Outcome: outcomeExhausted, RemoteRemaining: 0, ResetAt: parseQuotaResetHeader(headers, "X-RateLimit-Reset"), ErrorMessage: rep.Error}
 	}
 	var payload struct {
+		Error *struct {
+			ErrorCode    int    `json:"error_code"`
+			ErrorMessage string `json:"error_message"`
+		} `json:"error"`
 		CountryCode string `json:"country_code"`
 		CountryName string `json:"country_name"`
 		RegionName  string `json:"region_name"`
@@ -675,12 +1558,38 @@ func (st *ipInspectState) queryIP2Location(ctx context.Context, ip string, keys 
 		IsProxy     *bool  `json:"is_proxy"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
+		if code == http.StatusUnauthorized || code == http.StatusForbidden {
+			rep.Error = fmt.Sprintf("API Key 无效（HTTP %d）", code)
+			return keyAttemptResult{Report: rep, Outcome: outcomeInvalid, RemoteRemaining: -1, ErrorMessage: rep.Error}
+		}
 		rep.Error = "返回格式解析失败"
-		return rep
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+	if payload.Error != nil {
+		ec := payload.Error.ErrorCode
+		low := strings.ToLower(payload.Error.ErrorMessage)
+		if ec == 10007 || strings.Contains(low, "credit") || strings.Contains(low, "limit") || strings.Contains(low, "quota") || strings.Contains(low, "exceeded") {
+			rep.Error = "本月查询额度已耗尽"
+			return keyAttemptResult{Report: rep, Outcome: outcomeExhausted, RemoteRemaining: 0, ErrorMessage: rep.Error}
+		}
+		if ec == 10000 || ec == 10001 || strings.Contains(low, "invalid") || strings.Contains(low, "key") || code == http.StatusUnauthorized || code == http.StatusForbidden {
+			rep.Error = "API Key 无效或未启用"
+			return keyAttemptResult{Report: rep, Outcome: outcomeInvalid, RemoteRemaining: -1, ErrorMessage: rep.Error}
+		}
+		rep.Error = firstNonEmptyStr(payload.Error.ErrorMessage, fmt.Sprintf("错误码 %d", ec))
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+	if code == http.StatusUnauthorized || code == http.StatusForbidden {
+		rep.Error = fmt.Sprintf("API Key 无效（HTTP %d）", code)
+		return keyAttemptResult{Report: rep, Outcome: outcomeInvalid, RemoteRemaining: -1, ErrorMessage: rep.Error}
+	}
+	if code != http.StatusOK {
+		rep.Error = fmt.Sprintf("HTTP %d", code)
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
 	}
 	if payload.CountryCode == "" && payload.CountryName == "" {
 		rep.Error = "未命中记录"
-		return rep
+		return keyAttemptResult{Report: rep, Outcome: outcomeTransientError, RemoteRemaining: -1, ErrorMessage: rep.Error}
 	}
 	rep.OK = true
 	rep.CountryCode = strings.ToUpper(strings.TrimSpace(payload.CountryCode))
@@ -692,7 +1601,116 @@ func (st *ipInspectState) queryIP2Location(ctx context.Context, ip string, keys 
 		rep.ASN = "AS" + strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(payload.ASN)), "AS")
 	}
 	rep.IsProxy = payload.IsProxy
-	return rep
+	return keyAttemptResult{Report: rep, Outcome: outcomeOK, RemoteRemaining: -1}
+}
+
+func (st *ipInspectState) queryIP2Location(ctx context.Context, ip string) IPSourceReport {
+	return st.runWithKeyPool(
+		ctx,
+		providerIP2Location,
+		func(ctx context.Context, k store.V2IPIntelKey) keyAttemptResult {
+			return st.attemptIP2Location(ctx, ip, k.APIKey)
+		},
+		func(ctx context.Context) IPSourceReport {
+			return st.attemptIP2Location(ctx, ip, "").Report
+		},
+	)
+}
+
+func (st *ipInspectState) testKeyCredential(ctx context.Context, provider, username, apiKey, savedKeyID string) IPKeyTestResult {
+	meta, ok := ipProviderCatalog[provider]
+	if !ok {
+		return IPKeyTestResult{OK: false, Status: "error", Message: "不支持的情报源类型"}
+	}
+	apiKey = strings.TrimSpace(apiKey)
+	username = strings.TrimSpace(username)
+	if apiKey == "" {
+		return IPKeyTestResult{OK: false, Status: "invalid", Message: "请先输入要测试的 API Key", QuotaLimit: meta.QuotaLimit, QuotaPeriod: meta.QuotaPeriod}
+	}
+	if meta.RequiresUsername && username == "" {
+		return IPKeyTestResult{OK: false, Status: "invalid", Message: "Scamalytics 需要同时填写 API 用户名与 API Key", QuotaLimit: meta.QuotaLimit, QuotaPeriod: meta.QuotaPeriod}
+	}
+
+	var attempt keyAttemptResult
+	switch provider {
+	case providerIPAPIIs:
+		attempt = st.attemptIPAPIIs(ctx, ipKeyTestProbeIP, apiKey)
+	case providerProxyCheck:
+		attempt = st.attemptProxyCheck(ctx, ipKeyTestProbeIP, apiKey)
+	case providerScamalytics:
+		attempt = st.attemptScamalyticsAPI(ctx, ipKeyTestProbeIP, username, apiKey)
+	case providerIP2Location:
+		attempt = st.attemptIP2Location(ctx, ipKeyTestProbeIP, apiKey)
+	}
+
+	res := IPKeyTestResult{
+		LatencyMs:   attempt.Report.LatencyMs,
+		QuotaLimit:  meta.QuotaLimit,
+		QuotaPeriod: meta.QuotaPeriod,
+	}
+
+	switch attempt.Outcome {
+	case outcomeOK:
+		res.OK = true
+		res.Status = "valid"
+		var rem int
+		var exact bool
+		if savedKeyID != "" {
+			_, rem, exact = st.recordKeyOutcome(ctx, provider, savedKeyID, attempt)
+		} else {
+			if attempt.RemoteRemaining >= 0 {
+				rem = attempt.RemoteRemaining
+				exact = true
+			} else {
+				rem = meta.QuotaLimit - 1
+				if rem < 0 {
+					rem = 0
+				}
+				exact = false
+			}
+		}
+		res.Remaining = intPtr(rem)
+		res.QuotaExact = exact
+		parts := []string{}
+		if attempt.Report.CountryCode != "" {
+			parts = append(parts, attempt.Report.CountryCode)
+		}
+		if attempt.Report.RiskScore != nil {
+			parts = append(parts, fmt.Sprintf("风险分 %d", *attempt.Report.RiskScore))
+		}
+		if attempt.Report.ISP != "" {
+			parts = append(parts, attempt.Report.ISP)
+		}
+		if len(parts) > 0 {
+			res.SampleSummary = fmt.Sprintf("探测 %s：%s", ipKeyTestProbeIP, strings.Join(parts, " · "))
+		}
+		exactTag := "网关估算"
+		if exact {
+			exactTag = "服务商实时返回"
+		}
+		res.Message = fmt.Sprintf("Key 有效！剩余 %d / %d 次（%s，%s）", rem, meta.QuotaLimit, periodLabelCN(meta.QuotaPeriod), exactTag)
+	case outcomeExhausted:
+		if savedKeyID != "" {
+			st.recordKeyOutcome(ctx, provider, savedKeyID, attempt)
+		}
+		res.OK = false
+		res.Status = "exhausted"
+		res.Remaining = intPtr(0)
+		res.QuotaExact = true
+		res.Message = "该 Key 本周期额度已耗尽：" + firstNonEmptyStr(attempt.ErrorMessage, "已触发配额上限")
+	case outcomeInvalid:
+		if savedKeyID != "" {
+			st.recordKeyOutcome(ctx, provider, savedKeyID, attempt)
+		}
+		res.OK = false
+		res.Status = "invalid"
+		res.Message = "Key 验证失败：" + firstNonEmptyStr(attempt.ErrorMessage, "API Key 无效或未授权")
+	default:
+		res.OK = false
+		res.Status = "error"
+		res.Message = "网络或上游服务暂时异常：" + firstNonEmptyStr(attempt.ErrorMessage, attempt.Report.Error, "请稍后重试")
+	}
+	return res
 }
 
 func (st *ipInspectState) inspect(ctx context.Context, ip string, forceRefresh bool) IPInspectReport {
@@ -707,24 +1725,22 @@ func (st *ipInspectState) inspect(ctx context.Context, ip string, forceRefresh b
 	}
 	st.mu.Unlock()
 
-	keys := st.getKeys()
 	results := make([]IPSourceReport, 7)
 	var wg sync.WaitGroup
 	wg.Add(7)
-	go func() { defer wg.Done(); results[0] = st.queryScamalytics(ctx, ip, keys) }()
-	go func() { defer wg.Done(); results[1] = st.queryProxyCheck(ctx, ip, keys) }()
+	go func() { defer wg.Done(); results[0] = st.queryScamalytics(ctx, ip) }()
+	go func() { defer wg.Done(); results[1] = st.queryProxyCheck(ctx, ip) }()
 	go func() { defer wg.Done(); results[2] = st.queryIPQuery(ctx, ip) }()
 	go func() { defer wg.Done(); results[3] = st.queryIPAPI(ctx, ip) }()
-	go func() { defer wg.Done(); results[4] = st.queryIPAPIIs(ctx, ip, keys) }()
-	go func() { defer wg.Done(); results[5] = st.queryIP2Location(ctx, ip, keys) }()
+	go func() { defer wg.Done(); results[4] = st.queryIPAPIIs(ctx, ip) }()
+	go func() { defer wg.Done(); results[5] = st.queryIP2Location(ctx, ip) }()
 	go func() { defer wg.Done(); results[6] = st.queryIPInfoBlackbox(ctx, ip) }()
 	wg.Wait()
 
-	rep := aggregateIPInspectReports(ip, results, time.Now().UTC())
+	rep := aggregateIPInspectReports(ip, results, st.nowFn())
 	if rep.SourcesOK > 0 {
 		st.mu.Lock()
 		if len(st.cache) >= ipInspectCacheMaxSize {
-			// Evict oldest entry to keep RAM strictly bounded.
 			var oldestKey string
 			var oldestTime time.Time
 			for k, v := range st.cache {
@@ -737,7 +1753,7 @@ func (st *ipInspectState) inspect(ctx context.Context, ip string, forceRefresh b
 				delete(st.cache, oldestKey)
 			}
 		}
-		st.cache[ip] = ipInspectCacheEntry{report: rep, cachedAt: time.Now().UTC()}
+		st.cache[ip] = ipInspectCacheEntry{report: rep, cachedAt: st.nowFn()}
 		st.mu.Unlock()
 	}
 	return rep
@@ -771,7 +1787,6 @@ func aggregateIPInspectReports(ip string, sources []IPSourceReport, now time.Tim
 		sourcesOK++
 		if s.CountryCode != "" {
 			countryCodeVotes[s.CountryCode]++
-			// Prefer Chinese country name from ip-api.com when available.
 			if s.Source == "ip-api.com" && s.Country != "" {
 				countryNameByCode[s.CountryCode] = s.Country
 			} else if _, exists := countryNameByCode[s.CountryCode]; !exists && s.Country != "" {
@@ -831,7 +1846,6 @@ func aggregateIPInspectReports(ip string, sources []IPSourceReport, now time.Tim
 	consRegionNorm := pickTopVote(regionVotes)
 	consRegion := regionOriginal[consRegionNorm]
 
-	// Detect geo consistency across reporting sources.
 	geoConsistent := true
 	geoDivergenceNote := ""
 	if len(countryCodeVotes) > 1 {
@@ -847,7 +1861,6 @@ func aggregateIPInspectReports(ip string, sources []IPSourceReport, now time.Tim
 		geoDivergenceNote = fmt.Sprintf("各库国家一致（%s），但城市定位有差异：%s", firstNonEmptyStr(consCountry, consCode), strings.Join(cities, " / "))
 	}
 
-	// Network type classification.
 	networkType := "unknown"
 	networkLabel := "待识别"
 	if sourcesOK > 0 {
@@ -864,7 +1877,6 @@ func aggregateIPInspectReports(ip string, sources []IPSourceReport, now time.Tim
 		}
 	}
 
-	// Composite risk score (0-100): transparent combination of numeric risk feeds + cross-source flags.
 	compositeScore := 0
 	if len(riskScores) > 0 {
 		sum := 0
@@ -989,34 +2001,86 @@ func (s *Server) handleIPInspect(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rep)
 }
 
-func (s *Server) ipKeysStatusPayload(k ipIntelKeys) map[string]any {
-	configured := 0
-	if k.IPAPIIsKey != "" {
-		configured++
-	}
-	if k.ProxyCheckKey != "" {
-		configured++
-	}
-	if k.ScamalyticsUser != "" && k.ScamalyticsKey != "" {
-		configured++
-	}
-	if k.IP2LocationKey != "" {
-		configured++
-	}
-	return map[string]any{
-		"has_ipapi_is_key":    k.IPAPIIsKey != "",
-		"has_proxycheck_key":  k.ProxyCheckKey != "",
-		"has_scamalytics_key": k.ScamalyticsUser != "" && k.ScamalyticsKey != "",
-		"scamalytics_user":    k.ScamalyticsUser,
-		"has_ip2location_key": k.IP2LocationKey != "",
-		"configured_count":    configured,
-	}
-}
-
 func (s *Server) handleIPKeysGet(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.ipKeysStatusPayload(s.ipInspectState.getKeys()))
+	writeJSON(w, http.StatusOK, s.ipInspectState.poolSnapshot())
 }
 
+func (s *Server) handleIPKeysPost(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Provider string         `json:"provider"`
+		Keys     []addIPKeyItem `json:"keys"`
+		// Also accept single-item shorthand
+		Label    string `json:"label"`
+		Username string `json:"username"`
+		APIKey   string `json:"api_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式无效")
+		return
+	}
+	items := req.Keys
+	if len(items) == 0 && strings.TrimSpace(req.APIKey) != "" {
+		items = []addIPKeyItem{{Label: req.Label, Username: req.Username, APIKey: req.APIKey}}
+	}
+	if len(items) == 0 {
+		writeErr(w, http.StatusBadRequest, "请至少填写 1 个有效的 API Key")
+		return
+	}
+	added, skipped, err := s.ipInspectState.addKeys(r.Context(), strings.TrimSpace(req.Provider), items)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	snap := s.ipInspectState.poolSnapshot()
+	snap.Added = added
+	snap.Skipped = skipped
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleIPKeyDelete(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "缺少要删除的 Key ID")
+		return
+	}
+	found, err := s.ipInspectState.deleteKey(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "删除 API Key 失败："+humanizeTunnelError(err))
+		return
+	}
+	if !found {
+		writeErr(w, http.StatusNotFound, "未找到对应的 API Key")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.ipInspectState.poolSnapshot())
+}
+
+func (s *Server) handleIPKeyTest(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		KeyID    string `json:"key_id"`
+		Provider string `json:"provider"`
+		Username string `json:"username"`
+		APIKey   string `json:"api_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式无效")
+		return
+	}
+	if id := strings.TrimSpace(req.KeyID); id != "" {
+		k, ok := s.ipInspectState.findKeyByID(id)
+		if !ok {
+			writeErr(w, http.StatusNotFound, "未找到对应的已保存 API Key")
+			return
+		}
+		res := s.ipInspectState.testKeyCredential(r.Context(), k.Provider, k.Username, k.APIKey, k.ID)
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	res := s.ipInspectState.testKeyCredential(r.Context(), strings.TrimSpace(req.Provider), req.Username, req.APIKey, "")
+	writeJSON(w, http.StatusOK, res)
+}
+
+// handleIPKeysPut keeps backward compatibility with v2.5.1 single-key clients by appending into the key pool.
 func (s *Server) handleIPKeysPut(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IPAPIIsKey       *string `json:"ipapi_is_key"`
@@ -1033,53 +2097,25 @@ func (s *Server) handleIPKeysPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求格式无效")
 		return
 	}
-
-	keys := s.ipInspectState.getKeys()
 	if req.ClearIPAPIIs {
-		keys.IPAPIIsKey = ""
+		_ = s.ipInspectState.clearProviderKeys(r.Context(), providerIPAPIIs)
 	} else if req.IPAPIIsKey != nil && strings.TrimSpace(*req.IPAPIIsKey) != "" {
-		keys.IPAPIIsKey = strings.TrimSpace(*req.IPAPIIsKey)
+		_, _, _ = s.ipInspectState.addKeys(r.Context(), providerIPAPIIs, []addIPKeyItem{{APIKey: *req.IPAPIIsKey}})
 	}
 	if req.ClearProxyCheck {
-		keys.ProxyCheckKey = ""
+		_ = s.ipInspectState.clearProviderKeys(r.Context(), providerProxyCheck)
 	} else if req.ProxyCheckKey != nil && strings.TrimSpace(*req.ProxyCheckKey) != "" {
-		keys.ProxyCheckKey = strings.TrimSpace(*req.ProxyCheckKey)
+		_, _, _ = s.ipInspectState.addKeys(r.Context(), providerProxyCheck, []addIPKeyItem{{APIKey: *req.ProxyCheckKey}})
 	}
 	if req.ClearScamalytics {
-		keys.ScamalyticsUser = ""
-		keys.ScamalyticsKey = ""
-	} else {
-		if req.ScamalyticsUser != nil {
-			keys.ScamalyticsUser = strings.TrimSpace(*req.ScamalyticsUser)
-		}
-		if req.ScamalyticsKey != nil && strings.TrimSpace(*req.ScamalyticsKey) != "" {
-			keys.ScamalyticsKey = strings.TrimSpace(*req.ScamalyticsKey)
-		}
+		_ = s.ipInspectState.clearProviderKeys(r.Context(), providerScamalytics)
+	} else if req.ScamalyticsUser != nil && req.ScamalyticsKey != nil && strings.TrimSpace(*req.ScamalyticsKey) != "" {
+		_, _, _ = s.ipInspectState.addKeys(r.Context(), providerScamalytics, []addIPKeyItem{{Username: *req.ScamalyticsUser, APIKey: *req.ScamalyticsKey}})
 	}
 	if req.ClearIP2Location {
-		keys.IP2LocationKey = ""
+		_ = s.ipInspectState.clearProviderKeys(r.Context(), providerIP2Location)
 	} else if req.IP2LocationKey != nil && strings.TrimSpace(*req.IP2LocationKey) != "" {
-		keys.IP2LocationKey = strings.TrimSpace(*req.IP2LocationKey)
+		_, _, _ = s.ipInspectState.addKeys(r.Context(), providerIP2Location, []addIPKeyItem{{APIKey: *req.IP2LocationKey}})
 	}
-
-	if s.cfg.Store != nil {
-		cur, _, err := s.cfg.Store.GetV2SubscriptionConfig(r.Context())
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "读取配置失败："+humanizeTunnelError(err))
-			return
-		}
-		cur.IPAPIIsKey = keys.IPAPIIsKey
-		cur.ProxyCheckKey = keys.ProxyCheckKey
-		cur.ScamalyticsUser = keys.ScamalyticsUser
-		cur.ScamalyticsKey = keys.ScamalyticsKey
-		cur.IP2LocationKey = keys.IP2LocationKey
-		cur.UpdatedAt = time.Now().UTC()
-		if err := s.cfg.Store.SaveV2SubscriptionConfig(r.Context(), cur); err != nil {
-			writeErr(w, http.StatusInternalServerError, "保存 IP 情报 API Key 失败："+humanizeTunnelError(err))
-			return
-		}
-	}
-
-	s.ipInspectState.setKeys(keys)
-	writeJSON(w, http.StatusOK, s.ipKeysStatusPayload(keys))
+	writeJSON(w, http.StatusOK, s.ipInspectState.poolSnapshot())
 }

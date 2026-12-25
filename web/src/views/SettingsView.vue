@@ -5,10 +5,13 @@ import {
   ChevronDown,
   ChevronRight,
   CloudDownload,
+  ExternalLink,
   Eye,
   EyeOff,
+  FlaskConical,
   KeyRound,
   Lock,
+  Plus,
   RefreshCw,
   RotateCcw,
   Save,
@@ -16,6 +19,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-vue-next'
 import CyberShell from '../components/CyberShell.vue'
@@ -25,7 +29,10 @@ import {
   v2Api,
   type CFPreferredItem,
   type CFPreferredResponse,
-  type IPKeysStatus,
+  type IPIntelKeyView,
+  type IPKeysPoolResponse,
+  type IPKeyTestResult,
+  type IPProviderPoolView,
   type RecoveryPolicyPayload,
   type UpdateStatusPayload,
 } from '../api/v2'
@@ -161,16 +168,25 @@ const checkingUpd = ref(false)
 const applyingUpd = ref(false)
 const savingUpdCfg = ref(false)
 
-// 可选：IP 情报 API Key 配置（默认折叠，不填自动走免 Key 模式）
+// 可选：IP 情报 API Key 多 Key 池配置（默认折叠，支持多 Key 自动轮换 + 在线测试）
 const showIPKeys = ref(false)
 const showIPKeyPlain = ref(false)
-const ipKeysStatus = ref<IPKeysStatus | null>(null)
-const ipapiIsKeyInput = ref('')
-const proxyCheckKeyInput = ref('')
-const scamalyticsUserInput = ref('')
-const scamalyticsKeyInput = ref('')
-const ip2LocationKeyInput = ref('')
-const savingIPKeys = ref(false)
+const ipKeysPool = ref<IPKeysPoolResponse | null>(null)
+const draftKeyInputs = ref<Record<string, string>>({
+  ipapi_is: '',
+  proxycheck: '',
+  scamalytics: '',
+  ip2location: '',
+})
+const draftUserInputs = ref<Record<string, string>>({
+  scamalytics: '',
+})
+const draftTestResults = ref<Record<string, IPKeyTestResult | null>>({})
+const savedKeyTestResults = ref<Record<string, IPKeyTestResult | null>>({})
+const testingDraftProvider = ref('')
+const testingSavedKeyId = ref('')
+const addingProvider = ref('')
+const deletingKeyId = ref('')
 
 // 高级恢复与防老化策略（默认折叠）
 const showAdvanced = ref(false)
@@ -227,45 +243,159 @@ onMounted(async () => {
     updRepo.value = upd.repo || 'thzyh/aimili-gateway'
   }
   if (ipk) {
-    ipKeysStatus.value = ipk
-    scamalyticsUserInput.value = ipk.scamalytics_user || ''
+    ipKeysPool.value = ipk
   }
 })
 
-async function saveIPKeys(clearTarget?: 'ipapi_is' | 'proxycheck' | 'scamalytics' | 'ip2location') {
-  savingIPKeys.value = true
+function splitBatchKeys(raw: string): string[] {
+  return raw
+    .split(/[\r\n,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function ipKeyPeriodLabel(period?: string): string {
+  return period === 'monthly' ? '本月' : '今日'
+}
+
+function ipKeyStatusMeta(status: string): { label: string; cls: string } {
+  switch (status) {
+    case 'valid':
+      return {
+        label: '有效',
+        cls: 'border-[#00FF9D]/40 bg-[#00FF9D]/12 text-[#00FF9D]',
+      }
+    case 'exhausted':
+      return {
+        label: '已耗尽',
+        cls: 'border-[#FFB84D]/45 bg-[#FFB84D]/15 text-[#FFB84D]',
+      }
+    case 'invalid':
+      return {
+        label: '无效',
+        cls: 'border-[#FF4D7D]/45 bg-[#FF4D7D]/15 text-[#FF85A5]',
+      }
+    default:
+      return {
+        label: '未测试',
+        cls: 'border-[#00F0FF]/25 bg-[#071124] text-[#8EA9C9]',
+      }
+  }
+}
+
+function testResultBannerClass(res: IPKeyTestResult): string {
+  if (res.ok) return 'border-[#00FF9D]/35 bg-[#00FF9D]/10 text-[#A7F3D0]'
+  if (res.status === 'exhausted') return 'border-[#FFB84D]/40 bg-[#FFB84D]/12 text-[#FDE68A]'
+  return 'border-[#FF4D7D]/40 bg-[#FF4D7D]/12 text-[#FECDD3]'
+}
+
+async function testDraftIPKey(pv: IPProviderPoolView) {
+  const keys = splitBatchKeys(draftKeyInputs.value[pv.provider] ?? '')
+  const firstKey = keys[0] ?? ''
+  const username = (draftUserInputs.value[pv.provider] ?? '').trim()
+  if (!firstKey) {
+    pushNotice('error', `请先在 ${pv.name} 输入框中粘贴要测试的 API Key`)
+    return
+  }
+  if (pv.requires_username && !username) {
+    pushNotice('error', `${pv.name} 需要同时填写 API 用户名与 API Key`)
+    return
+  }
+  testingDraftProvider.value = pv.provider
+  draftTestResults.value[pv.provider] = null
   try {
-    const payload = clearTarget
-      ? {
-          clear_ipapi_is: clearTarget === 'ipapi_is',
-          clear_proxycheck: clearTarget === 'proxycheck',
-          clear_scamalytics: clearTarget === 'scamalytics',
-          clear_ip2location: clearTarget === 'ip2location',
-        }
-      : {
-          ipapi_is_key: ipapiIsKeyInput.value.trim() || undefined,
-          proxycheck_key: proxyCheckKeyInput.value.trim() || undefined,
-          scamalytics_user: scamalyticsUserInput.value.trim(),
-          scamalytics_key: scamalyticsKeyInput.value.trim() || undefined,
-          ip2location_key: ip2LocationKeyInput.value.trim() || undefined,
-        }
-    const res = await v2Api.updateIPKeys(payload)
-    ipKeysStatus.value = res
-    ipapiIsKeyInput.value = ''
-    proxyCheckKeyInput.value = ''
-    scamalyticsKeyInput.value = ''
-    ip2LocationKeyInput.value = ''
-    scamalyticsUserInput.value = res.scamalytics_user || ''
-    pushNotice(
-      'success',
-      clearTarget
-        ? '已清除该情报源 API Key，已自动回退为免 Key 模式并刷新缓存'
-        : 'IP 情报 API Key 已保存并清空体检缓存，下次体检立即生效',
-    )
+    const res = await v2Api.testIPKey({
+      provider: pv.provider,
+      username: pv.requires_username ? username : '',
+      api_key: firstKey,
+    })
+    draftTestResults.value[pv.provider] = res
+    pushNotice(res.ok ? 'success' : 'error', `${pv.name}：${res.message}`)
   } catch (err) {
-    pushNotice('error', err instanceof Error ? err.message : '保存 IP 情报 API Key 失败')
+    const msg = humanizeError(err, `测试 ${pv.name} API Key 失败`)
+    draftTestResults.value[pv.provider] = {
+      ok: false,
+      status: 'error',
+      message: msg,
+      latency_ms: 0,
+      quota_limit: pv.quota_limit,
+      quota_period: pv.quota_period,
+      quota_exact: false,
+    }
+    pushNotice('error', msg)
   } finally {
-    savingIPKeys.value = false
+    testingDraftProvider.value = ''
+  }
+}
+
+async function addProviderIPKeys(pv: IPProviderPoolView) {
+  const keys = splitBatchKeys(draftKeyInputs.value[pv.provider] ?? '')
+  const username = (draftUserInputs.value[pv.provider] ?? '').trim()
+  if (keys.length === 0) {
+    pushNotice('error', `请至少填写 1 个 ${pv.name} 的 API Key`)
+    return
+  }
+  if (pv.requires_username && !username) {
+    pushNotice('error', `${pv.name} 需要同时填写 API 用户名与 API Key`)
+    return
+  }
+  addingProvider.value = pv.provider
+  try {
+    const res = await v2Api.addIPKeys({
+      provider: pv.provider,
+      keys: keys.map((apiKey) => ({
+        username: pv.requires_username ? username : '',
+        api_key: apiKey,
+      })),
+    })
+    ipKeysPool.value = res
+    draftKeyInputs.value[pv.provider] = ''
+    if (pv.requires_username) {
+      draftUserInputs.value[pv.provider] = ''
+    }
+    draftTestResults.value[pv.provider] = null
+    const added = res.added ?? 0
+    const skipped = res.skipped ?? 0
+    if (added > 0 && skipped > 0) {
+      pushNotice('success', `已向 ${pv.name} 添加 ${added} 把 Key（跳过 ${skipped} 把重复），体检缓存已刷新`)
+    } else if (added > 0) {
+      pushNotice('success', `已向 ${pv.name} 添加 ${added} 把 API Key，超出额度将自动轮换下一把`)
+    } else {
+      pushNotice('info', `${pv.name} 输入的 Key 已存在于池中，未重复添加`)
+    }
+  } catch (err) {
+    pushNotice('error', humanizeError(err, `添加 ${pv.name} API Key 失败`))
+  } finally {
+    addingProvider.value = ''
+  }
+}
+
+async function testSavedIPKey(pv: IPProviderPoolView, keyItem: IPIntelKeyView) {
+  testingSavedKeyId.value = keyItem.id
+  savedKeyTestResults.value[keyItem.id] = null
+  try {
+    const res = await v2Api.testIPKey({ key_id: keyItem.id })
+    savedKeyTestResults.value[keyItem.id] = res
+    ipKeysPool.value = await v2Api.getIPKeys().catch(() => ipKeysPool.value)
+    pushNotice(res.ok ? 'success' : 'error', `${pv.name} ${keyItem.label}：${res.message}`)
+  } catch (err) {
+    pushNotice('error', humanizeError(err, `测试 ${pv.name} ${keyItem.label} 失败`))
+  } finally {
+    testingSavedKeyId.value = ''
+  }
+}
+
+async function removeSavedIPKey(pv: IPProviderPoolView, keyItem: IPIntelKeyView) {
+  deletingKeyId.value = keyItem.id
+  try {
+    const res = await v2Api.deleteIPKey(keyItem.id)
+    ipKeysPool.value = res
+    delete savedKeyTestResults.value[keyItem.id]
+    pushNotice('success', `已删除 ${pv.name} 的 ${keyItem.label}，体检缓存已刷新`)
+  } catch (err) {
+    pushNotice('error', humanizeError(err, `删除 ${pv.name} API Key 失败`))
+  } finally {
+    deletingKeyId.value = ''
   }
 }
 
@@ -1013,7 +1143,7 @@ async function saveRecoveryPolicy() {
         </div>
       </section>
 
-      <!-- 4.5. 可选：IP 情报 API Key 配置（默认折叠，不填继续走免 Key 模式） -->
+      <!-- 4.5. 可选：IP 情报 API Key 多 Key 池配置（支持在线测试 + 用尽自动轮换） -->
       <section class="hud-card p-5">
         <button
           type="button"
@@ -1022,9 +1152,9 @@ async function saveRecoveryPolicy() {
         >
           <div class="flex flex-wrap items-center gap-2">
             <ShieldCheck class="h-4 w-4 text-[#00FF9D]" />
-            <h2 class="text-sm font-semibold text-[#EAF6FF]">IP 情报 API Key 配置（可选）</h2>
+            <h2 class="text-sm font-semibold text-[#EAF6FF]">IP 情报 API Key 配置（支持多 Key 自动轮换）</h2>
             <span class="tabular-nums rounded-full border border-[#00F0FF]/25 bg-[#00F0FF]/10 px-2 py-0.5 text-[11px] text-[#00F0FF]">
-              已配置 {{ ipKeysStatus?.configured_count ?? 0 }} / 4
+              已配置 {{ ipKeysPool?.configured_count ?? 0 }} / 4 源 · 共 {{ ipKeysPool?.total_keys ?? 0 }} 把 Key
             </span>
             <span class="text-xs text-[#5B7699]">（不填默认自动走免 Key 模式）</span>
           </div>
@@ -1033,139 +1163,219 @@ async function saveRecoveryPolicy() {
         </button>
 
         <div v-if="showIPKeys" class="mt-4 border-t border-[#00F0FF]/14 pt-4">
-          <div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8EA9C9]">
+          <div class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#00F0FF]/14 bg-[#040814]/60 px-3 py-2 text-[11px] text-[#8EA9C9]">
             <span>
-              填写免费申请的官方 API Key 可提升每日额度，且 <strong class="text-[#00FF9D]">ipapi.is</strong> 填 Key 后自动解锁第 4 个独立风险分（abuser_score）。留空保持现有 Key 不变。
+              同一情报源可添加<strong class="text-[#00F0FF]">多把 API Key</strong>（支持每行或逗号分隔批量添加）；当某把 Key 额度耗尽时自动标记并在同一次查询内无缝轮换下一把，次日/次月自动复位。
             </span>
             <button
               type="button"
-              class="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-[#00F0FF]/20 bg-[#040814]/80 px-2.5 text-[11px] text-[#8EA9C9] transition hover:border-[#00F0FF]/50 hover:text-[#00F0FF]"
+              class="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-[#00F0FF]/20 bg-[#071124] px-2.5 text-[11px] text-[#8EA9C9] transition hover:border-[#00F0FF]/50 hover:text-[#00F0FF]"
               @click="showIPKeyPlain = !showIPKeyPlain"
             >
               <EyeOff v-if="showIPKeyPlain" class="h-3 w-3" />
               <Eye v-else class="h-3 w-3" />
-              <span>{{ showIPKeyPlain ? '隐藏明文' : '显示明文' }}</span>
+              <span>{{ showIPKeyPlain ? '隐藏输入明文' : '显示输入明文' }}</span>
             </button>
           </div>
 
-          <form class="grid grid-cols-1 gap-4 sm:grid-cols-2" @submit.prevent="saveIPKeys()">
-            <!-- ipapi.is -->
-            <div class="flex flex-col gap-1.5 text-xs">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[#8EA9C9]">ipapi.is Key（1,000次/天 · 解锁第 4 风控分）</span>
-                <span v-if="ipKeysStatus?.has_ipapi_is_key" class="text-[11px] font-medium text-[#00FF9D]">已配置</span>
-              </div>
-              <div class="flex items-center gap-1.5">
-                <input
-                  v-model="ipapiIsKeyInput"
-                  :type="showIPKeyPlain ? 'text' : 'password'"
-                  :placeholder="ipKeysStatus?.has_ipapi_is_key ? '已保存（留空不变，填入新值覆盖）' : '在 ipapi.is 免费注册获取'"
-                  class="h-10 min-w-0 flex-1 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
-                />
-                <button
-                  v-if="ipKeysStatus?.has_ipapi_is_key"
-                  type="button"
-                  :disabled="savingIPKeys"
-                  class="inline-flex h-10 shrink-0 cursor-pointer items-center rounded-lg border border-[#FF4D7D]/35 bg-[#FF4D7D]/10 px-2.5 text-xs text-[#FF4D7D] transition hover:bg-[#FF4D7D]/20"
-                  @click="saveIPKeys('ipapi_is')"
-                >
-                  清除
-                </button>
-              </div>
-            </div>
+          <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div
+              v-for="pv in (ipKeysPool?.providers ?? [])"
+              :key="pv.provider"
+              class="flex flex-col justify-between gap-3 rounded-xl border border-[#00F0FF]/18 bg-[#040814]/75 p-4"
+            >
+              <!-- 头部：提供商名称 + 总剩余额度 + 申请链接 -->
+              <div class="flex flex-col gap-1.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-2">
+                    <span class="text-sm font-semibold text-[#EAF6FF]">{{ pv.name }}</span>
+                    <a
+                      v-if="pv.register_url"
+                      :href="pv.register_url"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="inline-flex items-center gap-0.5 text-[11px] text-[#00F0FF]/80 transition hover:text-[#00F0FF]"
+                    >
+                      <span>免费申请</span>
+                      <ExternalLink class="h-3 w-3" />
+                    </a>
+                  </div>
 
-            <!-- proxycheck.io -->
-            <div class="flex flex-col gap-1.5 text-xs">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[#8EA9C9]">proxycheck.io Key（免 Key 100/天 → 1,000次/天）</span>
-                <span v-if="ipKeysStatus?.has_proxycheck_key" class="text-[11px] font-medium text-[#00FF9D]">已配置</span>
+                  <span
+                    class="tabular-nums inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                    :class="
+                      pv.active_keys > 0
+                        ? 'border-[#00FF9D]/35 bg-[#00FF9D]/12 text-[#00FF9D]'
+                        : pv.total_keys > 0
+                          ? 'border-[#FFB84D]/40 bg-[#FFB84D]/12 text-[#FFB84D]'
+                          : 'border-[#00F0FF]/18 bg-[#071124] text-[#8EA9C9]'
+                    "
+                  >
+                    <template v-if="pv.total_keys > 0">
+                      可用 {{ pv.active_keys }}/{{ pv.total_keys }} · 剩余 {{ pv.total_remaining }} / {{ pv.total_quota }}（{{ ipKeyPeriodLabel(pv.quota_period) }}）
+                    </template>
+                    <template v-else>免 Key 模式</template>
+                  </span>
+                </div>
+                <p class="text-[11px] leading-relaxed text-[#8EA9C9]">{{ pv.free_note }}</p>
               </div>
-              <div class="flex items-center gap-1.5">
-                <input
-                  v-model="proxyCheckKeyInput"
-                  :type="showIPKeyPlain ? 'text' : 'password'"
-                  :placeholder="ipKeysStatus?.has_proxycheck_key ? '已保存（留空不变，填入新值覆盖）' : '在 proxycheck.io 免费注册获取'"
-                  class="h-10 min-w-0 flex-1 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
-                />
-                <button
-                  v-if="ipKeysStatus?.has_proxycheck_key"
-                  type="button"
-                  :disabled="savingIPKeys"
-                  class="inline-flex h-10 shrink-0 cursor-pointer items-center rounded-lg border border-[#FF4D7D]/35 bg-[#FF4D7D]/10 px-2.5 text-xs text-[#FF4D7D] transition hover:bg-[#FF4D7D]/20"
-                  @click="saveIPKeys('proxycheck')"
-                >
-                  清除
-                </button>
-              </div>
-            </div>
 
-            <!-- Scamalytics 官方 API（用户名 + Key） -->
-            <div class="flex flex-col gap-1.5 text-xs">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[#8EA9C9]">Scamalytics API 用户名 + Key（5,000次/月）</span>
-                <span v-if="ipKeysStatus?.has_scamalytics_key" class="text-[11px] font-medium text-[#00FF9D]">已配置</span>
-              </div>
-              <div class="flex items-center gap-1.5">
-                <input
-                  v-model="scamalyticsUserInput"
-                  type="text"
-                  placeholder="API 用户名"
-                  class="h-10 w-32 shrink-0 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-2.5 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
-                />
-                <input
-                  v-model="scamalyticsKeyInput"
-                  :type="showIPKeyPlain ? 'text' : 'password'"
-                  :placeholder="ipKeysStatus?.has_scamalytics_key ? '已保存（留空不变）' : 'API Key'"
-                  class="h-10 min-w-0 flex-1 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
-                />
-                <button
-                  v-if="ipKeysStatus?.has_scamalytics_key"
-                  type="button"
-                  :disabled="savingIPKeys"
-                  class="inline-flex h-10 shrink-0 cursor-pointer items-center rounded-lg border border-[#FF4D7D]/35 bg-[#FF4D7D]/10 px-2.5 text-xs text-[#FF4D7D] transition hover:bg-[#FF4D7D]/20"
-                  @click="saveIPKeys('scamalytics')"
+              <!-- 已保存 Key 列表 -->
+              <div class="flex flex-col gap-2">
+                <div
+                  v-if="pv.keys.length === 0"
+                  class="rounded-lg border border-dashed border-[#00F0FF]/15 bg-[#071124]/50 px-3 py-2.5 text-center text-[11px] text-[#5B7699]"
                 >
-                  清除
-                </button>
-              </div>
-            </div>
+                  暂未添加 API Key，当前走免 Key 模式
+                </div>
 
-            <!-- ip2location.io -->
-            <div class="flex flex-col gap-1.5 text-xs">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[#8EA9C9]">ip2location.io Key（免 Key 1,000/天 → 50,000次/月）</span>
-                <span v-if="ipKeysStatus?.has_ip2location_key" class="text-[11px] font-medium text-[#00FF9D]">已配置</span>
-              </div>
-              <div class="flex items-center gap-1.5">
-                <input
-                  v-model="ip2LocationKeyInput"
-                  :type="showIPKeyPlain ? 'text' : 'password'"
-                  :placeholder="ipKeysStatus?.has_ip2location_key ? '已保存（留空不变，填入新值覆盖）' : '在 ip2location.io 免费注册获取'"
-                  class="h-10 min-w-0 flex-1 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
-                />
-                <button
-                  v-if="ipKeysStatus?.has_ip2location_key"
-                  type="button"
-                  :disabled="savingIPKeys"
-                  class="inline-flex h-10 shrink-0 cursor-pointer items-center rounded-lg border border-[#FF4D7D]/35 bg-[#FF4D7D]/10 px-2.5 text-xs text-[#FF4D7D] transition hover:bg-[#FF4D7D]/20"
-                  @click="saveIPKeys('ip2location')"
+                <div
+                  v-for="k in pv.keys"
+                  :key="k.id"
+                  class="rounded-lg border border-[#00F0FF]/14 bg-[#071124]/85 px-3 py-2 text-xs"
                 >
-                  清除
-                </button>
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="font-medium text-[#EAF6FF]">{{ k.label }}</span>
+                        <span class="font-mono text-[11px] text-[#8EA9C9]">{{ k.masked_key }}</span>
+                        <span
+                          v-if="k.username"
+                          class="rounded border border-[#00F0FF]/20 bg-[#040814]/80 px-1.5 py-0.5 font-mono text-[10px] text-[#8EA9C9]"
+                        >
+                          用户: {{ k.username }}
+                        </span>
+                        <span
+                          class="inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium"
+                          :class="ipKeyStatusMeta(k.last_status).cls"
+                        >
+                          {{ ipKeyStatusMeta(k.last_status).label }}
+                        </span>
+                      </div>
+                      <div class="tabular-nums mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-[#8EA9C9]">
+                        <span :class="k.remaining > 0 ? 'text-[#00F0FF]' : 'text-[#FFB84D]'">
+                          剩余 {{ k.remaining }} / {{ k.quota_limit }}（{{ ipKeyPeriodLabel(k.quota_period) }}{{ k.quota_exact ? ' · 实时' : '' }}）
+                        </span>
+                        <span class="text-[#5B7699]">已用 {{ k.used_count }} 次</span>
+                      </div>
+                      <div v-if="k.last_error" class="mt-0.5 text-[10px] text-[#FFB84D]">
+                        {{ k.last_error }}
+                      </div>
+                    </div>
+
+                    <div class="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        :disabled="testingSavedKeyId === k.id || deletingKeyId === k.id"
+                        class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-[#00F0FF]/35 bg-[#00F0FF]/12 px-2 text-[11px] font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/22 disabled:opacity-50"
+                        @click="testSavedIPKey(pv, k)"
+                      >
+                        <RefreshCw v-if="testingSavedKeyId === k.id" class="h-3 w-3 animate-spin" />
+                        <FlaskConical v-else class="h-3 w-3" />
+                        <span>{{ testingSavedKeyId === k.id ? '测试中' : '测试' }}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        :disabled="deletingKeyId === k.id"
+                        aria-label="删除此 Key"
+                        class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-[#FF4D7D]/35 bg-[#FF4D7D]/10 px-2 text-[11px] text-[#FF85A5] transition hover:bg-[#FF4D7D]/20 disabled:opacity-50"
+                        @click="removeSavedIPKey(pv, k)"
+                      >
+                        <Trash2 class="h-3 w-3" />
+                        <span>删除</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div
+                    v-if="savedKeyTestResults[k.id]"
+                    class="mt-2 rounded border px-2 py-1 text-[11px]"
+                    :class="testResultBannerClass(savedKeyTestResults[k.id]!)"
+                  >
+                    {{ savedKeyTestResults[k.id]!.message }}
+                    <span v-if="savedKeyTestResults[k.id]!.sample_summary" class="ml-1 opacity-85">
+                      · {{ savedKeyTestResults[k.id]!.sample_summary }}
+                    </span>
+                    <span v-if="savedKeyTestResults[k.id]!.latency_ms > 0" class="tabular-nums ml-1 opacity-75">
+                      ({{ savedKeyTestResults[k.id]!.latency_ms }} ms)
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 添加新 Key（支持先测试再入池） -->
+              <div class="flex flex-col gap-2 border-t border-[#00F0FF]/12 pt-3">
+                <div v-if="pv.requires_username" class="flex items-center gap-2">
+                  <input
+                    v-model="draftUserInputs[pv.provider]"
+                    type="text"
+                    placeholder="API 用户名"
+                    class="h-9 w-32 shrink-0 rounded-lg border border-[#00F0FF]/25 bg-[#071124] px-2.5 text-xs text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+                  />
+                  <input
+                    v-model="draftKeyInputs[pv.provider]"
+                    :type="showIPKeyPlain ? 'text' : 'password'"
+                    placeholder="输入 Scamalytics API Key"
+                    class="h-9 min-w-0 flex-1 rounded-lg border border-[#00F0FF]/25 bg-[#071124] px-2.5 text-xs text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+                  />
+                </div>
+                <div v-else>
+                  <input
+                    v-if="!showIPKeyPlain"
+                    v-model="draftKeyInputs[pv.provider]"
+                    type="password"
+                    :placeholder="`粘贴 ${pv.name} API Key（多把可用英文逗号分隔）`"
+                    class="h-9 w-full rounded-lg border border-[#00F0FF]/25 bg-[#071124] px-2.5 text-xs text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+                  />
+                  <textarea
+                    v-else
+                    v-model="draftKeyInputs[pv.provider]"
+                    rows="2"
+                    :placeholder="`粘贴 ${pv.name} API Key（支持每行一把或逗号分隔批量添加）`"
+                    class="w-full resize-none rounded-lg border border-[#00F0FF]/25 bg-[#071124] px-2.5 py-2 text-xs text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+                  />
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    :disabled="testingDraftProvider === pv.provider || addingProvider === pv.provider"
+                    class="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/12 px-3 text-xs font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/22 disabled:opacity-50"
+                    @click="testDraftIPKey(pv)"
+                  >
+                    <RefreshCw v-if="testingDraftProvider === pv.provider" class="h-3.5 w-3.5 animate-spin" />
+                    <FlaskConical v-else class="h-3.5 w-3.5" />
+                    <span>{{ testingDraftProvider === pv.provider ? '测试中…' : '测试 Key' }}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    :disabled="addingProvider === pv.provider || testingDraftProvider === pv.provider"
+                    class="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[#00FF9D]/45 bg-[#00FF9D]/14 px-3 text-xs font-semibold text-[#00FF9D] transition hover:bg-[#00FF9D]/24 disabled:opacity-50"
+                    @click="addProviderIPKeys(pv)"
+                  >
+                    <Plus class="h-3.5 w-3.5" />
+                    <span>{{ addingProvider === pv.provider ? '添加中…' : '添加到 Key 池' }}</span>
+                  </button>
+                </div>
+
+                <div
+                  v-if="draftTestResults[pv.provider]"
+                  class="rounded-lg border px-2.5 py-1.5 text-[11px] leading-snug"
+                  :class="testResultBannerClass(draftTestResults[pv.provider]!)"
+                >
+                  {{ draftTestResults[pv.provider]!.message }}
+                  <span v-if="draftTestResults[pv.provider]!.sample_summary" class="ml-1 opacity-85">
+                    · {{ draftTestResults[pv.provider]!.sample_summary }}
+                  </span>
+                  <span v-if="draftTestResults[pv.provider]!.latency_ms > 0" class="tabular-nums ml-1 opacity-75">
+                    ({{ draftTestResults[pv.provider]!.latency_ms }} ms)
+                  </span>
+                </div>
               </div>
             </div>
-
-            <div class="sm:col-span-2">
-              <button
-                type="submit"
-                :disabled="savingIPKeys"
-                class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00FF9D]/45 bg-[#00FF9D]/15 px-4 text-xs font-semibold text-[#00FF9D] transition hover:bg-[#00FF9D]/25 disabled:opacity-50"
-              >
-                <Save class="h-3.5 w-3.5" />
-                {{ savingIPKeys ? '保存中…' : '保存 API Key 并生效' }}
-              </button>
-            </div>
-          </form>
+          </div>
         </div>
       </section>
 

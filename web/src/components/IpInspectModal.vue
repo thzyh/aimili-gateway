@@ -310,6 +310,36 @@ function formatSourceVerdict(s: IPSourceReport): string {
   return tags.join(' · ')
 }
 
+const KEY_SUPPORTED_SOURCES = new Set([
+  'scamalytics.com',
+  'proxycheck.io',
+  'ipapi.is',
+  'ip2location.io',
+])
+
+const apiKeySourcesUsedCount = computed(() => {
+  if (!report.value) return 0
+  return report.value.sources.filter((s) => s.used_api_key).length
+})
+
+function formatQuotaPeriod(period?: string): string {
+  return period === 'monthly' ? '本月' : '今日'
+}
+
+function formatQuotaText(s: IPSourceReport): string {
+  if (typeof s.quota_remaining !== 'number' || Number.isNaN(s.quota_remaining)) {
+    return ''
+  }
+  const limit = s.quota_limit && s.quota_limit > 0 ? ` / ${s.quota_limit}` : ''
+  const period = formatQuotaPeriod(s.quota_period)
+  const exact = s.quota_exact ? ' · 实时' : ''
+  return `剩余 ${s.quota_remaining}${limit}（${period}${exact}）`
+}
+
+function sourceSupportsKey(source: string): boolean {
+  return KEY_SUPPORTED_SOURCES.has(source)
+}
+
 function onKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') emit('close')
 }
@@ -342,7 +372,7 @@ onUnmounted(() => {
     class="fixed inset-0 z-50 flex items-center justify-center bg-[#02050E]/82 p-4 backdrop-blur-sm"
     @click.self="emit('close')"
   >
-    <div class="hud-card relative flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden border-[#00F0FF]/35">
+    <div class="hud-card relative flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden border-[#00F0FF]/35">
       <!-- 顶部标题栏（关闭按钮固定右上角） -->
       <div class="flex items-start justify-between gap-3 border-b border-[#00F0FF]/15 px-5 py-4">
         <div class="min-w-0">
@@ -408,7 +438,7 @@ onUnmounted(() => {
             v-if="report"
             type="button"
             :disabled="loading"
-            title="跳过 6 小时缓存，实时重新拉取 5 家情报库"
+            title="跳过 6 小时缓存，实时重新拉取 7 家情报库"
             class="inline-flex h-9 cursor-pointer items-center gap-1 rounded-lg border border-[#00F0FF]/20 bg-[#071022]/90 px-2.5 text-xs text-[#8EA9C9] transition hover:border-[#00F0FF]/50 hover:text-[#00F0FF] disabled:opacity-50"
             @click="runInspect(true)"
           >
@@ -544,8 +574,20 @@ onUnmounted(() => {
 
           <!-- 七源明细交叉对比表 -->
           <div class="overflow-hidden rounded-xl border border-[#00F0FF]/16 bg-[#040814]/75">
-            <div class="flex items-center justify-between border-b border-[#00F0FF]/12 px-4 py-2.5 text-xs">
-              <span class="font-medium text-[#EAF6FF]">多源情报库交叉验证明细（目标 IP：{{ report.ip }}）</span>
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#00F0FF]/12 px-4 py-2.5 text-xs">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-medium text-[#EAF6FF]">多源情报库交叉验证明细（目标 IP：{{ report.ip }}）</span>
+                <span
+                  class="rounded border px-1.5 py-0.5 text-[10px] font-medium"
+                  :class="
+                    apiKeySourcesUsedCount > 0
+                      ? 'border-[#00FF9D]/35 bg-[#00FF9D]/12 text-[#00FF9D]'
+                      : 'border-[#00F0FF]/20 bg-[#071124] text-[#8EA9C9]'
+                  "
+                >
+                  {{ apiKeySourcesUsedCount > 0 ? `已启用 ${apiKeySourcesUsedCount} 源 API Key` : '当前全免 Key 模式' }}
+                </span>
+              </div>
               <span class="tabular-nums text-[11px] text-[#5B7699]">
                 检测时间 {{ checkedTimeLabel }}{{ report.cached ? '（6小时缓存）' : '（实时）' }}
               </span>
@@ -559,6 +601,7 @@ onUnmounted(() => {
                     <th class="px-3 py-2">归属地（国家 / 城市）</th>
                     <th class="px-3 py-2">风控评分</th>
                     <th class="px-3 py-2">住宅 / 代理判定</th>
+                    <th class="px-3 py-2">API Key 与剩余额度</th>
                     <th class="px-3.5 py-2 text-right">耗时</th>
                   </tr>
                 </thead>
@@ -593,6 +636,32 @@ onUnmounted(() => {
                     </td>
                     <td class="px-3 py-2 text-[11px]" :class="src.ok ? 'text-[#8EA9C9]' : 'text-[#FF85A5]'">
                       {{ formatSourceVerdict(src) }}
+                    </td>
+                    <td class="px-3 py-2 text-[11px]">
+                      <template v-if="src.used_api_key">
+                        <div class="flex flex-wrap items-center gap-1">
+                          <span class="inline-flex items-center rounded border border-[#00FF9D]/40 bg-[#00FF9D]/12 px-1.5 py-0.5 text-[10px] font-medium text-[#00FF9D]">
+                            API Key
+                          </span>
+                          <span v-if="src.key_label" class="font-mono text-[10px] text-[#EAF6FF]">
+                            {{ src.key_label }}
+                          </span>
+                          <span
+                            v-if="src.rotated_from_exhausted"
+                            class="inline-flex items-center rounded border border-[#FFB84D]/40 bg-[#FFB84D]/12 px-1.5 py-0.5 text-[10px] font-medium text-[#FFB84D]"
+                          >
+                            已自动轮换
+                          </span>
+                        </div>
+                        <div v-if="formatQuotaText(src)" class="tabular-nums mt-0.5 text-[10px] text-[#00F0FF]">
+                          {{ formatQuotaText(src) }}
+                        </div>
+                      </template>
+                      <template v-else>
+                        <span class="inline-flex items-center rounded border border-[#00F0FF]/16 bg-[#071124] px-1.5 py-0.5 text-[10px] text-[#8EA9C9]">
+                          {{ sourceSupportsKey(src.source) ? '免 Key 模式' : '免 Key 公开源' }}
+                        </span>
+                      </template>
                     </td>
                     <td class="tabular-nums px-3.5 py-2 text-right text-[11px] text-[#5B7699]">
                       {{ src.latency_ms > 0 ? `${src.latency_ms} ms` : '—' }}

@@ -48,6 +48,13 @@ describe('IpInspectModal', () => {
           risk_score: 66,
           is_proxy: true,
           proxy_type: 'Shadowsocks',
+          used_api_key: true,
+          key_label: '备号 (back••••2222)',
+          quota_remaining: 888,
+          quota_limit: 1000,
+          quota_period: 'daily',
+          quota_exact: true,
+          rotated_from_exhausted: true,
         },
         {
           source: 'ipquery.io',
@@ -83,6 +90,11 @@ describe('IpInspectModal', () => {
     expect(text).toContain('各库国家一致（日本），但城市定位有差异：港区 / 东京')
     expect(text).toContain('ProxyCheck 风控库')
     expect(text).toContain('66 / 100')
+    expect(text).toContain('API Key')
+    expect(text).toContain('备号 (back••••2222)')
+    expect(text).toContain('已自动轮换')
+    expect(text).toContain('剩余 888 / 1000（今日 · 实时）')
+    expect(text).toContain('免 Key 公开源')
     expect(text).toContain('仅标定属性')
     expect(text).toContain('ping0.cc 复核')
     expect(text).not.toContain('undefined')

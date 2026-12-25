@@ -20,11 +20,23 @@ func TestHandleIPInspectCrossVerificationAndCache(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ip":"221.29.9.12","isp":{"asn":"AS17676","isp":"SoftBank Corp."},"location":{"country":"Japan","country_code":"JP","state":"Tokyo","city":"Tokyo"},"risk":{"is_mobile":false,"is_vpn":false,"is_tor":false,"is_proxy":false,"is_datacenter":false,"risk_score":0}}`))
 	})
 	mux.HandleFunc("/ipapi-is", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("key") != "" {
+		k := r.URL.Query().Get("key")
+		switch k {
+		case "exhausted-key-1111":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"daily quota exceeded"}`))
+			return
+		case "invalid-key-9999":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid api key"}`))
+			return
+		case "backup-key-2222", "free-demo-key":
+			w.Header().Set("X-Quota-Remaining", "888")
 			_, _ = w.Write([]byte(`{"ip":"221.29.9.12","is_datacenter":false,"is_proxy":false,"is_vpn":false,"company":{"name":"SOFTBANK Corp.","abuser_score":"0.0120 (Low)"},"asn":{"asn":17676,"org":"SoftBank Corp.","abuser_score":"0.0200 (Low)"},"location":{"country":"Japan","country_code":"JP","state":"Tokyo","city":"Tokyo"}}`))
 			return
+		default:
+			_, _ = w.Write([]byte(`{"ip":"221.29.9.12","hostname":"softbank221029009012.bbtec.net","company":"SOFTBANK Corp.","asn":"AS17676 SoftBank Mobile Corp.","city":"Tokyo","region":"Tokyo","country":"Japan"}`))
 		}
-		_, _ = w.Write([]byte(`{"ip":"221.29.9.12","hostname":"softbank221029009012.bbtec.net","company":"SOFTBANK Corp.","asn":"AS17676 SoftBank Mobile Corp.","city":"Tokyo","region":"Tokyo","country":"Japan"}`))
 	})
 	mux.HandleFunc("/ip2loc", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"ip":"221.29.9.12","country_code":"JP","country_name":"Japan","region_name":"Tokyo","city_name":"Tokyo","asn":"17676","as":"SoftBank Corp.","is_proxy":false}`))
@@ -50,7 +62,7 @@ func TestHandleIPInspectCrossVerificationAndCache(t *testing.T) {
 		ipInfoBB:    func(string) string { return upstream.URL + "/ipinfo-bb" },
 	}
 
-	// Reject private IP cleanly in Chinese.
+	// 1. Reject private IP cleanly in Chinese.
 	badReq := httptest.NewRequest(http.MethodGet, "/api/v2/ip/inspect?ip=127.0.0.1", nil)
 	badRec := httptest.NewRecorder()
 	srv.ServeHTTP(badRec, badReq)
@@ -58,7 +70,7 @@ func TestHandleIPInspectCrossVerificationAndCache(t *testing.T) {
 		t.Fatalf("expected 400 for loopback IP, got %d", badRec.Code)
 	}
 
-	// Query valid public IP.
+	// 2. Query valid public IP in keyless mode.
 	req := httptest.NewRequest(http.MethodGet, "/api/v2/ip/inspect?ip=221.29.9.12", nil)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -87,8 +99,13 @@ func TestHandleIPInspectCrossVerificationAndCache(t *testing.T) {
 	if rep.ProxyHits != 1 {
 		t.Fatalf("expected 1 proxy hit, got %d", rep.ProxyHits)
 	}
+	for _, s := range rep.Sources {
+		if s.UsedAPIKey {
+			t.Fatalf("expected UsedAPIKey=false in keyless mode for %s", s.Source)
+		}
+	}
 
-	// Second call hits 6h cache.
+	// 3. Second call hits 6h cache.
 	req2 := httptest.NewRequest(http.MethodGet, "/api/v2/ip/inspect?ip=221.29.9.12", nil)
 	rec2 := httptest.NewRecorder()
 	srv.ServeHTTP(rec2, req2)
@@ -100,14 +117,57 @@ func TestHandleIPInspectCrossVerificationAndCache(t *testing.T) {
 		t.Fatalf("expected Cached=true on second call")
 	}
 
-	// Configure ipapi.is free key via PUT /api/v2/ip/keys -> clears cache & unlocks 4th risk score!
-	putReq := httptest.NewRequest(http.MethodPut, "/api/v2/ip/keys", strings.NewReader(`{"ipapi_is_key":"free-demo-key"}`))
-	putRec := httptest.NewRecorder()
-	srv.ServeHTTP(putRec, putReq)
-	if putRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 on PUT /api/v2/ip/keys, got %d: %s", putRec.Code, putRec.Body.String())
+	// 4. Test draft keys via POST /api/v2/ip/keys/test (valid + invalid).
+	testGoodReq := httptest.NewRequest(http.MethodPost, "/api/v2/ip/keys/test", strings.NewReader(`{"provider":"ipapi_is","api_key":"backup-key-2222"}`))
+	testGoodRec := httptest.NewRecorder()
+	srv.ServeHTTP(testGoodRec, testGoodReq)
+	if testGoodRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on test valid key, got %d: %s", testGoodRec.Code, testGoodRec.Body.String())
+	}
+	var testGood IPKeyTestResult
+	if err := json.Unmarshal(testGoodRec.Body.Bytes(), &testGood); err != nil {
+		t.Fatalf("decode testGood failed: %v", err)
+	}
+	if !testGood.OK || testGood.Status != "valid" || testGood.Remaining == nil || *testGood.Remaining != 888 || !testGood.QuotaExact {
+		t.Fatalf("unexpected valid key test result: %+v", testGood)
 	}
 
+	testBadReq := httptest.NewRequest(http.MethodPost, "/api/v2/ip/keys/test", strings.NewReader(`{"provider":"ipapi_is","api_key":"invalid-key-9999"}`))
+	testBadRec := httptest.NewRecorder()
+	srv.ServeHTTP(testBadRec, testBadReq)
+	var testBad IPKeyTestResult
+	_ = json.Unmarshal(testBadRec.Body.Bytes(), &testBad)
+	if testBad.OK || testBad.Status != "invalid" {
+		t.Fatalf("expected invalid status for bad key, got %+v", testBad)
+	}
+
+	// 5. Add 2 keys for ipapi_is (Key 1 exhausted, Key 2 healthy) + 1 duplicate to test dedupe.
+	addReq := httptest.NewRequest(http.MethodPost, "/api/v2/ip/keys", strings.NewReader(`{
+		"provider": "ipapi_is",
+		"keys": [
+			{"label": "主号", "api_key": "exhausted-key-1111"},
+			{"label": "备号", "api_key": "backup-key-2222"},
+			{"label": "重复", "api_key": "backup-key-2222"}
+		]
+	}`))
+	addRec := httptest.NewRecorder()
+	srv.ServeHTTP(addRec, addReq)
+	if addRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on POST /api/v2/ip/keys, got %d: %s", addRec.Code, addRec.Body.String())
+	}
+	var poolResp IPKeysPoolResponse
+	if err := json.Unmarshal(addRec.Body.Bytes(), &poolResp); err != nil {
+		t.Fatalf("decode poolResp failed: %v", err)
+	}
+	if poolResp.Added != 2 || poolResp.Skipped != 1 || poolResp.TotalKeys != 2 {
+		t.Fatalf("expected Added=2 Skipped=1 TotalKeys=2, got %+v", poolResp)
+	}
+	// Ensure raw API key is NEVER leaked in response JSON.
+	if strings.Contains(addRec.Body.String(), "backup-key-2222") || strings.Contains(addRec.Body.String(), "exhausted-key-1111") {
+		t.Fatalf("raw API key leaked in GET/POST /api/v2/ip/keys response!")
+	}
+
+	// 6. Inspect IP -> Key 1 hits 429, auto-marks exhausted, seamlessly rotates to Key 2 in same request!
 	req3 := httptest.NewRequest(http.MethodGet, "/api/v2/ip/inspect?ip=221.29.9.12", nil)
 	rec3 := httptest.NewRecorder()
 	srv.ServeHTTP(rec3, req3)
@@ -116,10 +176,63 @@ func TestHandleIPInspectCrossVerificationAndCache(t *testing.T) {
 		t.Fatalf("decode 3 failed: %v", err)
 	}
 	if rep3.Cached {
-		t.Fatalf("expected cache invalidated after updating API keys")
+		t.Fatalf("expected cache invalidated after adding API keys")
 	}
 	// Now 4 risk scores: scamalytics(3), proxycheck(66), ipquery(0), ipapi.is(2) -> (3+66+0+2)/4 = 17
 	if rep3.CompositeRiskScore != 17 {
 		t.Fatalf("expected 4-source average risk 17 after ipapi.is key enabled, got %d", rep3.CompositeRiskScore)
+	}
+	var ipapiSrc *IPSourceReport
+	for i := range rep3.Sources {
+		if rep3.Sources[i].Source == "ipapi.is" {
+			ipapiSrc = &rep3.Sources[i]
+			break
+		}
+	}
+	if ipapiSrc == nil || !ipapiSrc.OK {
+		t.Fatalf("expected ipapi.is source OK, got %+v", ipapiSrc)
+	}
+	if !ipapiSrc.UsedAPIKey || !ipapiSrc.RotatedFromExhausted || !strings.Contains(ipapiSrc.KeyLabel, "备号") {
+		t.Fatalf("expected automatic rotation to backup key, got %+v", ipapiSrc)
+	}
+	if ipapiSrc.QuotaRemaining == nil || *ipapiSrc.QuotaRemaining != 888 || !ipapiSrc.QuotaExact || ipapiSrc.QuotaLimit != 1000 {
+		t.Fatalf("expected exact remaining quota 888/1000, got %+v", ipapiSrc)
+	}
+
+	// 7. Verify pool snapshot reflects Key 1 = exhausted and Key 2 = valid with remaining 888.
+	getKeysReq := httptest.NewRequest(http.MethodGet, "/api/v2/ip/keys", nil)
+	getKeysRec := httptest.NewRecorder()
+	srv.ServeHTTP(getKeysRec, getKeysReq)
+	var snap IPKeysPoolResponse
+	_ = json.Unmarshal(getKeysRec.Body.Bytes(), &snap)
+	var prov *IPProviderPoolView
+	for i := range snap.Providers {
+		if snap.Providers[i].Provider == providerIPAPIIs {
+			prov = &snap.Providers[i]
+			break
+		}
+	}
+	if prov == nil || prov.ExhaustedKeys != 1 || prov.ActiveKeys != 1 || prov.TotalRemaining != 888 {
+		t.Fatalf("expected 1 exhausted + 1 active with 888 remaining, got %+v", prov)
+	}
+
+	// 8. Delete both keys and verify return to keyless mode.
+	for _, k := range prov.Keys {
+		delReq := httptest.NewRequest(http.MethodDelete, "/api/v2/ip/keys/"+k.ID, nil)
+		delRec := httptest.NewRecorder()
+		srv.ServeHTTP(delRec, delReq)
+		if delRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 deleting key %s, got %d", k.ID, delRec.Code)
+		}
+	}
+	req4 := httptest.NewRequest(http.MethodGet, "/api/v2/ip/inspect?ip=221.29.9.12", nil)
+	rec4 := httptest.NewRecorder()
+	srv.ServeHTTP(rec4, req4)
+	var rep4 IPInspectReport
+	_ = json.Unmarshal(rec4.Body.Bytes(), &rep4)
+	for _, s := range rep4.Sources {
+		if s.Source == "ipapi.is" && s.UsedAPIKey {
+			t.Fatalf("expected ipapi.is back to keyless mode after deleting all keys")
+		}
 	}
 }

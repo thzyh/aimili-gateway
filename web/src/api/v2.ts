@@ -212,6 +212,13 @@ export interface IPSourceReport {
   is_mobile?: boolean | null
   proxy_type?: string
   error?: string
+  used_api_key?: boolean
+  key_label?: string
+  quota_remaining?: number | null
+  quota_limit?: number
+  quota_period?: 'daily' | 'monthly' | string
+  quota_exact?: boolean
+  rotated_from_exhausted?: boolean
 }
 
 export interface IPInspectReport {
@@ -241,13 +248,59 @@ export interface IPInspectReport {
   checked_at: string
 }
 
-export interface IPKeysStatus {
-  has_ipapi_is_key: boolean
-  has_proxycheck_key: boolean
-  has_scamalytics_key: boolean
-  scamalytics_user: string
-  has_ip2location_key: boolean
+export interface IPIntelKeyView {
+  id: string
+  provider: string
+  label: string
+  username?: string
+  masked_key: string
+  quota_limit: number
+  quota_period: 'daily' | 'monthly' | string
+  used_count: number
+  remaining: number
+  quota_exact: boolean
+  last_status: 'untested' | 'valid' | 'exhausted' | 'invalid' | string
+  last_error?: string
+  exhausted_until?: string
+  last_used_at?: string
+  created_at: string
+}
+
+export interface IPProviderPoolView {
+  provider: string
+  name: string
+  quota_limit: number
+  quota_period: 'daily' | 'monthly' | string
+  free_note: string
+  requires_username: boolean
+  register_url: string
+  total_keys: number
+  active_keys: number
+  exhausted_keys: number
+  invalid_keys: number
+  total_remaining: number
+  total_quota: number
+  keys: IPIntelKeyView[]
+}
+
+export interface IPKeysPoolResponse {
+  providers: IPProviderPoolView[]
   configured_count: number
+  total_keys: number
+  added?: number
+  skipped?: number
+}
+
+export interface IPKeyTestResult {
+  ok: boolean
+  status: 'valid' | 'exhausted' | 'invalid' | 'error' | string
+  message: string
+  latency_ms: number
+  remaining?: number | null
+  quota_limit: number
+  quota_period: 'daily' | 'monthly' | string
+  quota_exact: boolean
+  sample_summary?: string
 }
 
 export interface SlotShareInfo {
@@ -651,20 +704,27 @@ export const v2Api = {
     if (refresh) params.set('refresh', '1')
     return request<IPInspectReport>(`/api/v2/ip/inspect?${params.toString()}`)
   },
-  getIPKeys: () => request<IPKeysStatus>('/api/v2/ip/keys'),
-  updateIPKeys: (payload: {
-    ipapi_is_key?: string
-    clear_ipapi_is?: boolean
-    proxycheck_key?: string
-    clear_proxycheck?: boolean
-    scamalytics_user?: string
-    scamalytics_key?: string
-    clear_scamalytics?: boolean
-    ip2location_key?: string
-    clear_ip2location?: boolean
+  getIPKeys: () => request<IPKeysPoolResponse>('/api/v2/ip/keys'),
+  addIPKeys: (payload: {
+    provider: string
+    keys: Array<{ label?: string; username?: string; api_key: string }>
   }) =>
-    request<IPKeysStatus>('/api/v2/ip/keys', {
-      method: 'PUT',
+    request<IPKeysPoolResponse>('/api/v2/ip/keys', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteIPKey: (id: string) =>
+    request<IPKeysPoolResponse>(`/api/v2/ip/keys/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testIPKey: (payload: {
+    key_id?: string
+    provider?: string
+    username?: string
+    api_key?: string
+  }) =>
+    request<IPKeyTestResult>('/api/v2/ip/keys/test', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
   updateSubscriptionSettings: (payload: {

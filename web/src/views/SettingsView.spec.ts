@@ -86,12 +86,72 @@ describe('SettingsView Cloudflare Preferred IP Picker', () => {
       can_rollback: false,
     })
     vi.spyOn(v2Api, 'getIPKeys').mockResolvedValue({
-      has_ipapi_is_key: false,
-      has_proxycheck_key: false,
-      has_scamalytics_key: false,
-      scamalytics_user: '',
-      has_ip2location_key: false,
-      configured_count: 0,
+      configured_count: 1,
+      total_keys: 2,
+      providers: [
+        {
+          provider: 'ipapi_is',
+          name: 'ipapi.is',
+          quota_limit: 1000,
+          quota_period: 'daily',
+          free_note: '1,000 次/天 · 解锁第 4 个独立风险分',
+          requires_username: false,
+          register_url: 'https://ipapi.is/',
+          total_keys: 2,
+          active_keys: 1,
+          exhausted_keys: 1,
+          invalid_keys: 0,
+          total_remaining: 888,
+          total_quota: 1000,
+          keys: [
+            {
+              id: 'ipk_1',
+              provider: 'ipapi_is',
+              label: 'Key 1',
+              masked_key: 'exha••••1111',
+              quota_limit: 1000,
+              quota_period: 'daily',
+              used_count: 1000,
+              remaining: 0,
+              quota_exact: true,
+              last_status: 'exhausted',
+              last_error: '今日查询额度已耗尽',
+              created_at: '2026-12-25T00:00:00Z',
+            },
+            {
+              id: 'ipk_2',
+              provider: 'ipapi_is',
+              label: 'Key 2',
+              masked_key: 'back••••2222',
+              quota_limit: 1000,
+              quota_period: 'daily',
+              used_count: 112,
+              remaining: 888,
+              quota_exact: true,
+              last_status: 'valid',
+              created_at: '2026-12-25T00:01:00Z',
+            },
+          ],
+        },
+      ],
+    })
+    const testSpy = vi.spyOn(v2Api, 'testIPKey').mockResolvedValue({
+      ok: true,
+      status: 'valid',
+      message: 'Key 有效！剩余 999 / 1000 次（今日，服务商实时返回）',
+      latency_ms: 82,
+      remaining: 999,
+      quota_limit: 1000,
+      quota_period: 'daily',
+      quota_exact: true,
+      sample_summary: '探测 1.1.1.1：AU · 风险分 0',
+    })
+    const addSpy = vi.spyOn(v2Api, 'addIPKeys').mockResolvedValue({
+      configured_count: 1,
+      total_keys: 3,
+      added: 1,
+      skipped: 0,
+      providers: [],
     })
     const cfSpy = vi.spyOn(v2Api, 'cfPreferredIPs').mockResolvedValue({
       items: [
@@ -185,6 +245,38 @@ describe('SettingsView Cloudflare Preferred IP Picker', () => {
     await nextTick()
     expect((ipInput.element as HTMLInputElement).value).toBe('cf.090227.xyz')
     expect((domainInput.element as HTMLInputElement).value).toBe('fast.zyhzyh.ccwu.cc')
+
+    // 展开「IP 情报 API Key 配置」，测试草稿 Key 有效性与多 Key 添加
+    const ipKeyToggle = wrapper.findAll('button').find((b) => b.text().includes('IP 情报 API Key 配置'))
+    expect(ipKeyToggle).toBeTruthy()
+    await ipKeyToggle!.trigger('click')
+    await nextTick()
+
+    expect(wrapper.text()).toContain('exha••••1111')
+    expect(wrapper.text()).toContain('已耗尽')
+    expect(wrapper.text()).toContain('剩余 888 / 1000（今日 · 实时）')
+
+    const keyInput = wrapper.find('input[placeholder*="ipapi.is"]')
+    await keyInput.setValue('new-valid-key-3333')
+    const testKeyBtn = wrapper.findAll('button').find((b) => b.text().trim() === '测试 Key')
+    expect(testKeyBtn).toBeTruthy()
+    await testKeyBtn!.trigger('click')
+    await flushPromises()
+    expect(testSpy).toHaveBeenCalledWith({
+      provider: 'ipapi_is',
+      username: '',
+      api_key: 'new-valid-key-3333',
+    })
+    expect(wrapper.text()).toContain('Key 有效！剩余 999 / 1000 次')
+
+    const addKeyBtn = wrapper.findAll('button').find((b) => b.text().trim() === '添加到 Key 池')
+    expect(addKeyBtn).toBeTruthy()
+    await addKeyBtn!.trigger('click')
+    await flushPromises()
+    expect(addSpy).toHaveBeenCalledWith({
+      provider: 'ipapi_is',
+      keys: [{ username: '', api_key: 'new-valid-key-3333' }],
+    })
   })
 
   it('translates browser native English fetch/network errors into Simplified Chinese', () => {

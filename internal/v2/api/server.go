@@ -94,15 +94,7 @@ func NewServer(cfg ServerConfig) *Server {
 		ipInspectState:          newIPInspectState(),
 	}
 	if cfg.Store != nil {
-		if subCfg, ok, err := cfg.Store.GetV2SubscriptionConfig(context.Background()); err == nil && ok {
-			s.ipInspectState.setKeys(ipIntelKeys{
-				IPAPIIsKey:      subCfg.IPAPIIsKey,
-				ProxyCheckKey:   subCfg.ProxyCheckKey,
-				ScamalyticsUser: subCfg.ScamalyticsUser,
-				ScamalyticsKey:  subCfg.ScamalyticsKey,
-				IP2LocationKey:  subCfg.IP2LocationKey,
-			})
-		}
+		s.ipInspectState.loadFromStore(cfg.Store)
 	}
 	s.registerRoutes()
 	return s
@@ -176,6 +168,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v2/cf/preferred-ips", s.requireAuth(s.handleCFPreferredIPs))
 	s.mux.HandleFunc("GET /api/v2/ip/inspect", s.requireAuth(s.handleIPInspect))
 	s.mux.HandleFunc("GET /api/v2/ip/keys", s.requireAuth(s.handleIPKeysGet))
+	s.mux.HandleFunc("POST /api/v2/ip/keys", s.requireAuth(s.handleIPKeysPost))
+	s.mux.HandleFunc("DELETE /api/v2/ip/keys/{id}", s.requireAuth(s.handleIPKeyDelete))
+	s.mux.HandleFunc("POST /api/v2/ip/keys/test", s.requireAuth(s.handleIPKeyTest))
 	s.mux.HandleFunc("PUT /api/v2/ip/keys", s.requireAuth(s.handleIPKeysPut))
 
 	if s.cfg.StaticUI != nil {
