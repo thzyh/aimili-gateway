@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ChevronDown, ChevronRight, Gauge, Globe2, RefreshCw, Search, ShieldCheck, ShieldOff, Star, X } from 'lucide-vue-next'
 import CountryFlag from './CountryFlag.vue'
 import {
@@ -29,6 +29,8 @@ const props = withDefaults(
     refreshing?: boolean
     speedtests?: Record<string, SpeedtestResult>
     isSpeedVisible?: (nodeId: string, rec?: SpeedtestResult) => boolean
+    focusCountry?: string
+    focusSeq?: number
   }>(),
   {
     nodeUsage: () => ({}),
@@ -36,6 +38,8 @@ const props = withDefaults(
     refreshing: false,
     speedtests: () => ({}),
     isSpeedVisible: () => true,
+    focusCountry: '',
+    focusSeq: 0,
   },
 )
 
@@ -57,6 +61,19 @@ const supplementCountry = ref('')
 const sortBy = ref<'residential_first' | 'score' | 'latency' | 'country' | 'recent'>('residential_first')
 const selectedTargetSlot = ref('slot-1')
 const showCountryDetails = ref(false)
+
+watch(
+  () => props.focusSeq,
+  () => {
+    const cc = (props.focusCountry ?? '').trim().toUpperCase()
+    if (!cc) return
+    if (props.candidates.some((c) => c.country.toUpperCase() === cc)) {
+      filterCountry.value = cc
+      filterClass.value = 'all'
+      keyword.value = ''
+    }
+  },
+)
 
 const poolCountries = computed(() => {
   const set = new Set<string>()

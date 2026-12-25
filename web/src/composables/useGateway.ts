@@ -313,7 +313,7 @@ async function loadAll(): Promise<void> {
   }
 }
 
-async function refreshPool(country?: string): Promise<void> {
+async function refreshPool(country?: string): Promise<number> {
   state.refreshingPool = true
   try {
     const res = await v2Api.refreshCandidates(country)
@@ -321,8 +321,13 @@ async function refreshPool(country?: string): Promise<void> {
     if (Array.isArray(res.countries)) {
       state.countries = res.countries
     }
+    const added = typeof res.added === 'number' ? res.added : 0
     if (country) {
-      pushNotice('success', `已完成 ${country} 定向补充探测，入池 ${res.added} 条节点`)
+      if (added > 0) {
+        pushNotice('success', `已完成 ${country} 定向补充，入池 ${added} 条节点并已自动筛选展示`)
+      } else {
+        pushNotice('info', `${country} 本轮未探测到可拨号入池的在线节点（上游节点可能离线或握手超时）`)
+      }
     } else {
       pushNotice('success', `节点池刷新完成，当前入库 ${res.count} 条候选节点`)
     }
@@ -331,8 +336,10 @@ async function refreshPool(country?: string): Promise<void> {
       lastPoolRevision = ov.candidate_stats?.revision ?? lastPoolRevision
       recordOverview(ov)
     }
+    return added
   } catch (err) {
     pushNotice('error', err instanceof Error ? err.message : '刷新候选节点池失败')
+    return 0
   } finally {
     state.refreshingPool = false
   }

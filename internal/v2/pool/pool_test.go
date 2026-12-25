@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -477,5 +478,87 @@ func TestCooldownVisibilityAutoExpiryResetAndLowWater(t *testing.T) {
 	needFull, _ := mgr.NeedsReplenishment([]string{"JP"})
 	if !needFull {
 		t.Fatal("expected needFull=true when total available candidates < 12")
+	}
+}
+
+func TestRefreshCountryProtectsScarceCountryWhenPoolIsFull(t *testing.T) {
+	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+
+	// Build a full pool of 72 residential JP nodes plus 1 scarce US datacenter node.
+	var sb strings.Builder
+	sb.WriteString("*vpn_servers\n")
+	for i := 1; i <= 72; i++ {
+		sb.WriteString(sampleCSVLine(fmt.Sprintf("home-jp-%d", i), fmt.Sprintf("126.34.160.%d", i), "JP", 1300+i))
+		sb.WriteString("\n")
+	}
+	sb.WriteString(sampleCSVLine("dc-us-1", "198.51.100.88", "US", 1443))
+	sb.WriteString("\n")
+
+	csvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(sb.String()))
+	}))
+	defer csvSrv.Close()
+
+	mgr := NewManager(ManagerOptions{
+		Capacity:    72,
+		Collector:   NewCollector([]string{csvSrv.URL}, nil),
+		Enricher:    NewEnricher("http://127.0.0.1:1", &http.Client{Timeout: 50 * time.Millisecond}, nil),
+		Limiter:     tunnel.NewConcurrencyLimiter(2, 1, 32),
+		MemoryGuard: tunnel.NewMemoryGuard(64),
+		NowFunc:     func() time.Time { return now },
+		l1ProbeFn: func(ctx context.Context, node tunnel.CandidateNode) (int, time.Duration, bool) {
+			return node.OVPNPort, 30 * time.Millisecond, true
+		},
+	})
+
+	// Seed full 72 JP residential nodes in pool first.
+	seed := make([]CandidateEntry, 0, 72)
+	for i := 1; i <= 72; i++ {
+		seed = append(seed, CandidateEntry{
+			NodeID:       fmt.Sprintf("126.34.160.%d", i),
+			HostName:     fmt.Sprintf("home-jp-%d", i),
+			IP:           fmt.Sprintf("126.34.160.%d", i),
+			Country:      "JP",
+			IPClass:      IPClassResidential,
+			SEPort:       1300 + i,
+			L2Verified:   true,
+			QualityScore: 95,
+			LastSeenAt:   now,
+		})
+	}
+	mgr.mu.Lock()
+	mgr.candidates = seed
+	mgr.mu.Unlock()
+
+	// Targeted refresh for US must NOT evict the newly probed US datacenter node even though 72 JP homes exist.
+	list, added, err := mgr.RefreshCountry(context.Background(), "US")
+	if err != nil {
+		t.Fatalf("RefreshCountry(US) failed: %v", err)
+	}
+	if added != 1 {
+		t.Fatalf("expected added=1 surviving US node, got %d", added)
+	}
+	foundUS := false
+	for _, c := range list {
+		if c.Country == "US" && c.IP == "198.51.100.88" {
+			foundUS = true
+			break
+		}
+	}
+	if !foundUS {
+		t.Fatalf("newly supplemented US node was evicted from candidate pool!")
+	}
+
+	// Subsequent regular TrimAndRankCandidates must also keep at least 1 US node via country diversity floor.
+	afterRegular := TrimAndRankCandidates(list, 72)
+	foundAfter := false
+	for _, c := range afterRegular {
+		if c.Country == "US" {
+			foundAfter = true
+			break
+		}
+	}
+	if !foundAfter {
+		t.Fatalf("scarce US country node lost during regular TrimAndRankCandidates")
 	}
 }

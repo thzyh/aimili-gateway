@@ -283,19 +283,29 @@ func SelectL1ProbeTargets(entries []CandidateEntry, maxTargets int) []CandidateE
 
 // TrimAndRankCandidates enforces:
 // 1) Favorites always pinned at top and protected from eviction;
-// 2) Residential nodes prioritized ahead of datacenter/public-shared nodes;
-// 3) Country diversity & non-cooldown active nodes ranked ahead of cooled-down nodes;
+// 2) Country diversity floor: every country with available nodes keeps at least its top 1 node
+//    so scarce countries (e.g. US/DE/SG) are never starved out by 72 JP/KR residential nodes;
+// 3) Residential nodes prioritized ahead of datacenter/public-shared nodes;
 // 4) High-score datacenter nodes allowed to backfill remaining capacity and displaced by new residential nodes.
 func TrimAndRankCandidates(entries []CandidateEntry, capacity int) []CandidateEntry {
+	return TrimAndRankCandidatesWithProtected(entries, capacity, nil)
+}
+
+// TrimAndRankCandidatesWithProtected works like TrimAndRankCandidates while additionally guaranteeing
+// that nodes explicitly targeted by a user-initiated country replenishment (protectedIDs) are
+// preserved in the resulting pool instead of being immediately evicted by an already-full pool.
+func TrimAndRankCandidatesWithProtected(entries []CandidateEntry, capacity int, protectedIDs map[string]bool) []CandidateEntry {
 	if capacity <= 0 {
 		capacity = 72
 	}
-	var favs, homes, others []CandidateEntry
+	var favs, protected, homes, others []CandidateEntry
 	for _, e := range entries {
 		e.QualityScore = ComputeQualityScore(e)
 		switch {
 		case e.Favorite:
 			favs = append(favs, e)
+		case len(protectedIDs) > 0 && protectedIDs[e.NodeID]:
+			protected = append(protected, e)
 		case e.IPClass == IPClassResidential:
 			homes = append(homes, e)
 		default:
@@ -304,23 +314,87 @@ func TrimAndRankCandidates(entries []CandidateEntry, capacity int) []CandidateEn
 	}
 
 	sort.SliceStable(favs, func(i, j int) bool { return candidateBetter(favs[i], favs[j]) })
+	sort.SliceStable(protected, func(i, j int) bool { return candidateBetter(protected[i], protected[j]) })
 	sort.SliceStable(homes, func(i, j int) bool { return candidateBetter(homes[i], homes[j]) })
 	sort.SliceStable(others, func(i, j int) bool { return candidateBetter(others[i], others[j]) })
 
 	out := make([]CandidateEntry, 0, capacity)
-	// Favorites are never evicted even if they exceed nominal capacity.
-	out = append(out, favs...)
+	seen := make(map[string]bool, capacity)
+	coveredCountries := make(map[string]bool)
+	addEntry := func(e CandidateEntry) {
+		if seen[e.NodeID] {
+			return
+		}
+		seen[e.NodeID] = true
+		if cc := strings.ToUpper(strings.TrimSpace(e.Country)); cc != "" {
+			coveredCountries[cc] = true
+		}
+		out = append(out, e)
+	}
+
+	// 1) Favorites are never evicted even if they exceed nominal capacity.
+	for _, f := range favs {
+		addEntry(f)
+	}
+
+	// 2) User-triggered targeted country replenishment nodes are guaranteed slots (up to capacity/2).
+	maxProtected := capacity / 2
+	if maxProtected < 1 {
+		maxProtected = 1
+	}
+	for i, p := range protected {
+		if len(out) >= capacity || i >= maxProtected {
+			break
+		}
+		addEntry(p)
+	}
+
+	// 3) Country diversity floor: ensure each represented country keeps at least its single best node
+	// (preferring residential, falling back to non-residential) so scarce countries survive full refreshes.
 	for _, h := range homes {
 		if len(out) >= capacity {
 			break
 		}
-		out = append(out, h)
+		cc := strings.ToUpper(strings.TrimSpace(h.Country))
+		if cc != "" && !coveredCountries[cc] {
+			addEntry(h)
+		}
 	}
 	for _, o := range others {
 		if len(out) >= capacity {
 			break
 		}
-		out = append(out, o)
+		cc := strings.ToUpper(strings.TrimSpace(o.Country))
+		if cc != "" && !coveredCountries[cc] && o.IPClass != IPClassPublicShared {
+			addEntry(o)
+		}
 	}
+
+	// 4) Fill remaining capacity strictly by residential priority, then non-residential backfill.
+	for _, h := range homes {
+		if len(out) >= capacity {
+			break
+		}
+		addEntry(h)
+	}
+	for _, o := range others {
+		if len(out) >= capacity {
+			break
+		}
+		addEntry(o)
+	}
+
+	// Keep final display ordering intuitive: favorites first, then residential, then others.
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Favorite != out[j].Favorite {
+			return out[i].Favorite
+		}
+		ri := out[i].IPClass == IPClassResidential
+		rj := out[j].IPClass == IPClassResidential
+		if ri != rj {
+			return ri
+		}
+		return candidateBetter(out[i], out[j])
+	})
 	return out
 }

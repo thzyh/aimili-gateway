@@ -56,6 +56,16 @@ const replaceModal = ref<{
 const swapModalSlotId = ref<string | null>(null)
 const favoritesOpen = ref(false)
 const qrModal = ref<{ title: string; subtitle: string; uri: string } | null>(null)
+const focusPoolCountry = ref('')
+const focusPoolSeq = ref(0)
+
+async function handleRefreshPool(country?: string) {
+  const added = await refreshPool(country)
+  if (country && added > 0) {
+    focusPoolCountry.value = country.toUpperCase()
+    focusPoolSeq.value += 1
+  }
+}
 
 onMounted(() => {
   if (!state.overview) {
@@ -705,7 +715,9 @@ async function handleCandidateSpeedtest(nodeId: string) {
         :refreshing="state.refreshingPool"
         :speedtests="state.candidateSpeedtests"
         :is-speed-visible="(nid: string, rec?: SpeedtestResult) => isSpeedtestVisible('candidate', nid, rec)"
-        @refresh="(country) => refreshPool(country)"
+        :focus-country="focusPoolCountry"
+        :focus-seq="focusPoolSeq"
+        @refresh="(country) => handleRefreshPool(country)"
         @toggle-favorite="handleToggleFavorite"
         @open-favorites="favoritesOpen = true"
         @speedtest="handleCandidateSpeedtest"

@@ -578,7 +578,9 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 	for _, c := range m.candidates {
 		mergedMap[c.NodeID] = c
 	}
+	probedIDs := make(map[string]bool, len(probed))
 	for _, c := range probed {
+		probedIDs[c.NodeID] = true
 		if prev, exists := mergedMap[c.NodeID]; exists {
 			if prev.L2Verified && !c.L2Verified {
 				c.L2Verified = true
@@ -600,14 +602,20 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 	if capSize < len(probed)+32 {
 		capSize = len(probed) + 32
 	}
-	finalList := TrimAndRankCandidates(merged, capSize)
+	finalList := TrimAndRankCandidatesWithProtected(merged, capSize, probedIDs)
+	keptCount := 0
+	for _, c := range finalList {
+		if probedIDs[c.NodeID] {
+			keptCount++
+		}
+	}
 	m.candidates = finalList
 	m.countryStats = computeCountryStats(m.lastRawRows, finalList)
 	m.lastSyncAt = now
 	m.bumpRevisionLocked()
 	m.mu.Unlock()
 
-	return finalList, len(probed), nil
+	return finalList, keptCount, nil
 }
 
 func computeCountryStats(rawRows []RawVPNGateRow, candidates []CandidateEntry) []CountryAvailability {
