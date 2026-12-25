@@ -224,8 +224,10 @@ describe('Aimili 网关中文控制台验收测试', () => {
     expect(text).toContain('14.52 Mbps')
     expect(text).toContain('6.18 Mbps')
     expect(text).toContain('极速')
-    expect(text).toContain('网关进程内存 (RSS)')
+    expect(text).toContain('进程')
     expect(text).toContain('热备 1')
+    expect(text).not.toContain('网关进程内存 (RSS)')
+    expect(text).not.toContain('本机真实链路与瓶颈诊断')
     expect(text).not.toContain('运行监控')
     expect(text).not.toContain('近期切换与运行事件')
     expect(text).not.toContain('出口 #')
@@ -246,12 +248,23 @@ describe('Aimili 网关中文控制台验收测试', () => {
     expect(wrapper.text()).not.toContain('14.52 Mbps')
     expect(window.localStorage.getItem('aimili-gateway:dismissed-speedtests:v1')).toContain('14.520')
 
-    // 点击“换节点”应弹出选择框，且弹窗内自带候选测速按钮
+    // 共享热备池模式下点击“互换”应弹出热备节点选择窗
+    const swapBtn = wrapper.findAll('button').find((b) => b.text().trim() === '互换')
+    expect(swapBtn).toBeTruthy()
+    await swapBtn!.trigger('click')
+    expect(wrapper.text()).toContain('为 出口 1 选择互换的共享热备节点')
+    expect(wrapper.text()).toContain('互换此热备')
+    const closeSwapBtn = wrapper.find('button[aria-label="关闭互换弹窗"]')
+    expect(closeSwapBtn.exists()).toBe(true)
+    await closeSwapBtn.trigger('click')
+
+    // 点击“换节点”应弹出选择框，且弹窗关闭按钮位于右上角、内置候选测速按钮
     const replaceBtn = wrapper.findAll('button').find((b) => b.text().trim() === '换节点')
     expect(replaceBtn).toBeTruthy()
     await replaceBtn!.trigger('click')
     expect(wrapper.text()).toContain('为 出口 1 选择替换节点')
     expect(wrapper.text()).toContain('智能推荐最优')
     expect(wrapper.find('[role="dialog"]').text()).toContain('测速')
+    expect(wrapper.find('button[aria-label="关闭弹窗"]').exists()).toBe(true)
   })
 })

@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { LogOut, Network, Radio, Settings, Shield, X } from 'lucide-vue-next'
 import { useGateway } from '../composables/useGateway'
-import { formatMiB } from '../api/v2'
+import { formatDurationCN, formatMiB } from '../api/v2'
 
 const route = useRoute()
 const router = useRouter()
@@ -23,7 +23,10 @@ const vpsSummary = computed(() => {
   const swap = host?.available ? `${Math.round(host.swap_used_mib)} MiB` : '0 MiB'
   const activeCount = r?.slots?.filter((s) => s.active).length ?? 0
   const totalSlots = r?.active_slot_count ?? 4
-  return { rss, memTotal, swap, activeCount, totalSlots }
+  const tooltip = host?.available
+    ? `宿主机已用 ${Math.round(host.mem_used_mib)}/${Math.round(host.mem_total_mib)} MiB · 负载 ${host.load1.toFixed(2)} · 运行 ${formatDurationCN(host.uptime_seconds)} · 协程 ${host.goroutines}`
+    : '实时运行遥测'
+  return { rss, memTotal, swap, activeCount, totalSlots, tooltip }
 })
 
 async function handleLogout() {
@@ -68,7 +71,10 @@ async function handleLogout() {
 
         <!-- 右侧实时 VPS 遥测胶囊与退出（统一 h-9） -->
         <div class="flex items-center gap-2.5">
-          <div class="hud-pill hidden h-9 items-center gap-3 px-3.5 text-[11px] md:inline-flex">
+          <div
+            :title="vpsSummary.tooltip"
+            class="hud-pill hidden h-9 items-center gap-3 px-3.5 text-[11px] md:inline-flex"
+          >
             <span class="flex items-center gap-1.5">
               <span
                 class="h-2 w-2 rounded-full"

@@ -397,4 +397,39 @@ func TestSameNodeSelfHealStandbyHealthCheckAndStrictDesiredCountry(t *testing.T)
 	if !deadSB.closed.Load() {
 		t.Fatal("expected MaintainOnce to detect and close dead zombie shared standby proactively")
 	}
+
+	// 3) Verify SwapWithStandbyNode swaps with a specifically selected shared standby and returns healthy active back to shared pool.
+	r2 := NewSlotRouter(prov, Options{
+		DefaultSlotCount:  1,
+		StandbyMode:       StandbyModeShared,
+		SharedStandbySize: 2,
+		NowFunc:           nowFn,
+	})
+	defer r2.Close()
+	if _, err := r2.ReplaceSlot(context.Background(), "slot-1", sup.nodes[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r2.AddSharedStandby(context.Background(), sup.nodes[1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r2.AddSharedStandby(context.Background(), sup.nodes[2]); err != nil {
+		t.Fatal(err)
+	}
+	swapped, err := r2.SwapWithStandbyNode("slot-1", "kr-1")
+	if err != nil {
+		t.Fatalf("SwapWithStandbyNode failed: %v", err)
+	}
+	if swapped.NodeID != "kr-1" {
+		t.Fatalf("expected active swapped to kr-1, got %s", swapped.NodeID)
+	}
+	snap2 := r2.Snapshot()
+	foundReturned := false
+	for _, st := range snap2.SharedStandbys {
+		if st.NodeID == "jp-1" {
+			foundReturned = true
+		}
+	}
+	if !foundReturned || len(snap2.SharedStandbys) != 2 {
+		t.Fatalf("expected healthy jp-1 returned to shared standby pool (size 2), got %+v", snap2.SharedStandbys)
+	}
 }

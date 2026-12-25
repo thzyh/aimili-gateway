@@ -483,7 +483,11 @@ func (s *Server) handleSlotReplace(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSlotSwap(w http.ResponseWriter, r *http.Request) {
 	slotID := r.PathValue("id")
-	snap, err := s.cfg.Router.SwapWithStandby(slotID)
+	var req struct {
+		StandbyNodeID string `json:"standby_node_id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	snap, err := s.cfg.Router.SwapWithStandbyNode(slotID, req.StandbyNodeID)
 	if err != nil {
 		writeErr(w, http.StatusConflict, "热备互换失败："+humanizeTunnelError(err))
 		return

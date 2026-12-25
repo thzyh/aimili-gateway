@@ -1,25 +1,22 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { Activity, Cpu, Gauge, HardDrive, Layers, PlusCircle, Radio, RefreshCw, X } from 'lucide-vue-next'
+import { Gauge, Layers, PlusCircle, RefreshCw, X } from 'lucide-vue-next'
 import CyberShell from '../components/CyberShell.vue'
 import ExitSlotCard from '../components/ExitSlotCard.vue'
 import SubscribeCard from '../components/SubscribeCard.vue'
 import CandidateTable from '../components/CandidateTable.vue'
 import CountryFlag from '../components/CountryFlag.vue'
 import ReplaceNodeModal from '../components/ReplaceNodeModal.vue'
+import SwapStandbyModal from '../components/SwapStandbyModal.vue'
 import FavoritesModal from '../components/FavoritesModal.vue'
 import QrCodeModal from '../components/QrCodeModal.vue'
-import ClientSpeedDiagCard from '../components/ClientSpeedDiagCard.vue'
 import { useGateway } from '../composables/useGateway'
+import { enrichSpeedtestWithClientLink, formatSmartSpeedToast } from '../utils/smartSpeedtest'
 import {
   countryLabel,
   countryNameOnly,
-  formatBytes,
-  formatDurationCN,
   formatMbps,
-  formatMiB,
   formatMs,
-  formatSpeedDetail,
   slotDisplayLabel,
   v2Api,
   type CandidateEntry,
@@ -41,6 +38,7 @@ const {
 const switchingStandby = ref(false)
 const batchTesting = ref(false)
 const modalBusy = ref(false)
+const swapBusy = ref(false)
 const testingCandidateIds = reactive<Record<string, boolean>>({})
 const testingSharedIds = reactive<Record<string, boolean>>({})
 
@@ -50,6 +48,7 @@ const replaceModal = ref<{
   currentNodeId?: string
   desiredCountry?: string
 } | null>(null)
+const swapModalSlotId = ref<string | null>(null)
 const favoritesOpen = ref(false)
 const qrModal = ref<{ title: string; subtitle: string; uri: string } | null>(null)
 
@@ -59,32 +58,12 @@ onMounted(() => {
   }
 })
 
-const host = computed(() => state.overview?.host)
 const slots = computed(() => state.overview?.router?.slots ?? [])
 const slotIds = computed(() => slots.value.map((s) => s.slot_id))
 const standbyMode = computed<'shared' | 'dedicated'>(() => state.overview?.router?.standby_mode ?? 'shared')
 const sharedStandbys = computed(() => state.overview?.router?.shared_standbys ?? [])
 const maxSessionAgeMin = computed(() => state.overview?.router?.max_session_age_min ?? 45)
-
-const memPercent = computed(() => {
-  const h = host.value
-  if (!h || !h.available || h.mem_total_mib <= 0) return 0
-  return Math.min(100, Math.round((h.mem_used_mib / h.mem_total_mib) * 100))
-})
-const swapPercent = computed(() => {
-  const h = host.value
-  if (!h || !h.available || h.swap_total_mib <= 0) return 0
-  return Math.min(100, Math.round((h.swap_used_mib / h.swap_total_mib) * 100))
-})
-const totalTraffic = computed(() => {
-  let tx = 0
-  let rx = 0
-  for (const s of slots.value) {
-    tx += s.tx_bytes ?? 0
-    rx += s.rx_bytes ?? 0
-  }
-  return { tx, rx }
-})
+const swapModalSlot = computed(() => slots.value.find((s) => s.slot_id === swapModalSlotId.value) ?? null)
 
 const availableCountryCodes = computed(() => {
   const set = new Set<string>()
@@ -107,12 +86,36 @@ async function syncOverview() {
 }
 
 async function handleSwap(slotId: string) {
+  if (standbyMode.value === 'shared') {
+    if (sharedStandbys.value.length === 0) {
+      pushNotice('info', '共享热备池当前暂无已预热节点，请稍候后台补位')
+      return
+    }
+    swapModalSlotId.value = slotId
+    return
+  }
   try {
     const res = await v2Api.swapSlot(slotId)
     pushNotice('success', `${slotDisplayLabel(slotId)} 已零拨号互换至 ${countryLabel(res.country)}`)
     await syncOverview()
   } catch (err) {
     pushNotice('error', err instanceof Error ? err.message : '互换热备失败')
+  }
+}
+
+async function handleConfirmSharedSwap(standbyNodeId: string) {
+  const slotId = swapModalSlotId.value
+  if (!slotId || swapBusy.value) return
+  swapBusy.value = true
+  try {
+    const res = await v2Api.swapSlot(slotId, standbyNodeId)
+    pushNotice('success', `${slotDisplayLabel(slotId)} 已互换至 ${countryLabel(res.country)}（${res.exit_ip || res.ip}）`)
+    swapModalSlotId.value = null
+    await syncOverview()
+  } catch (err) {
+    pushNotice('error', err instanceof Error ? err.message : '互换共享热备失败')
+  } finally {
+    swapBusy.value = false
   }
 }
 
@@ -162,11 +165,12 @@ async function handleModalSelect(nodeId?: string, country?: string) {
 async function handleSharedStandbySpeedtest(nodeId: string) {
   if (testingSharedIds[nodeId]) return
   testingSharedIds[nodeId] = true
-  pushNotice('info', `正在对共享热备 ${nodeId} 执行服务端出口段测速（VPS→住宅出口）…`)
+  pushNotice('info', `正在测速共享热备 ${nodeId} 并自动识别本机链路…`)
   try {
-    const res = await v2Api.speedtestSharedStandby(nodeId)
+    const raw = await v2Api.speedtestSharedStandby(nodeId)
+    const res = await enrichSpeedtestWithClientLink(raw, slots.value)
     state.sharedStandbySpeedtests[nodeId] = res
-    pushNotice('success', `共享热备 ${nodeId} 出口段测速：${formatSpeedDetail(res)}`)
+    pushNotice('success', formatSmartSpeedToast(`共享热备 ${nodeId}`, res))
   } catch (err) {
     pushNotice('error', err instanceof Error ? err.message : '共享热备测速失败')
   } finally {
@@ -250,11 +254,12 @@ async function handleSlotShowQr(slotId: string) {
 }
 
 async function handleSlotSpeedtest(slotId: string) {
-  pushNotice('info', `正在对 ${slotDisplayLabel(slotId)} 现役隧道执行出口段测速（VPS→住宅出口）…`)
+  pushNotice('info', `正在对 ${slotDisplayLabel(slotId)} 执行智能链路测速（自动识别代理状态）…`)
   try {
-    const res = await v2Api.speedtestSlot(slotId)
+    const raw = await v2Api.speedtestSlot(slotId)
+    const res = await enrichSpeedtestWithClientLink(raw, slots.value, { slotId, forceRefreshLink: true })
     state.slotSpeedtests[slotId] = res
-    pushNotice('success', `${slotDisplayLabel(slotId)} 出口段测速（VPS→住宅）：${formatSpeedDetail(res)}`)
+    pushNotice('success', formatSmartSpeedToast(slotDisplayLabel(slotId), res))
   } catch (err) {
     pushNotice('error', err instanceof Error ? err.message : '测速失败')
   }
@@ -263,32 +268,38 @@ async function handleSlotSpeedtest(slotId: string) {
 async function handleBatchSpeedtest() {
   if (batchTesting.value) return
   batchTesting.value = true
-  pushNotice('info', '正在按顺序逐条体检全部活跃出口（单并发串行保护内存）…')
+  pushNotice('info', '正在逐条智能测速全部活跃出口并自动识别本机链路…')
   try {
     const res = await v2Api.speedtestAllSlots()
+    let first = true
     for (const [sid, rec] of Object.entries(res.results ?? {})) {
-      state.slotSpeedtests[sid] = rec
+      state.slotSpeedtests[sid] = await enrichSpeedtestWithClientLink(rec, slots.value, {
+        slotId: sid,
+        forceRefreshLink: first,
+      })
+      first = false
     }
     const okCnt = Object.keys(res.results ?? {}).length
     const errCnt = Object.keys(res.errors ?? {}).length
     pushNotice(
       errCnt > 0 ? 'info' : 'success',
-      `全量体检完成：${okCnt} 条测速通过${errCnt > 0 ? `，${errCnt} 条异常或离线` : ''}`,
+      `全量测速完成：${okCnt} 条测速通过${errCnt > 0 ? `，${errCnt} 条异常或离线` : ''}`,
     )
     await syncOverview()
   } catch (err) {
-    pushNotice('error', err instanceof Error ? err.message : '全量体检失败')
+    pushNotice('error', err instanceof Error ? err.message : '全量测速失败')
   } finally {
     batchTesting.value = false
   }
 }
 
 async function handleStandbySpeedtest(slotId: string) {
-  pushNotice('info', `正在对 ${slotDisplayLabel(slotId)} 的专属热备执行双向测速…`)
+  pushNotice('info', `正在对 ${slotDisplayLabel(slotId)} 的专属热备执行智能测速…`)
   try {
-    const res = await v2Api.speedtestDedicatedStandby(slotId)
+    const raw = await v2Api.speedtestDedicatedStandby(slotId)
+    const res = await enrichSpeedtestWithClientLink(raw, slots.value)
     state.standbySpeedtests[slotId] = res
-    pushNotice('success', `${slotDisplayLabel(slotId)} 专属热备测速完成：${formatSpeedDetail(res)}`)
+    pushNotice('success', formatSmartSpeedToast(`${slotDisplayLabel(slotId)} 专属热备`, res))
   } catch (err) {
     pushNotice('error', err instanceof Error ? err.message : '专属热备测速失败')
   }
@@ -366,11 +377,12 @@ async function handleClearCooldown(nodeId = '') {
 async function handleCandidateSpeedtest(nodeId: string) {
   if (testingCandidateIds[nodeId]) return
   testingCandidateIds[nodeId] = true
-  pushNotice('info', `正在为候选节点 ${nodeId} 执行出口段测速（VPS→住宅出口）…`)
+  pushNotice('info', `正在测速候选节点 ${nodeId} 并结合本机链路评估…`)
   try {
-    const res = await v2Api.speedtestCandidate(nodeId)
+    const raw = await v2Api.speedtestCandidate(nodeId)
+    const res = await enrichSpeedtestWithClientLink(raw, slots.value)
     state.candidateSpeedtests[nodeId] = res
-    pushNotice('success', `节点 ${nodeId} 出口段测速：${formatSpeedDetail(res)}（临时隧道已回收）`)
+    pushNotice('success', formatSmartSpeedToast(`节点 ${nodeId}`, res))
   } catch (err) {
     pushNotice('error', err instanceof Error ? err.message : '单节点测速失败')
   } finally {
@@ -576,79 +588,6 @@ async function handleCandidateSpeedtest(nodeId: string) {
         </aside>
       </div>
 
-      <!-- 本机真实链路与瓶颈诊断（测本机↔VPS + 测当前代理实得速度） -->
-      <ClientSpeedDiagCard
-        :slot-speedtests="state.slotSpeedtests"
-        @notice="(kind, text) => pushNotice(kind, text)"
-      />
-
-      <!-- 合并自原运行监控页：4 格等高 VPS 与网关实时运行遥测条（已移除事件时间线） -->
-      <section aria-label="宿主机与网关运行状态" class="grid auto-rows-fr grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <div class="hud-card flex flex-col justify-between p-4">
-          <div class="flex items-center justify-between text-xs text-[#8EA9C9]">
-            <span>网关进程内存 (RSS)</span>
-            <Activity class="h-4 w-4 text-[#00F0FF]" />
-          </div>
-          <div class="tabular-nums my-1.5 text-xl font-bold text-[#00FF9D]">
-            {{ formatMiB(host?.available ? host.process_rss_mib : host?.heap_inuse_mib) }}
-          </div>
-          <p class="tabular-nums text-[11px] text-[#5B7699]">
-            Go 堆 {{ formatMiB(host?.heap_inuse_mib) }} · 协程 {{ host?.goroutines ?? 0 }} · 排空旧代际 {{ state.overview?.router?.draining_count ?? 0 }}
-          </p>
-        </div>
-
-        <div class="hud-card flex flex-col justify-between p-4">
-          <div class="flex items-center justify-between text-xs text-[#8EA9C9]">
-            <span>VPS 物理内存</span>
-            <HardDrive class="h-4 w-4 text-[#00F0FF]" />
-          </div>
-          <div class="tabular-nums my-1.5 text-xl font-bold text-[#EAF6FF]">
-            {{ host?.available ? `${Math.round(host.mem_used_mib)} / ${Math.round(host.mem_total_mib)} MiB` : '非 Linux 环境' }}
-          </div>
-          <div class="h-1.5 w-full overflow-hidden rounded-full bg-[#0E1E3B]">
-            <div class="h-full rounded-full bg-gradient-to-r from-[#00F0FF] to-[#00FF9D]" :style="{ width: `${memPercent}%` }" />
-          </div>
-        </div>
-
-        <div class="hud-card flex flex-col justify-between p-4">
-          <div class="flex items-center justify-between text-xs text-[#8EA9C9]">
-            <span>zswap / Swap 水位</span>
-            <HardDrive class="h-4 w-4 text-[#00FF9D]" />
-          </div>
-          <div class="tabular-nums my-1.5 text-xl font-bold text-[#00F0FF]">
-            {{ host?.available ? `${Math.round(host.swap_used_mib)} / ${Math.round(host.swap_total_mib)} MiB` : '—' }}
-          </div>
-          <div class="h-1.5 w-full overflow-hidden rounded-full bg-[#0E1E3B]">
-            <div class="h-full rounded-full bg-[#00F0FF]" :style="{ width: `${swapPercent}%` }" />
-          </div>
-        </div>
-
-        <div class="hud-card flex flex-col justify-between p-4">
-          <div class="flex items-center justify-between text-xs text-[#8EA9C9]">
-            <span class="flex items-center gap-1.5">
-              <span>负载与总流量</span>
-              <span
-                class="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px]"
-                :class="state.sseConnected ? 'bg-[#00FF9D]/12 text-[#00FF9D]' : 'bg-[#FFB84D]/12 text-[#FFB84D]'"
-              >
-                <Radio class="h-2.5 w-2.5" />
-                {{ state.sseConnected ? '实时' : '重连' }}
-              </span>
-            </span>
-            <Cpu class="h-4 w-4 text-[#00F0FF]" />
-          </div>
-          <div class="tabular-nums my-1.5 text-xl font-bold text-[#EAF6FF]">
-            {{ host?.available ? host.load1.toFixed(2) : '—' }}
-            <span class="ml-1.5 text-xs font-normal text-[#8EA9C9]">
-              · 运行 {{ formatDurationCN(host?.uptime_seconds) }}
-            </span>
-          </div>
-          <p class="tabular-nums text-[11px] text-[#5B7699]">
-            总流量 ↑ {{ formatBytes(totalTraffic.tx) }} / ↓ {{ formatBytes(totalTraffic.rx) }}
-          </p>
-        </div>
-      </section>
-
       <!-- 底部全宽单列候选节点池 -->
       <CandidateTable
         :candidates="state.candidates"
@@ -667,6 +606,19 @@ async function handleCandidateSpeedtest(nodeId: string) {
         @clear-cooldown="handleClearCooldown"
       />
     </div>
+
+    <!-- 共享热备池互换节点选择弹窗 -->
+    <SwapStandbyModal
+      v-if="swapModalSlotId"
+      :slot-id="swapModalSlotId"
+      :desired-country="swapModalSlot?.desired_country"
+      :current-active="swapModalSlot?.active"
+      :standbys="sharedStandbys"
+      :speedtests="state.sharedStandbySpeedtests"
+      :busy="swapBusy"
+      @close="swapModalSlotId = null"
+      @confirm="handleConfirmSharedSwap"
+    />
 
     <!-- 换节点 / 指定专属热备 / 替换共享热备 选择弹窗（内置单节点测速按钮） -->
     <ReplaceNodeModal

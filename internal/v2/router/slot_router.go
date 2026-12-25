@@ -433,11 +433,18 @@ func (r *SlotRouter) AddSharedStandby(ctx context.Context, candidate tunnel.Cand
 
 // SwapWithStandby performs an instant (<1us) zero-dial swap between an active slot and a ready standby.
 // In dedicated mode, active and dedicated standby trade places; in shared mode, a shared standby is promoted
-// and the old active (if healthy) is retired gracefully.
+// and the old active (if healthy) is returned to the shared pool or retired gracefully.
 func (r *SlotRouter) SwapWithStandby(slotID string) (TunnelSnapshot, error) {
+	return r.SwapWithStandbyNode(slotID, "")
+}
+
+// SwapWithStandbyNode performs an instant (<1us) zero-dial swap between an active slot and a specific
+// shared standby node (when targetStandbyNodeID != ""), or the best matching standby when empty.
+func (r *SlotRouter) SwapWithStandbyNode(slotID, targetStandbyNodeID string) (TunnelSnapshot, error) {
 	r.mu.RLock()
 	slot, ok := r.slots[slotID]
 	mode := r.standbyMode
+	sharedCap := r.sharedStandbySize
 	r.mu.RUnlock()
 	if !ok {
 		return TunnelSnapshot{}, fmt.Errorf("%w: %s", ErrSlotNotFound, slotID)
@@ -446,34 +453,72 @@ func (r *SlotRouter) SwapWithStandby(slotID string) (TunnelSnapshot, error) {
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 
-	// Dedicated standby takes precedence when present.
-	if st := slot.standby.Load(); st != nil {
-		oldActive := slot.active.Swap(st)
-		if mode == StandbyModeDedicated && oldActive != nil && slot.health == HealthHealthy {
-			slot.standby.Store(oldActive)
-		} else {
-			slot.standby.Store(nil)
-			r.retireTunnel(oldActive)
+	targetID := strings.TrimSpace(targetStandbyNodeID)
+
+	// Dedicated standby takes precedence when present and no specific shared node was requested.
+	if targetID == "" {
+		if st := slot.standby.Load(); st != nil {
+			oldActive := slot.active.Swap(st)
+			if mode == StandbyModeDedicated && oldActive != nil && slot.health == HealthHealthy {
+				slot.standby.Store(oldActive)
+			} else {
+				slot.standby.Store(nil)
+				r.retireTunnel(oldActive)
+			}
+			slot.health = HealthHealthy
+			slot.consecFailures = 0
+			slot.lastError = ""
+			slot.lastCheckAt = r.now()
+			return st.snapshot(r.now()), nil
 		}
-		slot.health = HealthHealthy
-		slot.consecFailures = 0
-		slot.lastError = ""
-		slot.lastCheckAt = r.now()
-		return st.snapshot(r.now()), nil
 	}
 
-	// Fallback to shared standby pool.
-	promoted := r.popSharedStandby(slot.desiredCountry, false)
+	// Shared standby pool swap (exact node match when targetID != "").
+	var promoted *liveTunnel
+	if targetID != "" {
+		promoted = r.popSharedStandbyByID(targetID)
+	} else {
+		promoted = r.popSharedStandby(slot.desiredCountry, false)
+	}
 	if promoted == nil {
 		return TunnelSnapshot{}, ErrNoStandbyAvailable
 	}
+
+	wasHealthy := slot.health == HealthHealthy
 	oldActive := slot.active.Swap(promoted)
 	slot.health = HealthHealthy
 	slot.consecFailures = 0
 	slot.lastError = ""
 	slot.lastCheckAt = r.now()
-	r.retireTunnel(oldActive)
+
+	// True swap: return healthy previous active tunnel into the shared standby pool if space allows.
+	if oldActive != nil && mode == StandbyModeShared && wasHealthy && r.now().Sub(oldActive.establishedAt) < r.opts.MaxSessionAge {
+		r.mu.Lock()
+		returned := false
+		if len(r.sharedStandbys) < sharedCap {
+			r.sharedStandbys = append(r.sharedStandbys, oldActive)
+			returned = true
+		}
+		r.mu.Unlock()
+		if !returned {
+			r.retireTunnel(oldActive)
+		}
+	} else {
+		r.retireTunnel(oldActive)
+	}
 	return promoted.snapshot(r.now()), nil
+}
+
+func (r *SlotRouter) popSharedStandbyByID(nodeID string) *liveTunnel {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, st := range r.sharedStandbys {
+		if st != nil && st.node.ID == nodeID {
+			r.sharedStandbys = append(r.sharedStandbys[:i], r.sharedStandbys[i+1:]...)
+			return st
+		}
+	}
+	return nil
 }
 
 func (r *SlotRouter) popSharedStandby(preferredCountry string, strictCountry bool) *liveTunnel {

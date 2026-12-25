@@ -98,37 +98,27 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
     @click.self="!busy && emit('close')"
   >
     <div class="hud-card flex max-h-[84vh] w-full max-w-3xl flex-col overflow-hidden shadow-2xl">
-      <!-- 顶部标题栏 -->
-      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[#00F0FF]/18 px-5 py-4">
-        <div>
+      <!-- 顶部标题栏：关闭按钮固定在绝对右上角 -->
+      <div class="flex items-start justify-between gap-3 border-b border-[#00F0FF]/18 px-5 py-4">
+        <div class="min-w-0">
           <h3 class="text-sm font-semibold text-[#EAF6FF]">{{ modalTitle }}</h3>
           <p class="mt-0.5 text-xs text-[#8EA9C9]">
-            可先点击「测速」核实服务端出口段（VPS→住宅出口）速率，再先建后拆无感替换（失败自动保留原隧道）
+            可先点击「测速」核实节点与本机链路预估速率，再先建后拆无感替换（失败自动保留原隧道）
           </p>
         </div>
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            :disabled="busy"
-            class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00FF9D]/40 bg-[#00FF9D]/14 px-3 text-xs font-medium text-[#00FF9D] transition hover:bg-[#00FF9D]/25 disabled:opacity-50"
-            @click="emit('select', undefined, filterCountry !== 'ALL' ? filterCountry : undefined)"
-          >
-            <Sparkles class="h-3.5 w-3.5" />
-            智能推荐最优
-          </button>
-          <button
-            type="button"
-            :disabled="busy"
-            aria-label="关闭弹窗"
-            class="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[#00F0FF]/20 bg-[#040814]/80 text-[#8EA9C9] transition hover:border-[#00F0FF]/60 hover:text-[#EAF6FF] disabled:opacity-50"
-            @click="emit('close')"
-          >
-            <X class="h-4 w-4" />
-          </button>
-        </div>
+        <button
+          type="button"
+          :disabled="busy"
+          aria-label="关闭弹窗"
+          title="关闭"
+          class="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[#00F0FF]/20 bg-[#040814]/80 text-[#8EA9C9] transition hover:border-[#00F0FF]/60 hover:text-[#EAF6FF] disabled:opacity-50"
+          @click="emit('close')"
+        >
+          <X class="h-4 w-4" />
+        </button>
       </div>
 
-      <!-- 统一等高筛选条 -->
+      <!-- 统一等高筛选条 + 智能推荐最优 -->
       <div class="flex flex-wrap items-center gap-2 border-b border-[#00F0FF]/12 bg-[#040814]/55 px-5 py-3">
         <div class="relative min-w-[180px] flex-1">
           <Search class="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#5B7699]" />
@@ -184,6 +174,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
           @click="showCooldown = !showCooldown"
         >
           {{ showCooldown ? `隐藏冷却 (${cooldownCount})` : `显示冷却 (${cooldownCount})` }}
+        </button>
+
+        <button
+          type="button"
+          :disabled="busy"
+          class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00FF9D]/40 bg-[#00FF9D]/14 px-3 text-xs font-medium text-[#00FF9D] transition hover:bg-[#00FF9D]/25 disabled:opacity-50"
+          @click="emit('select', undefined, filterCountry !== 'ALL' ? filterCountry : undefined)"
+        >
+          <Sparkles class="h-3.5 w-3.5" />
+          智能推荐最优
         </button>
       </div>
 

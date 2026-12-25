@@ -228,33 +228,51 @@ function onCountryChange(evt: Event) {
         </div>
       </div>
 
-      <!-- 测速结果内联条（服务端出口段：VPS → 住宅出口，不含本地跨境段） -->
+      <!-- 测速结果内联条（自动识别本机代理并综合显示实得/出口段速率） -->
       <div
         v-if="speedtest && showSpeedtest"
-        title="服务端出口段测速（VPS → 住宅出口），实际体验还取决于本地宽带到 VPS 的跨境质量"
-        class="mb-3 flex items-center justify-between gap-2 rounded-lg border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2.5 py-1.5 text-[11px] text-[#00FF9D]"
+        class="mb-3 flex flex-col gap-1 rounded-lg border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2.5 py-1.5 text-[11px] text-[#00FF9D]"
       >
-        <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-          <span class="rounded bg-[#00FF9D]/20 px-1.5 py-0.5 text-[10px] font-semibold">
-            出口段 · {{ speedtest.diagnosis || '测速' }}
-          </span>
-          <span class="tabular-nums font-semibold">↓ {{ formatMbps(speedtest.download_mbps) }}</span>
-          <span class="tabular-nums font-medium text-[#00F0FF]">
-            ↑ {{ speedtest.upload_mbps ? formatMbps(speedtest.upload_mbps) : '—' }}
-          </span>
-          <span v-if="speedtest.ttfb_ms" class="tabular-nums text-[#C9FFE8]/85">
-            首包 {{ speedtest.ttfb_ms }} ms
-          </span>
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <template v-if="speedtest.client_down_mbps && speedtest.client_down_mbps > 0">
+              <span class="rounded bg-[#00FF9D]/22 px-1.5 py-0.5 text-[10px] font-semibold">
+                本机实得
+              </span>
+              <span class="tabular-nums font-semibold">↓ {{ formatMbps(speedtest.client_down_mbps) }}</span>
+              <span class="tabular-nums font-medium text-[#00F0FF]">
+                ↑ {{ speedtest.client_up_mbps ? formatMbps(speedtest.client_up_mbps) : '—' }}
+              </span>
+              <span class="tabular-nums text-[10px] text-[#C9FFE8]/80">
+                (出口段 ↓ {{ formatMbps(speedtest.download_mbps) }})
+              </span>
+            </template>
+            <template v-else>
+              <span class="rounded bg-[#00FF9D]/20 px-1.5 py-0.5 text-[10px] font-semibold">
+                {{ speedtest.diagnosis || '测速' }}
+              </span>
+              <span class="tabular-nums font-semibold">↓ {{ formatMbps(speedtest.download_mbps) }}</span>
+              <span class="tabular-nums font-medium text-[#00F0FF]">
+                ↑ {{ speedtest.upload_mbps ? formatMbps(speedtest.upload_mbps) : '—' }}
+              </span>
+              <span v-if="speedtest.ttfb_ms" class="tabular-nums text-[#C9FFE8]/85">
+                首包 {{ speedtest.ttfb_ms }} ms
+              </span>
+            </template>
+          </div>
+          <button
+            type="button"
+            title="关闭测速结果（刷新后不再显示）"
+            aria-label="关闭测速结果"
+            class="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded hover:bg-[#00FF9D]/20"
+            @click="emit('dismissSpeedtest', slot.slot_id, speedtest)"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
         </div>
-        <button
-          type="button"
-          title="关闭测速结果（刷新后不再显示）"
-          aria-label="关闭测速结果"
-          class="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded hover:bg-[#00FF9D]/20"
-          @click="emit('dismissSpeedtest', slot.slot_id, speedtest)"
-        >
-          <X class="h-3.5 w-3.5" />
-        </button>
+        <div v-if="speedtest.bottleneck_hint" class="text-[10px] text-[#C9FFE8]/80">
+          {{ speedtest.bottleneck_hint }}
+        </div>
       </div>
 
       <!-- 专属热备模式下的内联热备控制条 -->

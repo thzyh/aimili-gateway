@@ -81,6 +81,14 @@ export interface SpeedtestResult {
   measured_at?: string
   checked_at?: string
   diagnosis?: string
+  client_mode?: 'gateway_rule' | 'gateway_global' | 'direct' | 'other_proxy'
+  client_matched_slot?: string
+  client_down_mbps?: number
+  client_up_mbps?: number
+  client_vps_down_mbps?: number
+  client_vps_rtt_ms?: number
+  est_real_down_mbps?: number
+  bottleneck_hint?: string
 }
 
 export interface OverviewPayload {
@@ -292,9 +300,10 @@ export const v2Api = {
       body: JSON.stringify(payload),
     }),
 
-  swapSlot: (slotId: string) =>
+  swapSlot: (slotId: string, standbyNodeId?: string) =>
     request<TunnelSnapshot>(`/api/v2/slots/${encodeURIComponent(slotId)}/swap`, {
       method: 'POST',
+      body: JSON.stringify(standbyNodeId ? { standby_node_id: standbyNodeId } : {}),
     }),
 
   checkSlot: (slotId: string) =>
