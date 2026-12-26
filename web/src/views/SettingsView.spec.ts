@@ -71,6 +71,37 @@ describe('SettingsView Cloudflare Preferred IP Picker', () => {
       fail_threshold: 2,
       cooldown_base_min: 15,
     })
+    vi.spyOn(v2Api, 'me').mockResolvedValue({
+      username: 'admin',
+      using_initial_password: true,
+    })
+    const sessionsSpy = vi.spyOn(v2Api, 'sessions').mockResolvedValue({
+      current_session_id: 10,
+      sessions: [
+        {
+          id: 10,
+          is_current: true,
+          device_label: 'Windows · Chrome',
+          client_ip: '203.0.113.10',
+          created_at: '2026-12-26T01:00:00Z',
+          last_active_at: '2026-12-26T05:00:00Z',
+          expires_at: '2027-01-02T01:00:00Z',
+        },
+        {
+          id: 11,
+          is_current: false,
+          device_label: 'iPhone · Safari',
+          client_ip: '198.51.100.22',
+          created_at: '2026-12-25T10:00:00Z',
+          last_active_at: '2026-12-26T04:00:00Z',
+          expires_at: '2027-01-01T10:00:00Z',
+        },
+      ],
+    })
+    const revokeSpy = vi.spyOn(v2Api, 'revokeSession').mockResolvedValue({
+      status: 'ok',
+      revoked_id: 11,
+    })
     vi.spyOn(v2Api, 'updatesStatus').mockResolvedValue({
       current_version: 'v2.3.7',
       current_commit: 'abc1234',
@@ -223,6 +254,21 @@ describe('SettingsView Cloudflare Preferred IP Picker', () => {
     // 验证已移除“原生 HTTPS 域名与订阅出口”及“更新源仓库与私有仓库 Token 配置”
     expect(wrapper.text()).not.toContain('原生 HTTPS 域名与订阅出口')
     expect(wrapper.text()).not.toContain('更新源仓库与私有仓库 Token 配置')
+
+    // 验证初始密码提醒与活跃登录设备管理渲染与单设备强制下线闭环
+    expect(sessionsSpy).toHaveBeenCalled()
+    expect(wrapper.text()).toContain('initial-admin.txt')
+    expect(wrapper.text()).toContain('活跃登录设备管理')
+    expect(wrapper.text()).toContain('Windows · Chrome')
+    expect(wrapper.text()).toContain('当前设备')
+    expect(wrapper.text()).toContain('iPhone · Safari')
+    expect(wrapper.text()).toContain('198.51.100.22')
+    const kickBtn = wrapper.findAll('button').find((b) => b.text().trim() === '强制下线')
+    expect(kickBtn).toBeTruthy()
+    await kickBtn!.trigger('click')
+    await flushPromises()
+    expect(revokeSpy).toHaveBeenCalledWith(11)
+    expect(wrapper.text()).not.toContain('iPhone · Safari')
 
     // 验证候选节点池容量上限从 overview.candidate_stats.capacity 正确回显为 100
     const numberInputs = wrapper.findAll('input[type="number"]')

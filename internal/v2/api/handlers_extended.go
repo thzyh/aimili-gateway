@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -83,6 +85,14 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "无法读取管理员账户")
 		return
 	}
+	// Serialize Argon2id password verification & hashing with loginGuard to prevent 512 MiB OOM spikes.
+	select {
+	case s.loginGuard.argonSem <- struct{}{}:
+		defer func() { <-s.loginGuard.argonSem }()
+	case <-r.Context().Done():
+		writeErr(w, http.StatusRequestTimeout, "密码校验超时，请重试")
+		return
+	}
 	ok, err := auth.VerifyPassword(string(admin.PasswordHash), []byte(req.CurrentPassword))
 	if err != nil || !ok {
 		go func() {
@@ -128,6 +138,8 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	_ = s.cfg.Store.CreateSession(r.Context(), store.Session{
 		TokenHash:     sha256.Sum256([]byte(tokenStr)),
 		CSRFTokenHash: sha256.Sum256([]byte(csrfStr)),
+		ClientIP:      extractClientIP(r),
+		UserAgent:     sanitizeUserAgent(r.UserAgent()),
 		CreatedAt:     now,
 		LastActiveAt:  now,
 		ExpiresAt:     now.Add(sessionTTL),
@@ -142,6 +154,158 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func sanitizeUserAgent(raw string) string {
+	ua := strings.TrimSpace(raw)
+	if len(ua) > 256 {
+		ua = ua[:256]
+	}
+	return ua
+}
+
+func describeSessionDevice(ua string) string {
+	s := strings.ToLower(strings.TrimSpace(ua))
+	if s == "" {
+		return "未知浏览器 / 设备"
+	}
+	osName := "其他系统"
+	switch {
+	case strings.Contains(s, "iphone"):
+		osName = "iPhone"
+	case strings.Contains(s, "ipad"):
+		osName = "iPad"
+	case strings.Contains(s, "android"):
+		osName = "Android"
+	case strings.Contains(s, "windows"):
+		osName = "Windows"
+	case strings.Contains(s, "macintosh") || strings.Contains(s, "mac os x"):
+		osName = "macOS"
+	case strings.Contains(s, "linux"):
+		osName = "Linux"
+	}
+
+	browser := "浏览器"
+	switch {
+	case strings.Contains(s, "edg/"):
+		browser = "Edge"
+	case strings.Contains(s, "opr/") || strings.Contains(s, "opera"):
+		browser = "Opera"
+	case strings.Contains(s, "firefox/"):
+		browser = "Firefox"
+	case strings.Contains(s, "chrome/") || strings.Contains(s, "crios/"):
+		browser = "Chrome"
+	case strings.Contains(s, "safari/"):
+		browser = "Safari"
+	case strings.Contains(s, "curl/"):
+		browser = "curl"
+	case strings.Contains(s, "python"):
+		browser = "Python 客户端"
+	}
+	return osName + " · " + browser
+}
+
+type activeSessionView struct {
+	ID           int64  `json:"id"`
+	IsCurrent    bool   `json:"is_current"`
+	DeviceLabel  string `json:"device_label"`
+	ClientIP     string `json:"client_ip"`
+	UserAgent    string `json:"user_agent,omitempty"`
+	CreatedAt    string `json:"created_at"`
+	LastActiveAt string `json:"last_active_at"`
+	ExpiresAt    string `json:"expires_at"`
+}
+
+func (s *Server) currentRequestSession(r *http.Request) (store.Session, bool) {
+	if s.cfg.Store == nil {
+		return store.Session{}, false
+	}
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil || strings.TrimSpace(cookie.Value) == "" {
+		return store.Session{}, false
+	}
+	sess, err := s.cfg.Store.GetSession(r.Context(), sha256.Sum256([]byte(cookie.Value)), time.Now().UTC())
+	if err != nil {
+		return store.Session{}, false
+	}
+	return sess, true
+}
+
+func (s *Server) handleSessionsList(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Store == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"current_session_id": 0,
+			"sessions":           []activeSessionView{},
+		})
+		return
+	}
+	curSess, hasCur := s.currentRequestSession(r)
+	list, err := s.cfg.Store.ListActiveSessions(r.Context(), time.Now().UTC())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "查询活跃登录设备失败")
+		return
+	}
+	out := make([]activeSessionView, 0, len(list))
+	for _, sess := range list {
+		out = append(out, activeSessionView{
+			ID:           sess.ID,
+			IsCurrent:    hasCur && sess.ID == curSess.ID,
+			DeviceLabel:  describeSessionDevice(sess.UserAgent),
+			ClientIP:     sess.ClientIP,
+			UserAgent:    sess.UserAgent,
+			CreatedAt:    sess.CreatedAt.UTC().Format(time.RFC3339),
+			LastActiveAt: sess.LastActiveAt.UTC().Format(time.RFC3339),
+			ExpiresAt:    sess.ExpiresAt.UTC().Format(time.RFC3339),
+		})
+	}
+	var curID int64
+	if hasCur {
+		curID = curSess.ID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"current_session_id": curID,
+		"sessions":           out,
+	})
+}
+
+func (s *Server) handleSessionRevoke(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Store == nil {
+		writeErr(w, http.StatusServiceUnavailable, "存储未初始化")
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "会话 ID 无效")
+		return
+	}
+	curSess, hasCur := s.currentRequestSession(r)
+	if hasCur && curSess.ID == id {
+		writeErr(w, http.StatusBadRequest, "不可强制下线当前正在使用的设备，如需退出请点击右上角退出登录")
+		return
+	}
+	if err := s.cfg.Store.RevokeSessionByID(r.Context(), id); err != nil {
+		writeErr(w, http.StatusNotFound, "该登录会话不存在或已下线")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "revoked_id": id})
+}
+
+func (s *Server) handleSessionsRevokeOthers(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Store == nil {
+		writeErr(w, http.StatusServiceUnavailable, "存储未初始化")
+		return
+	}
+	curSess, hasCur := s.currentRequestSession(r)
+	if !hasCur {
+		writeErr(w, http.StatusUnauthorized, "无法识别当前设备会话")
+		return
+	}
+	n, err := s.cfg.Store.RevokeOtherSessions(r.Context(), curSess.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "下线其他设备失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "revoked": n})
 }
 
 func (s *Server) handleSlotCheck(w http.ResponseWriter, r *http.Request) {
@@ -161,6 +325,7 @@ func (s *Server) handleSlotForceRefresh(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadGateway, "主动防老化刷新失败："+humanizeTunnelError(err))
 		return
 	}
+	s.clearSlotSpeedtest(slotID)
 	writeJSON(w, http.StatusOK, snap)
 }
 
@@ -710,7 +875,8 @@ func (s *Server) handleRecoveryPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.CooldownBaseMin < 5 || req.CooldownBaseMin > 120 {
-		req.CooldownBaseMin = 15
+		writeErr(w, http.StatusBadRequest, "节点失败基础冷却时长需在 5～120 分钟之间")
+		return
 	}
 
 	s.opMu.Lock()
@@ -737,6 +903,9 @@ func (s *Server) handleRecoveryPut(w http.ResponseWriter, r *http.Request) {
 			DegradedIntervalSec: cur.DegradedIntervalSec,
 			FailThreshold:       cur.FailThreshold,
 		})
+	}
+	if s.cfg.Pool != nil {
+		s.cfg.Pool.SetCooldownBaseMin(cur.CooldownBaseMin)
 	}
 	writeJSON(w, http.StatusOK, map[string]int{
 		"max_session_age_min":   cur.MaxSessionAgeMin,
@@ -792,6 +961,39 @@ func (s *Server) handleUpdatesRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleSystemBackup(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Store == nil {
+		writeErr(w, http.StatusServiceUnavailable, "存储未初始化")
+		return
+	}
+	tmpFile, err := os.CreateTemp("", "aimili-backup-*.db")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "创建备份临时文件失败")
+		return
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer os.Remove(tmpPath)
+
+	if err := s.cfg.Store.BackupToFile(r.Context(), tmpPath); err != nil {
+		writeErr(w, http.StatusInternalServerError, "导出一致性数据库备份失败："+err.Error())
+		return
+	}
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取备份文件失败")
+		return
+	}
+	defer f.Close()
+
+	filename := fmt.Sprintf("aimili-gateway-backup-%s.db", time.Now().UTC().Format("20060102-150405"))
+	w.Header().Set("Content-Type", "application/x-sqlite3")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, f)
 }
 
 func (s *Server) handleUpdatesConfig(w http.ResponseWriter, r *http.Request) {

@@ -124,12 +124,13 @@ func main() {
 
 	collector := pool.NewCollector(nil, nil)
 	poolMgr := pool.NewManager(pool.ManagerOptions{
-		Capacity:    routerCfg.PoolCapacity,
-		Collector:   collector,
-		Provider:    provider,
-		Store:       st,
-		Limiter:     limiter,
-		MemoryGuard: memGuard,
+		Capacity:        routerCfg.PoolCapacity,
+		CooldownBaseMin: routerCfg.CooldownBaseMin,
+		Collector:       collector,
+		Provider:        provider,
+		Store:           st,
+		Limiter:         limiter,
+		MemoryGuard:     memGuard,
 	})
 	if err := poolMgr.LoadState(ctx); err != nil {
 		log.Printf("[WARN] load pool state: %v", err)
@@ -210,16 +211,11 @@ func main() {
 		},
 	})
 
-	// Background pool refresh + 45m anti-aging & adaptive maintenance loop.
+	// Fast boot & decoupled background loops:
+	// 1) Immediately restore persisted active exits from SQLite history before waiting for a full upstream CSV refresh;
+	// 2) Keep high-priority 20s exit maintenance completely independent from slow 20m candidate pool refreshes.
 	go func() {
 		t0 := time.Now()
-		list, err := poolMgr.Refresh(ctx)
-		if err != nil {
-			log.Printf("[WARN] initial pool refresh: %v", err)
-		} else {
-			log.Printf("[POOL] initial refresh ready: candidates=%d elapsed=%s", len(list), time.Since(t0).Round(time.Millisecond))
-		}
-		t1 := time.Now()
 		slotRouter.MaintainOnce(ctx)
 		snap := slotRouter.Snapshot()
 		activeCnt := 0
@@ -228,24 +224,41 @@ func main() {
 				activeCnt++
 			}
 		}
-		log.Printf("[ROUTER] initial slots ready: active=%d/%d shared_standbys=%d elapsed=%s",
-			activeCnt, snap.ActiveSlotCount, len(snap.SharedStandbys), time.Since(t1).Round(time.Millisecond))
+		log.Printf("[ROUTER] fast boot restore ready: active=%d/%d shared_standbys=%d elapsed=%s",
+			activeCnt, snap.ActiveSlotCount, len(snap.SharedStandbys), time.Since(t0).Round(time.Millisecond))
 
 		maintTicker := time.NewTicker(20 * time.Second)
-		replenishTicker := time.NewTicker(60 * time.Second)
-		refreshTicker := time.NewTicker(20 * time.Minute)
 		defer maintTicker.Stop()
-		defer replenishTicker.Stop()
-		defer refreshTicker.Stop()
-
-		lastAutoReplenish := make(map[string]time.Time)
-
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-maintTicker.C:
 				slotRouter.MaintainOnce(ctx)
+			}
+		}
+	}()
+
+	go func() {
+		t0 := time.Now()
+		list, err := poolMgr.Refresh(ctx)
+		if err != nil {
+			log.Printf("[WARN] initial pool refresh: %v", err)
+		} else {
+			log.Printf("[POOL] initial refresh ready: candidates=%d elapsed=%s", len(list), time.Since(t0).Round(time.Millisecond))
+			slotRouter.MaintainOnce(ctx)
+		}
+
+		replenishTicker := time.NewTicker(60 * time.Second)
+		refreshTicker := time.NewTicker(20 * time.Minute)
+		defer replenishTicker.Stop()
+		defer refreshTicker.Stop()
+
+		lastAutoReplenish := make(map[string]time.Time)
+		for {
+			select {
+			case <-ctx.Done():
+				return
 			case <-replenishTicker.C:
 				if memGuard.AllowLowPriority() != nil {
 					continue
@@ -270,6 +283,8 @@ func main() {
 					}
 				}
 			case <-refreshTicker.C:
+				now := time.Now().UTC()
+				_, _, _ = st.PruneExpiredV2Caches(ctx, now.Add(-24*time.Hour), now)
 				if memGuard.AllowLowPriority() == nil {
 					if cands, rerr := poolMgr.Refresh(ctx); rerr == nil {
 						log.Printf("[POOL] scheduled refresh complete: candidates=%d", len(cands))

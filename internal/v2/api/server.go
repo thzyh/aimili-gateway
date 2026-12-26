@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -125,6 +127,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v2/auth/logout", s.requireAuth(s.handleLogout))
 	s.mux.HandleFunc("GET /api/v2/auth/me", s.requireAuth(s.handleMe))
 	s.mux.HandleFunc("POST /api/v2/auth/password", s.requireAuth(s.handleChangePassword))
+	s.mux.HandleFunc("GET /api/v2/auth/sessions", s.requireAuth(s.handleSessionsList))
+	s.mux.HandleFunc("DELETE /api/v2/auth/sessions/{id}", s.requireAuth(s.handleSessionRevoke))
+	s.mux.HandleFunc("POST /api/v2/auth/sessions/revoke-others", s.requireAuth(s.handleSessionsRevokeOthers))
 
 	s.mux.HandleFunc("GET /api/v2/nettest/ping", s.requireAuth(s.handleNettestPing))
 	s.mux.HandleFunc("GET /api/v2/nettest/down", s.requireAuth(s.handleNettestDown))
@@ -174,6 +179,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v2/updates/apply", s.requireAuth(s.handleUpdatesApply))
 	s.mux.HandleFunc("POST /api/v2/updates/rollback", s.requireAuth(s.handleUpdatesRollback))
 	s.mux.HandleFunc("PUT /api/v2/updates/config", s.requireAuth(s.handleUpdatesConfig))
+	s.mux.HandleFunc("GET /api/v2/system/backup", s.requireAuth(s.handleSystemBackup))
 
 	s.mux.HandleFunc("GET /api/v2/subscriptions/info", s.requireAuth(s.handleSubscriptionInfo))
 	s.mux.HandleFunc("PUT /api/v2/subscriptions/settings", s.requireAuth(s.handleSubscriptionSettings))
@@ -230,7 +236,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeErr(w, http.StatusUnauthorized, "未登录或会话已失效")
 			return
 		}
-		_ = s.cfg.Store.TouchSession(r.Context(), sess.ID, time.Now().UTC())
+		_ = s.cfg.Store.TouchSessionActivity(r.Context(), sess.ID, time.Now().UTC(), extractClientIP(r), sanitizeUserAgent(r.UserAgent()))
 		next(w, r)
 	}
 }
@@ -296,6 +302,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err := s.cfg.Store.CreateSession(r.Context(), store.Session{
 		TokenHash:     sha256.Sum256([]byte(tokenStr)),
 		CSRFTokenHash: sha256.Sum256([]byte(csrfStr)),
+		ClientIP:      clientIP,
+		UserAgent:     sanitizeUserAgent(r.UserAgent()),
 		CreatedAt:     now,
 		LastActiveAt:  now,
 		ExpiresAt:     now.Add(sessionTTL),
@@ -343,7 +351,16 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 			username = admin.Username
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"username": username})
+	usingInitial := false
+	if strings.TrimSpace(s.cfg.DataDir) != "" {
+		if _, err := os.Stat(filepath.Join(s.cfg.DataDir, "initial-admin.txt")); err == nil {
+			usingInitial = true
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"username":               username,
+		"using_initial_password": usingInitial,
+	})
 }
 
 // OverviewPayload is the unified telemetry & slot snapshot returned by GET /api/v2/overview and SSE.
@@ -508,17 +525,31 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	ticker := time.NewTicker(s.cfg.SSEInterval)
 	defer ticker.Stop()
+	authTicker := time.NewTicker(30 * time.Second)
+	defer authTicker.Stop()
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-authTicker.C:
+			if s.cfg.Store != nil {
+				if _, ok := s.currentRequestSession(r); !ok {
+					return
+				}
+			}
 		case <-ticker.C:
 			if !sendFrame() {
 				return
 			}
 		}
 	}
+}
+
+func (s *Server) clearSlotSpeedtest(slotID string) {
+	s.speedMu.Lock()
+	delete(s.slotSpeedtests, slotID)
+	s.speedMu.Unlock()
 }
 
 func (s *Server) handleSlotReplace(w http.ResponseWriter, r *http.Request) {
@@ -539,6 +570,7 @@ func (s *Server) handleSlotReplace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, "替换节点失败（原健康出口已保留）："+humanizeTunnelError(err))
 		return
 	}
+	s.clearSlotSpeedtest(slotID)
 	writeJSON(w, http.StatusOK, snap)
 }
 
@@ -553,6 +585,7 @@ func (s *Server) handleSlotSwap(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "热备互换失败："+humanizeTunnelError(err))
 		return
 	}
+	s.clearSlotSpeedtest(slotID)
 	writeJSON(w, http.StatusOK, snap)
 }
 
@@ -690,13 +723,21 @@ func (s *Server) handleStandbyMode(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Pool != nil {
 		cur.PoolCapacity = s.cfg.Pool.SetCapacity(cur.PoolCapacity)
 	}
-	if err := EnsureInboundSlots(r.Context(), s.cfg.Store, cur.SlotCount); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if s.cfg.Inbound != nil {
-		if slots, err := s.cfg.Store.ListV2InboundSlots(r.Context()); err == nil {
-			_ = s.cfg.Inbound.ApplySlots(r.Context(), slots)
+	if cur.SlotCount != prevSlots {
+		if err := EnsureInboundSlots(r.Context(), s.cfg.Store, cur.SlotCount); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if s.cfg.Inbound != nil {
+			slots, err := s.cfg.Store.ListV2InboundSlots(r.Context())
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if err := s.cfg.Inbound.ApplySlots(r.Context(), slots); err != nil {
+				writeErr(w, http.StatusInternalServerError, "应用入站槽位变更失败："+err.Error())
+				return
+			}
 		}
 	}
 	if err := s.cfg.Store.SaveV2RouterSettings(r.Context(), cur); err != nil {

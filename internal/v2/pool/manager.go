@@ -39,20 +39,24 @@ type CatalogCacheStore interface {
 	GetV2CatalogCache(ctx context.Context) (store.V2CatalogCacheRecord, bool, error)
 }
 
+const defaultL2VerifyTTL = 60 * time.Minute
+
 // ManagerOptions configures the L0 -> L1 -> L2 candidate pool manager.
 type ManagerOptions struct {
-	Capacity       int
-	L1MaxTargets   int
-	L1ProbeTimeout time.Duration
-	L1Concurrency  int
-	L2MaxVerify    int
-	Collector      *Collector
-	Enricher       *Enricher
-	Provider       tunnel.Provider
-	Store          PoolStore
-	Limiter        *tunnel.ConcurrencyLimiter
-	MemoryGuard    *tunnel.MemoryGuard
-	NowFunc        func() time.Time
+	Capacity        int
+	CooldownBaseMin int
+	L1MaxTargets    int
+	L1ProbeTimeout  time.Duration
+	L1Concurrency   int
+	L2MaxVerify     int
+	L2VerifyTTL     time.Duration
+	Collector       *Collector
+	Enricher        *Enricher
+	Provider        tunnel.Provider
+	Store           PoolStore
+	Limiter         *tunnel.ConcurrencyLimiter
+	MemoryGuard     *tunnel.MemoryGuard
+	NowFunc         func() time.Time
 	// Optional hook for deterministic L1 TCP port probing in tests.
 	l1ProbeFn func(ctx context.Context, node tunnel.CandidateNode) (openPort int, rtt time.Duration, ok bool)
 }
@@ -80,6 +84,12 @@ type Manager struct {
 func NewManager(opts ManagerOptions) *Manager {
 	if opts.Capacity <= 0 {
 		opts.Capacity = 72
+	}
+	if opts.CooldownBaseMin <= 0 {
+		opts.CooldownBaseMin = 10
+	}
+	if opts.L2VerifyTTL <= 0 {
+		opts.L2VerifyTTL = defaultL2VerifyTTL
 	}
 	if opts.L1MaxTargets <= 0 {
 		opts.L1MaxTargets = 160
@@ -116,6 +126,21 @@ func NewManager(opts ManagerOptions) *Manager {
 
 func (m *Manager) bumpRevisionLocked() {
 	m.revision++
+}
+
+// SetCooldownBaseMin updates the base failure cooldown duration (in minutes) used for
+// tiered cross-slot cooldown escalation.
+func (m *Manager) SetCooldownBaseMin(baseMin int) int {
+	if baseMin < 5 {
+		baseMin = 5
+	}
+	if baseMin > 120 {
+		baseMin = 120
+	}
+	m.mu.Lock()
+	m.opts.CooldownBaseMin = baseMin
+	m.mu.Unlock()
+	return baseMin
 }
 
 // Capacity returns the current maximum candidate pool size.
@@ -407,8 +432,9 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 			if entry.L2TTFBMs == 0 && prev.L2TTFBMs > 0 {
 				entry.L2TTFBMs = prev.L2TTFBMs
 			}
-			if prev.L2Verified {
+			if prev.L2Verified && !prev.L2VerifiedAt.IsZero() && now.Sub(prev.L2VerifiedAt) <= m.opts.L2VerifyTTL {
 				entry.L2Verified = true
+				entry.L2VerifiedAt = prev.L2VerifiedAt
 			}
 			if entry.ExitIP == "" && prev.ExitIP != "" {
 				entry.ExitIP = prev.ExitIP
@@ -621,8 +647,9 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 	for _, c := range probed {
 		probedIDs[c.NodeID] = true
 		if prev, exists := mergedMap[c.NodeID]; exists {
-			if prev.L2Verified && !c.L2Verified {
+			if prev.L2Verified && !c.L2Verified && !prev.L2VerifiedAt.IsZero() && now.Sub(prev.L2VerifiedAt) <= m.opts.L2VerifyTTL {
 				c.L2Verified = true
+				c.L2VerifiedAt = prev.L2VerifiedAt
 				if c.L2TTFBMs == 0 {
 					c.L2TTFBMs = prev.L2TTFBMs
 				}
@@ -870,9 +897,12 @@ func (m *Manager) runL2Verify(ctx context.Context, list []CandidateEntry, now ti
 		if list[i].InCooldown {
 			continue
 		}
-		if list[i].L2Verified {
+		if list[i].L2Verified && !list[i].L2VerifiedAt.IsZero() && now.Sub(list[i].L2VerifiedAt) <= m.opts.L2VerifyTTL {
 			verified++
 			continue
+		}
+		if list[i].L2Verified {
+			list[i].L2Verified = false
 		}
 		if err := m.opts.MemoryGuard.AllowLowPriority(); err != nil {
 			return
@@ -889,6 +919,7 @@ func (m *Manager) runL2Verify(ctx context.Context, list []CandidateEntry, now ti
 			cancel()
 			if perr == nil {
 				list[i].L2Verified = true
+				list[i].L2VerifiedAt = now
 				if strings.TrimSpace(probe.ExitIP) != "" {
 					list[i].ExitIP = strings.TrimSpace(probe.ExitIP)
 				}
@@ -941,10 +972,12 @@ func (m *Manager) recordProbeOutcome(ctx context.Context, entry CandidateEntry, 
 	h.LastSeenAt = now
 	if ok {
 		h.RecentOK++
-		h.LastTwoOK = h.RecentOK >= 2 && (h.RecentChecks == h.RecentOK || h.LastTwoOK || h.RecentChecks >= 2)
-		if h.RecentChecks == 1 {
-			h.LastTwoOK = false
+		if h.ConsecOK == 0 && h.LastTwoOK {
+			// Legacy row upgraded from schema without consec_ok column.
+			h.ConsecOK = 2
 		}
+		h.ConsecOK++
+		h.LastTwoOK = h.ConsecOK >= 2
 		ms := ttfb.Milliseconds()
 		if ms <= 0 {
 			ms = 1
@@ -971,6 +1004,7 @@ func (m *Manager) recordProbeOutcome(ctx context.Context, entry CandidateEntry, 
 					updatedCand = true
 				}
 				m.candidates[i].L2Verified = true
+				m.candidates[i].L2VerifiedAt = now
 				m.candidates[i].L2TTFBMs = ms
 				m.candidates[i].RecentChecks = h.RecentChecks
 				m.candidates[i].RecentOK = h.RecentOK
@@ -987,6 +1021,7 @@ func (m *Manager) recordProbeOutcome(ctx context.Context, entry CandidateEntry, 
 			m.bumpRevisionLocked()
 		}
 	} else {
+		h.ConsecOK = 0
 		h.LastTwoOK = false
 	}
 	m.history[entry.NodeID] = h
@@ -1052,12 +1087,17 @@ func (m *Manager) RecordFailure(ctx context.Context, nodeID, reason string) stor
 	rec := m.cooldowns[nodeID]
 	rec.NodeID = nodeID
 	rec.FailCount++
-	rec.CooldownUntil = now.Add(CooldownDurationForFailures(rec.FailCount))
+	baseMin := m.opts.CooldownBaseMin
+	if baseMin <= 0 {
+		baseMin = 10
+	}
+	rec.CooldownUntil = now.Add(CooldownDurationForFailuresWithBase(rec.FailCount, baseMin))
 	rec.LastReason = reason
 	rec.UpdatedAt = now
 	m.cooldowns[nodeID] = rec
 	if h, ok := m.history[nodeID]; ok {
 		h.RecentChecks++
+		h.ConsecOK = 0
 		h.LastTwoOK = false
 		h.LastSeenAt = now
 		m.history[nodeID] = h

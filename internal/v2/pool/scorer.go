@@ -17,16 +17,34 @@ var TieredCooldownDurations = []time.Duration{
 	24 * time.Hour,
 }
 
-// CooldownDurationForFailures maps consecutive failure count (1-indexed) to a cooldown duration.
+// CooldownDurationForFailures maps consecutive failure count (1-indexed) to a cooldown duration
+// using the default 10-minute base tier (10m -> 1h -> 6h -> 24h).
 func CooldownDurationForFailures(failCount int) time.Duration {
-	if failCount <= 1 {
-		return TieredCooldownDurations[0]
+	return CooldownDurationForFailuresWithBase(failCount, 10)
+}
+
+// CooldownDurationForFailuresWithBase scales escalating cooldown tiers from baseMin
+// (1x -> 6x -> 36x -> 144x, capped at 24h).
+func CooldownDurationForFailuresWithBase(failCount, baseMin int) time.Duration {
+	if baseMin < 5 {
+		baseMin = 10
 	}
+	if baseMin > 120 {
+		baseMin = 120
+	}
+	multipliers := []int{1, 6, 36, 144}
 	idx := failCount - 1
-	if idx >= len(TieredCooldownDurations) {
-		idx = len(TieredCooldownDurations) - 1
+	if idx < 0 {
+		idx = 0
 	}
-	return TieredCooldownDurations[idx]
+	if idx >= len(multipliers) {
+		idx = len(multipliers) - 1
+	}
+	d := time.Duration(baseMin*multipliers[idx]) * time.Minute
+	if d > 24*time.Hour {
+		d = 24 * time.Hour
+	}
+	return d
 }
 
 // CountryAvailability summarizes official upstream counts and local probe results per country.
@@ -57,6 +75,7 @@ type CandidateEntry struct {
 	L1RTTMs        int64      `json:"l1_rtt_ms,omitempty"`
 	L2TTFBMs       int64      `json:"l2_ttfb_ms,omitempty"`
 	L2Verified     bool       `json:"l2_verified"`
+	L2VerifiedAt   time.Time  `json:"l2_verified_at,omitempty"`
 	RecalledHome   bool       `json:"recalled_home,omitempty"`
 	Favorite       bool       `json:"favorite"`
 	FavoriteNote   string     `json:"favorite_note,omitempty"`

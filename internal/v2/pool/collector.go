@@ -16,11 +16,11 @@ import (
 	"github.com/thzyh/aimili-gateway/internal/v2/tunnel"
 )
 
-// DefaultSources lists official VPN Gate CSV endpoints (HTTP + HTTPS) followed by
+// DefaultSources lists official VPN Gate CSV endpoints (HTTPS first, HTTP fallback) followed by
 // verified hourly GitHub/jsDelivr CSV snapshot mirrors.
 var DefaultSources = []string{
-	"http://www.vpngate.net/api/iphone/",
 	"https://www.vpngate.net/api/iphone/",
+	"http://www.vpngate.net/api/iphone/",
 	"https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
 	"https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/data/vpngate.csv",
 }

@@ -50,6 +50,7 @@ const checkedTimeLabel = computed(() => {
 
 const riskColorClass = computed(() => {
   const lvl = report.value?.risk_level
+  if (lvl === 'unknown') return 'text-[#8EA9C9]'
   if (lvl === 'high') return 'text-[#FF4D7D]'
   if (lvl === 'medium') return 'text-[#FFB84D]'
   return 'text-[#00FF9D]'
@@ -57,6 +58,7 @@ const riskColorClass = computed(() => {
 
 const riskBarColorClass = computed(() => {
   const lvl = report.value?.risk_level
+  if (lvl === 'unknown') return 'bg-[#5B7699]'
   if (lvl === 'high') return 'bg-[#FF4D7D]'
   if (lvl === 'medium') return 'bg-[#FFB84D]'
   return 'bg-[#00FF9D]'
@@ -64,9 +66,15 @@ const riskBarColorClass = computed(() => {
 
 const riskBadgeClass = computed(() => {
   const lvl = report.value?.risk_level
+  if (lvl === 'unknown') return 'border-[#8EA9C9]/35 bg-[#071124] text-[#8EA9C9]'
   if (lvl === 'high') return 'border-[#FF4D7D]/45 bg-[#FF4D7D]/15 text-[#FF85A5]'
   if (lvl === 'medium') return 'border-[#FFB84D]/45 bg-[#FFB84D]/15 text-[#FFB84D]'
   return 'border-[#00FF9D]/45 bg-[#00FF9D]/14 text-[#00FF9D]'
+})
+
+const hasRiskScore = computed(() => {
+  const r = report.value
+  return Boolean(r && r.risk_level !== 'unknown' && typeof r.composite_risk_score === 'number' && r.composite_risk_score >= 0)
 })
 
 const networkBadgeClass = computed(() => {
@@ -487,15 +495,15 @@ onUnmounted(() => {
               </div>
               <div class="mt-2 flex items-baseline gap-2">
                 <span class="tabular-nums text-2xl font-bold" :class="riskColorClass">
-                  {{ report.composite_risk_score }}
+                  {{ hasRiskScore ? report.composite_risk_score : '—' }}
                 </span>
-                <span class="text-xs text-[#5B7699]">/ 100</span>
+                <span v-if="hasRiskScore" class="text-xs text-[#5B7699]">/ 100</span>
               </div>
               <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#132342]">
                 <div
                   class="h-full rounded-full transition-all"
                   :class="riskBarColorClass"
-                  :style="{ width: `${Math.max(4, Math.min(100, report.composite_risk_score))}%` }"
+                  :style="{ width: hasRiskScore ? `${Math.max(4, Math.min(100, report.composite_risk_score))}%` : '0%' }"
                 />
               </div>
               <div class="mt-2 flex flex-wrap items-center gap-1.5">
@@ -506,7 +514,7 @@ onUnmounted(() => {
                   {{ report.risk_level_label }}
                 </span>
                 <span class="tabular-nums text-[10px] text-[#8EA9C9]">
-                  代理命中 {{ report.proxy_hits }}/{{ report.sources_ok }}
+                  {{ report.sources_ok > 0 ? `代理命中 ${report.proxy_hits}/${report.sources_ok}` : '暂无有效证据' }}
                 </span>
               </div>
             </div>

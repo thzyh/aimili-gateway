@@ -99,7 +99,27 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	return s.db.Close()
+	if err := s.db.Close(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// BackupToFile writes a self-contained, WAL-consistent SQLite snapshot via VACUUM INTO.
+func (s *Store) BackupToFile(ctx context.Context, dstPath string) error {
+	if s == nil || s.db == nil {
+		return errors.New("database is not open")
+	}
+	clean := filepath.Clean(strings.TrimSpace(dstPath))
+	if clean == "" {
+		return errors.New("backup destination path is required")
+	}
+	_ = os.Remove(clean)
+	escaped := strings.ReplaceAll(clean, "'", "''")
+	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
+		return fmt.Errorf("vacuum backup: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) SchemaVersion(ctx context.Context) (int, error) {

@@ -155,19 +155,17 @@ setup_os_slim() {
   before_avail="$(free -m | awk '/^Mem:/ {print $7}')"
   log "开始执行 OS 层零成本瘦身（当前内存：已用 ${before_used} MiB / 可用 ${before_avail} MiB / 总计 ${mem_mb} MiB）..."
 
-  # 安全停用并屏蔽纯冗余后台服务（绝不触碰 ssh/networkd/resolved/timesyncd/ufw）
+  # 安全停用并屏蔽纯冗余后台服务（保留 ssh/networkd/resolved/timesyncd/ufw 与系统安全自动更新）
   local slim_units=(
     multipathd.service multipathd.socket
     ModemManager.service
     udisks2.service
-    unattended-upgrades.service
     packagekit.service
     fwupd.service fwupd-refresh.timer
     snapd.service snapd.socket snapd.seeded.service
     polkit.service
     rsyslog.service syslog.socket
     do-agent.service
-    apt-daily.timer apt-daily-upgrade.timer
     motd-news.timer
   )
 
@@ -356,17 +354,14 @@ DL_EXTRA=()
 log "正在下载 ${ASSET_NAME}..."
 gh_curl "$BIN_URL" "${DL_EXTRA[@]}" -o "${TMP_DIR}/${ASSET_NAME}"
 
-if [[ -n "$CKSUM_URL" ]]; then
-  log "正在下载并校验 SHA256SUMS..."
-  gh_curl "$CKSUM_URL" "${DL_EXTRA[@]}" -o "${TMP_DIR}/SHA256SUMS"
-  EXPECTED_SHA="$(awk -v f="$ASSET_NAME" '{gsub(/^\*/, "", $2); if ($2 == f) {print $1; exit}}' "${TMP_DIR}/SHA256SUMS")"
-  [[ -n "$EXPECTED_SHA" ]] || die "SHA256SUMS 中未找到 ${ASSET_NAME} 的校验值"
-  ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET_NAME}" | awk '{print $1}')"
-  [[ "${ACTUAL_SHA,,}" == "${EXPECTED_SHA,,}" ]] || die "SHA256 校验失败！预期=${EXPECTED_SHA} 实际=${ACTUAL_SHA}"
-  ok "SHA256 校验通过 (${ACTUAL_SHA:0:12}...)"
-else
-  warn "当前 Release 未提供 SHA256SUMS，跳过哈希校验"
-fi
+[[ -n "$CKSUM_URL" ]] || die "Release ${TAG_NAME} 缺少 SHA256SUMS 校验文件，已中止安装"
+log "正在下载并校验 SHA256SUMS..."
+gh_curl "$CKSUM_URL" "${DL_EXTRA[@]}" -o "${TMP_DIR}/SHA256SUMS"
+EXPECTED_SHA="$(awk -v f="$ASSET_NAME" '{gsub(/^\*/, "", $2); if ($2 == f) {print $1; exit}}' "${TMP_DIR}/SHA256SUMS")"
+[[ -n "$EXPECTED_SHA" ]] || die "SHA256SUMS 中未找到 ${ASSET_NAME} 的校验值"
+ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET_NAME}" | awk '{print $1}')"
+[[ "${ACTUAL_SHA,,}" == "${EXPECTED_SHA,,}" ]] || die "SHA256 校验失败！预期=${EXPECTED_SHA} 实际=${ACTUAL_SHA}"
+ok "SHA256 校验通过 (${ACTUAL_SHA:0:12}...)"
 
 chmod 755 "${TMP_DIR}/${ASSET_NAME}"
 "${TMP_DIR}/${ASSET_NAME}" --version || die "二进制冒烟自检失败"

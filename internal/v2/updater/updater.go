@@ -147,10 +147,16 @@ func NewManager(opts Options) *Manager {
 }
 
 // UpdateConfig updates the target GitHub repo and optional read-only access token.
+// Changing the target repository clears previously cached release metadata.
 func (m *Manager) UpdateConfig(repo, token string) {
 	m.mu.Lock()
-	if strings.TrimSpace(repo) != "" {
-		m.repo = strings.TrimSpace(repo)
+	nextRepo := strings.TrimSpace(repo)
+	if nextRepo != "" && nextRepo != m.repo {
+		m.repo = nextRepo
+		m.latest = nil
+		m.asset = nil
+		m.checksumAsset = nil
+		m.lastError = ""
 	}
 	m.token = strings.TrimSpace(token)
 	m.mu.Unlock()
@@ -356,13 +362,15 @@ func (m *Manager) Apply(ctx context.Context) (Status, error) {
 		m.mu.Unlock()
 	}()
 
-	expectedSHA := ""
-	if cksum != nil {
-		sha, err := m.fetchExpectedSHA256(ctx, *cksum, asset.Name, token)
-		if err != nil {
-			return m.Status(), fmt.Errorf("获取 SHA256 校验文件失败：%w", err)
-		}
-		expectedSHA = sha
+	if cksum == nil {
+		return m.Status(), errors.New("目标发布版本缺少 SHA256SUMS 校验文件，已拒绝无校验升级")
+	}
+	expectedSHA, err := m.fetchExpectedSHA256(ctx, *cksum, asset.Name, token)
+	if err != nil {
+		return m.Status(), fmt.Errorf("获取 SHA256 校验文件失败：%w", err)
+	}
+	if strings.TrimSpace(expectedSHA) == "" {
+		return m.Status(), errors.New("SHA256SUMS 未包含目标二进制校验值，已拒绝升级")
 	}
 
 	dir := filepath.Dir(m.binaryPath)
@@ -401,12 +409,17 @@ func (m *Manager) Apply(ctx context.Context) (Status, error) {
 		return m.Status(), err
 	}
 
-	// Smoke-test the downloaded binary before touching the live executable.
+	// Smoke-test the downloaded binary and verify reported version matches target release tag.
 	smokeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	out, err := exec.CommandContext(smokeCtx, tmpPath, "--version").CombinedOutput()
 	cancel()
 	if err != nil {
 		return m.Status(), fmt.Errorf("新版本冒烟自检失败（%v）：%s", err, strings.TrimSpace(string(out)))
+	}
+	smokeText := strings.TrimSpace(string(out))
+	wantVer := strings.TrimPrefix(strings.TrimSpace(latestVer), "v")
+	if wantVer != "" && !strings.Contains(smokeText, wantVer) {
+		return m.Status(), fmt.Errorf("新版本自检版本不匹配：期望包含 %s，实际输出 %q", latestVer, smokeText)
 	}
 
 	// Backup current binary for one-click rollback.

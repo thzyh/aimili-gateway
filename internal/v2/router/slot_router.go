@@ -29,18 +29,61 @@ type liveTunnel struct {
 	node          tunnel.CandidateNode
 	session       tunnel.Session
 	info          tunnel.TunnelInfo
+	establishedAt time.Time
+	dnsCache      *tunnelDNSCache
+
+	metaMu           sync.RWMutex
 	exitIP           string
 	ttfb             time.Duration
-	establishedAt    time.Time
 	lastCheckedAt    time.Time
 	nextAgingRetryAt time.Time
-	dnsCache         *tunnelDNSCache
 
 	activeConns atomic.Int64
 	draining    atomic.Bool
 	drainedCh   chan struct{}
 	drainOnce   sync.Once
 	closeOnce   sync.Once
+}
+
+func (lt *liveTunnel) updateProbe(exitIP string, ttfb time.Duration, checkedAt time.Time) {
+	lt.metaMu.Lock()
+	if strings.TrimSpace(exitIP) != "" {
+		lt.exitIP = strings.TrimSpace(exitIP)
+	}
+	if ttfb > 0 {
+		lt.ttfb = ttfb
+	}
+	if !checkedAt.IsZero() {
+		lt.lastCheckedAt = checkedAt
+	}
+	lt.metaMu.Unlock()
+}
+
+func (lt *liveTunnel) setNextAgingRetryAt(t time.Time) {
+	lt.metaMu.Lock()
+	lt.nextAgingRetryAt = t
+	lt.metaMu.Unlock()
+}
+
+func (lt *liveTunnel) getNextAgingRetryAt() time.Time {
+	lt.metaMu.RLock()
+	t := lt.nextAgingRetryAt
+	lt.metaMu.RUnlock()
+	return t
+}
+
+func (lt *liveTunnel) getLastCheckedAt() time.Time {
+	lt.metaMu.RLock()
+	t := lt.lastCheckedAt
+	lt.metaMu.RUnlock()
+	return t
+}
+
+func (lt *liveTunnel) getExitIP() string {
+	lt.metaMu.RLock()
+	ip := lt.exitIP
+	lt.metaMu.RUnlock()
+	return ip
 }
 
 func newLiveTunnel(gen uint64, node tunnel.CandidateNode, sess tunnel.Session, probe tunnel.ProbeResult, now time.Time) *liveTunnel {
@@ -101,6 +144,11 @@ func (lt *liveTunnel) snapshot(now time.Time) TunnelSnapshot {
 	if age < 0 {
 		age = 0
 	}
+	lt.metaMu.RLock()
+	exitIP := lt.exitIP
+	ttfb := lt.ttfb
+	lastChecked := lt.lastCheckedAt
+	lt.metaMu.RUnlock()
 	return TunnelSnapshot{
 		Generation:    lt.generation,
 		NodeID:        lt.node.ID,
@@ -109,11 +157,11 @@ func (lt *liveTunnel) snapshot(now time.Time) TunnelSnapshot {
 		Country:       lt.node.Country,
 		Protocol:      lt.info.Protocol,
 		RemotePort:    lt.info.RemotePort,
-		ExitIP:        lt.exitIP,
-		TTFBMs:        lt.ttfb.Milliseconds(),
+		ExitIP:        exitIP,
+		TTFBMs:        ttfb.Milliseconds(),
 		ActiveConns:   lt.activeConns.Load(),
 		EstablishedAt: lt.establishedAt,
-		LastCheckedAt: lt.lastCheckedAt,
+		LastCheckedAt: lastChecked,
 		AgeSeconds:    age,
 	}
 }
@@ -413,13 +461,13 @@ func (r *SlotRouter) notifySlotBound(slotID string, oldLT, newLT *liveTunnel, re
 	oldIP := "none"
 	oldID := ""
 	if oldLT != nil {
-		oldIP = oldLT.exitIP
+		oldIP = oldLT.getExitIP()
 		if oldIP == "" {
 			oldIP = oldLT.node.IP
 		}
 		oldID = oldLT.node.ID
 	}
-	newIP := newLT.exitIP
+	newIP := newLT.getExitIP()
 	if newIP == "" {
 		newIP = newLT.node.IP
 	}
@@ -952,7 +1000,8 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 	failThresh := r.opts.FailThreshold
 	r.mu.RUnlock()
 
-	if now.Sub(active.establishedAt) >= maxAge && (active.nextAgingRetryAt.IsZero() || !now.Before(active.nextAgingRetryAt)) {
+	nextRetry := active.getNextAgingRetryAt()
+	if now.Sub(active.establishedAt) >= maxAge && (nextRetry.IsZero() || !now.Before(nextRetry)) {
 		// Prefer seamless same-node session refresh to preserve exit IP & country unless desired country changed.
 		slot.mu.Lock()
 		desired := slot.desiredCountry
@@ -965,15 +1014,15 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 			// Crucial stability guard: many residential home routers reject a 2nd concurrent SoftEther
 			// session while the 1st is still live. Verify the existing tunnel BEFORE ever changing IP!
 			if probe, perr := r.provider.VerifyExit(ctx, active.session); perr == nil {
+				active.updateProbe(probe.ExitIP, probe.TTFB, probe.CheckedAt)
+				active.setNextAgingRetryAt(now.Add(10 * time.Minute))
 				slot.mu.Lock()
-				active.exitIP = probe.ExitIP
-				active.ttfb = probe.TTFB
-				active.lastCheckedAt = probe.CheckedAt
-				active.nextAgingRetryAt = now.Add(10 * time.Minute)
-				slot.health = HealthHealthy
-				slot.consecFailures = 0
-				slot.lastError = ""
-				slot.lastCheckAt = now
+				if slot.active.Load() == active {
+					slot.health = HealthHealthy
+					slot.consecFailures = 0
+					slot.lastError = ""
+					slot.lastCheckAt = now
+				}
 				slot.mu.Unlock()
 				log.Printf("[ROUTER] %s aging same-node redial skipped: existing tunnel still healthy (keeping ip=%s, retry in 10m)", slotID, probe.ExitIP)
 				return
@@ -1010,15 +1059,15 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 	probe, err := r.provider.VerifyExit(ctx, active.session)
 	if err == nil {
 		curTraffic := slot.txBytes.Load() + slot.rxBytes.Load()
+		active.updateProbe(probe.ExitIP, probe.TTFB, probe.CheckedAt)
 		slot.mu.Lock()
-		active.exitIP = probe.ExitIP
-		active.ttfb = probe.TTFB
-		active.lastCheckedAt = probe.CheckedAt
-		slot.health = HealthHealthy
-		slot.consecFailures = 0
-		slot.lastError = ""
-		slot.lastCheckAt = now
-		slot.lastTrafficBytes = curTraffic
+		if slot.active.Load() == active {
+			slot.health = HealthHealthy
+			slot.consecFailures = 0
+			slot.lastError = ""
+			slot.lastCheckAt = now
+			slot.lastTrafficBytes = curTraffic
+		}
 		slot.mu.Unlock()
 		if r.opts.OnNodeSucceeded != nil && active.node.ID != "" {
 			r.opts.OnNodeSucceeded(active.node.ID, probe.ExitIP, probe.TTFB)
@@ -1114,14 +1163,14 @@ func (r *SlotRouter) maintainSharedStandbys(ctx context.Context, target int, now
 	maxAge := r.opts.MaxSessionAge
 	r.mu.Unlock()
 
-	var kept []*liveTunnel
 	var expired []*liveTunnel
 	for _, st := range current {
 		if now.Sub(st.establishedAt) >= maxAge {
 			expired = append(expired, st)
 			continue
 		}
-		if r.provider != nil && (st.lastCheckedAt.IsZero() || now.Sub(st.lastCheckedAt) >= healthyInt) {
+		lastChecked := st.getLastCheckedAt()
+		if r.provider != nil && (lastChecked.IsZero() || now.Sub(lastChecked) >= healthyInt) {
 			probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			probe, perr := r.provider.VerifyExit(probeCtx, st.session)
 			cancel()
@@ -1132,17 +1181,27 @@ func (r *SlotRouter) maintainSharedStandbys(ctx context.Context, target int, now
 				}
 				continue
 			}
-			st.exitIP = probe.ExitIP
-			st.ttfb = probe.TTFB
-			st.lastCheckedAt = now
+			st.updateProbe(probe.ExitIP, probe.TTFB, now)
 		}
-		kept = append(kept, st)
 	}
 	if len(expired) > 0 {
-		r.mu.Lock()
-		r.sharedStandbys = kept
-		r.mu.Unlock()
+		expiredSet := make(map[*liveTunnel]bool, len(expired))
 		for _, lt := range expired {
+			expiredSet[lt] = true
+		}
+		var actuallyRemoved []*liveTunnel
+		r.mu.Lock()
+		filtered := make([]*liveTunnel, 0, len(r.sharedStandbys))
+		for _, st := range r.sharedStandbys {
+			if expiredSet[st] {
+				actuallyRemoved = append(actuallyRemoved, st)
+				continue
+			}
+			filtered = append(filtered, st)
+		}
+		r.sharedStandbys = filtered
+		r.mu.Unlock()
+		for _, lt := range actuallyRemoved {
 			r.retireTunnel(lt)
 		}
 	}
@@ -1206,24 +1265,25 @@ func (r *SlotRouter) refillDedicatedStandbys(ctx context.Context, order []string
 				continue
 			}
 		}
-		if st != nil && r.provider != nil && (st.lastCheckedAt.IsZero() || now.Sub(st.lastCheckedAt) >= healthyInt) {
-			probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			probe, perr := r.provider.VerifyExit(probeCtx, st.session)
-			cancel()
-			if perr == nil {
-				st.exitIP = probe.ExitIP
-				st.ttfb = probe.TTFB
-				st.lastCheckedAt = now
-				continue
-			}
-			// Retire dead dedicated standby and refill cleanly below.
-			deadID := st.node.ID
-			if slot.standby.CompareAndSwap(st, nil) {
-				r.retireTunnel(st)
-				st = nil
-			}
-			if r.opts.OnNodeFailed != nil && deadID != "" {
-				r.opts.OnNodeFailed(deadID, "standby_healthcheck: "+perr.Error())
+		if st != nil && r.provider != nil {
+			lastChecked := st.getLastCheckedAt()
+			if lastChecked.IsZero() || now.Sub(lastChecked) >= healthyInt {
+				probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				probe, perr := r.provider.VerifyExit(probeCtx, st.session)
+				cancel()
+				if perr == nil {
+					st.updateProbe(probe.ExitIP, probe.TTFB, now)
+					continue
+				}
+				// Retire dead dedicated standby and refill cleanly below.
+				deadID := st.node.ID
+				if slot.standby.CompareAndSwap(st, nil) {
+					r.retireTunnel(st)
+					st = nil
+				}
+				if r.opts.OnNodeFailed != nil && deadID != "" {
+					r.opts.OnNodeFailed(deadID, "standby_healthcheck: "+perr.Error())
+				}
 			}
 		}
 		if st != nil || r.opts.Supplier == nil || r.opts.MemoryGuard.AllowLowPriority() != nil {
@@ -1363,14 +1423,14 @@ func (r *SlotRouter) SpeedtestSlot(ctx context.Context, slotID string) (tunnel.S
 	if err != nil {
 		return tunnel.SpeedtestResult{}, err
 	}
+	active.updateProbe(res.ExitIP, res.TTFB, res.CheckedAt)
 	slot.mu.Lock()
-	active.exitIP = res.ExitIP
-	active.ttfb = res.TTFB
-	active.lastCheckedAt = res.CheckedAt
-	slot.health = HealthHealthy
-	slot.consecFailures = 0
-	slot.lastError = ""
-	slot.lastCheckAt = r.now()
+	if slot.active.Load() == active {
+		slot.health = HealthHealthy
+		slot.consecFailures = 0
+		slot.lastError = ""
+		slot.lastCheckAt = r.now()
+	}
 	slot.mu.Unlock()
 	return res, nil
 }
@@ -1393,8 +1453,7 @@ func (r *SlotRouter) SpeedtestSharedStandby(ctx context.Context, nodeID string) 
 	if err != nil {
 		return tunnel.SpeedtestResult{}, err
 	}
-	target.ttfb = res.TTFB
-	target.lastCheckedAt = res.CheckedAt
+	target.updateProbe(res.ExitIP, res.TTFB, res.CheckedAt)
 	return res, nil
 }
 
@@ -1414,21 +1473,23 @@ func (r *SlotRouter) CheckSlot(ctx context.Context, slotID string) (TunnelSnapsh
 	now := r.now()
 	if err != nil {
 		slot.mu.Lock()
-		slot.consecFailures++
-		slot.lastError = err.Error()
-		slot.lastCheckAt = now
-		slot.health = HealthDegraded
+		if slot.active.Load() == active {
+			slot.consecFailures++
+			slot.lastError = err.Error()
+			slot.lastCheckAt = now
+			slot.health = HealthDegraded
+		}
 		slot.mu.Unlock()
 		return TunnelSnapshot{}, err
 	}
+	active.updateProbe(probe.ExitIP, probe.TTFB, probe.CheckedAt)
 	slot.mu.Lock()
-	active.exitIP = probe.ExitIP
-	active.ttfb = probe.TTFB
-	active.lastCheckedAt = probe.CheckedAt
-	slot.health = HealthHealthy
-	slot.consecFailures = 0
-	slot.lastError = ""
-	slot.lastCheckAt = now
+	if slot.active.Load() == active {
+		slot.health = HealthHealthy
+		slot.consecFailures = 0
+		slot.lastError = ""
+		slot.lastCheckAt = now
+	}
 	slot.mu.Unlock()
 	return active.snapshot(now), nil
 }
@@ -1475,8 +1536,7 @@ func (r *SlotRouter) SpeedtestDedicatedStandby(ctx context.Context, slotID strin
 	if err != nil {
 		return tunnel.SpeedtestResult{}, err
 	}
-	st.ttfb = res.TTFB
-	st.lastCheckedAt = res.CheckedAt
+	st.updateProbe(res.ExitIP, res.TTFB, res.CheckedAt)
 	return res, nil
 }
 

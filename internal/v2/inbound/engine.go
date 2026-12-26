@@ -165,7 +165,23 @@ func (e *Engine) SocksBlockedCount() int64 {
 	return e.socksGate.BlockedCount()
 }
 
-// ApplySlots synchronizes all active slot inbounds, creating/updating changed slots and closing removed ones.
+func inboundSpecUnchanged(cur, next store.V2InboundSlot) bool {
+	return cur.SlotID == next.SlotID &&
+		cur.Protocol == next.Protocol &&
+		cur.PublicPort == next.PublicPort &&
+		cur.SocksPort == next.SocksPort &&
+		cur.UUID == next.UUID &&
+		cur.Hy2Password == next.Hy2Password &&
+		cur.RealityPrivateKey == next.RealityPrivateKey &&
+		cur.RealityPublicKey == next.RealityPublicKey &&
+		cur.RealityShortID == next.RealityShortID &&
+		cur.RealitySNI == next.RealitySNI &&
+		cur.Enabled == next.Enabled
+}
+
+// ApplySlots synchronizes all active slot inbounds differentially:
+// unchanged live slots are preserved untouched without dropping active connections,
+// new or modified slots are reloaded, and disabled/removed slots are cleanly stopped.
 func (e *Engine) ApplySlots(ctx context.Context, slots []store.V2InboundSlot) error {
 	wanted := make(map[string]store.V2InboundSlot, len(slots))
 	for _, s := range slots {
@@ -181,6 +197,18 @@ func (e *Engine) ApplySlots(ctx context.Context, slots []store.V2InboundSlot) er
 			toRemove = append(toRemove, id)
 		}
 	}
+	var toReload []store.V2InboundSlot
+	for _, s := range slots {
+		if !s.Enabled {
+			continue
+		}
+		if cur, running := e.specs[s.SlotID]; running {
+			if _, hasBox := e.boxes[s.SlotID]; hasBox && inboundSpecUnchanged(cur, s) {
+				continue
+			}
+		}
+		toReload = append(toReload, s)
+	}
 	e.mu.Unlock()
 
 	for _, id := range toRemove {
@@ -188,10 +216,7 @@ func (e *Engine) ApplySlots(ctx context.Context, slots []store.V2InboundSlot) er
 	}
 
 	var firstErr error
-	for _, s := range slots {
-		if !s.Enabled {
-			continue
-		}
+	for _, s := range toReload {
 		if err := e.ReloadSlot(ctx, s); err != nil && firstErr == nil {
 			firstErr = err
 		}

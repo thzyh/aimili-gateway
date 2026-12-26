@@ -682,3 +682,54 @@ func TestTrimAndRankFiltersLowScoreButPreservesScarceCountryFloor(t *testing.T) 
 		t.Fatalf("expected 3 AR fallback public-shared nodes, got %d", counts["AR"])
 	}
 }
+
+func TestLastTwoOKRequiresTrueConsecutiveSuccesses(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	mgr := NewManager(ManagerOptions{
+		NowFunc: func() time.Time { return now },
+	})
+	entry := CandidateEntry{
+		NodeID:  "126.88.1.1",
+		IP:      "126.88.1.1",
+		Country: "JP",
+		IPClass: IPClassResidential,
+		SEPort:  1443,
+	}
+
+	// 1st OK -> ConsecOK=1, LastTwoOK must be false
+	mgr.recordProbeOutcome(context.Background(), entry, true, 50*time.Millisecond, "", now, false)
+	if h := mgr.history[entry.NodeID]; h.ConsecOK != 1 || h.LastTwoOK {
+		t.Fatalf("after 1st OK expected ConsecOK=1 LastTwoOK=false, got %+v", h)
+	}
+
+	// 2nd consecutive OK -> ConsecOK=2, LastTwoOK must be true
+	mgr.recordProbeOutcome(context.Background(), entry, true, 50*time.Millisecond, "", now.Add(time.Minute), false)
+	if h := mgr.history[entry.NodeID]; h.ConsecOK != 2 || !h.LastTwoOK {
+		t.Fatalf("after 2nd OK expected ConsecOK=2 LastTwoOK=true, got %+v", h)
+	}
+
+	// Failure resets ConsecOK=0 and LastTwoOK=false
+	mgr.RecordFailure(context.Background(), entry.NodeID, "timeout")
+	if h := mgr.history[entry.NodeID]; h.ConsecOK != 0 || h.LastTwoOK {
+		t.Fatalf("after failure expected ConsecOK=0 LastTwoOK=false, got %+v", h)
+	}
+
+	// Single OK after failure MUST NOT mark LastTwoOK=true (regression test for old RecentChecks>=2 bug)
+	mgr.recordProbeOutcome(context.Background(), entry, true, 55*time.Millisecond, "", now.Add(2*time.Minute), false)
+	if h := mgr.history[entry.NodeID]; h.ConsecOK != 1 || h.LastTwoOK {
+		t.Fatalf("after single OK post-failure expected ConsecOK=1 LastTwoOK=false, got %+v", h)
+	}
+
+	// Second consecutive OK after failure restores LastTwoOK=true
+	mgr.recordProbeOutcome(context.Background(), entry, true, 45*time.Millisecond, "", now.Add(3*time.Minute), false)
+	if h := mgr.history[entry.NodeID]; h.ConsecOK != 2 || !h.LastTwoOK {
+		t.Fatalf("after 2nd consecutive OK post-failure expected ConsecOK=2 LastTwoOK=true, got %+v", h)
+	}
+
+	// Custom CooldownBaseMin (15m) drives first tier cooldown duration instead of hardcoded 10m
+	mgr.SetCooldownBaseMin(15)
+	cd := mgr.RecordFailure(context.Background(), "126.88.1.99", "custom_base")
+	if got := cd.CooldownUntil.Sub(now); got != 15*time.Minute {
+		t.Fatalf("expected 15m first-tier cooldown for baseMin=15, got %v", got)
+	}
+}

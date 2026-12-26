@@ -10,6 +10,8 @@ import {
   EyeOff,
   FlaskConical,
   Lock,
+  LogOut,
+  Monitor,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -17,6 +19,7 @@ import {
   Server,
   ShieldCheck,
   SlidersHorizontal,
+  Smartphone,
   Sparkles,
   Trash2,
   X,
@@ -26,6 +29,7 @@ import { useGateway } from '../composables/useGateway'
 import {
   humanizeError,
   v2Api,
+  type ActiveSessionItem,
   type CFPreferredItem,
   type CFPreferredResponse,
   type IPIntelKeyView,
@@ -149,12 +153,79 @@ function ispBadgeClass(isp: string): string {
   }
 }
 
-// 修改管理员密码
+// 修改管理员密码 & 活跃登录设备管理
 const curPass = ref('')
 const newPass = ref('')
 const confirmPass = ref('')
 const showPassFields = ref(false)
 const savingPass = ref(false)
+const usingInitialPassword = ref(false)
+
+const activeSessions = ref<ActiveSessionItem[]>([])
+const loadingSessions = ref(false)
+const revokingSessionId = ref<number | null>(null)
+const revokingOtherSessions = ref(false)
+
+const otherSessionsCount = computed(() => activeSessions.value.filter((s) => !s.is_current).length)
+
+function formatSessionTime(raw?: string): string {
+  if (!raw) return '—'
+  const dt = new Date(raw)
+  if (Number.isNaN(dt.getTime())) return '—'
+  return dt.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+}
+
+function isMobileDeviceLabel(label: string): boolean {
+  return /iPhone|iPad|Android/i.test(label)
+}
+
+async function fetchActiveSessions(silent = true) {
+  loadingSessions.value = true
+  try {
+    const res = await v2Api.sessions()
+    activeSessions.value = res.sessions ?? []
+  } catch (err) {
+    if (!silent) {
+      pushNotice('error', humanizeError(err, '刷新活跃登录设备失败'))
+    }
+  } finally {
+    loadingSessions.value = false
+  }
+}
+
+async function revokeSingleSession(item: ActiveSessionItem) {
+  if (item.is_current) return
+  revokingSessionId.value = item.id
+  try {
+    await v2Api.revokeSession(item.id)
+    activeSessions.value = activeSessions.value.filter((s) => s.id !== item.id)
+    pushNotice('success', `已强制下线设备：${item.device_label}（${item.client_ip || '未知 IP'}）`)
+  } catch (err) {
+    pushNotice('error', humanizeError(err, '下线设备失败'))
+  } finally {
+    revokingSessionId.value = null
+  }
+}
+
+async function revokeAllOtherSessions() {
+  if (otherSessionsCount.value === 0) return
+  revokingOtherSessions.value = true
+  try {
+    const res = await v2Api.revokeOtherSessions()
+    await fetchActiveSessions(true)
+    pushNotice('success', `已下线其他 ${res.revoked ?? 0} 台登录设备，仅保留当前设备在线`)
+  } catch (err) {
+    pushNotice('error', humanizeError(err, '批量下线其他设备失败'))
+  } finally {
+    revokingOtherSessions.value = false
+  }
+}
 
 // 检查更新与在线升级
 const updStatus = ref<UpdateStatusPayload | null>(null)
@@ -227,10 +298,12 @@ onMounted(async () => {
   }
   syncRouterFromState(false)
   syncSubFromState(false)
-  const [rec, upd, ipk] = await Promise.all([
+  const [rec, upd, ipk, meInfo, sessResp] = await Promise.all([
     v2Api.getRecovery().catch(() => null),
     v2Api.updatesStatus().catch(() => null),
     v2Api.getIPKeys().catch(() => null),
+    v2Api.me().catch(() => null),
+    v2Api.sessions().catch(() => null),
   ])
   if (rec) recovery.value = rec
   if (upd) {
@@ -238,6 +311,12 @@ onMounted(async () => {
   }
   if (ipk) {
     ipKeysPool.value = ipk
+  }
+  if (meInfo) {
+    usingInitialPassword.value = Boolean(meInfo.using_initial_password)
+  }
+  if (sessResp) {
+    activeSessions.value = sessResp.sessions ?? []
   }
 })
 
@@ -468,7 +547,9 @@ async function submitChangePassword() {
     curPass.value = ''
     newPass.value = ''
     confirmPass.value = ''
-    pushNotice('success', '管理员密码已修改，其他终端会话已失效')
+    usingInitialPassword.value = false
+    await fetchActiveSessions(true)
+    pushNotice('success', '管理员密码已修改，初始密码备份已清理且其他终端会话已失效')
   } catch (err) {
     pushNotice('error', err instanceof Error ? err.message : '修改密码失败')
   } finally {
@@ -809,7 +890,7 @@ async function saveRecoveryPolicy() {
                       v-if="item.precheck_ok"
                       class="tabular-nums inline-flex h-5 items-center rounded border border-[#00FF9D]/45 bg-[#00FF9D]/15 px-1.5 text-[10px] font-medium text-[#00FF9D]"
                     >
-                      防1034通过{{ item.precheck_rtt_ms ? ` · ${item.precheck_rtt_ms}ms` : '' }}
+                      防1034通过{{ item.precheck_rtt_ms ? ` · 服务端 ${item.precheck_rtt_ms}ms` : '' }}
                     </span>
                     <span
                       v-if="item.metric"
@@ -893,6 +974,13 @@ async function saveRecoveryPolicy() {
           </button>
         </div>
 
+        <div
+          v-if="usingInitialPassword"
+          class="mb-4 rounded-lg border border-[#FFB84D]/45 bg-[#FFB84D]/12 px-3 py-2 text-xs text-[#FDE68A]"
+        >
+          检测到服务器仍保留首次部署生成的初始密码文件（<code class="font-mono">initial-admin.txt</code>），建议立即修改为强密码；修改成功后将自动清除明文备份并下线其他终端。
+        </div>
+
         <form class="grid grid-cols-1 gap-4 sm:grid-cols-3" @submit.prevent="submitChangePassword">
           <label class="flex flex-col gap-1.5 text-xs">
             <span class="text-[#8EA9C9]">当前密码</span>
@@ -938,6 +1026,115 @@ async function saveRecoveryPolicy() {
         </form>
       </section>
 
+      <!-- 3.5. 活跃登录设备管理 -->
+      <section class="hud-card p-5">
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <Monitor class="h-4 w-4 text-[#00F0FF]" />
+            <h2 class="text-sm font-semibold text-[#EAF6FF]">活跃登录设备管理</h2>
+            <span class="tabular-nums inline-flex h-6 items-center rounded-full border border-[#00F0FF]/30 bg-[#00F0FF]/10 px-2.5 text-[11px] font-medium text-[#00F0FF]">
+              当前在线 {{ activeSessions.length }} 台
+            </span>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              :disabled="loadingSessions"
+              class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/30 bg-[#040814]/80 px-3 text-xs text-[#8EA9C9] transition hover:border-[#00F0FF]/60 hover:text-[#00F0FF] disabled:opacity-50"
+              @click="fetchActiveSessions(false)"
+            >
+              <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loadingSessions }" />
+              <span>刷新列表</span>
+            </button>
+
+            <button
+              v-if="otherSessionsCount > 0"
+              type="button"
+              :disabled="revokingOtherSessions || loadingSessions"
+              class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#FF4D7D]/45 bg-[#FF4D7D]/12 px-3 text-xs font-medium text-[#FF85A5] transition hover:bg-[#FF4D7D]/22 disabled:opacity-50"
+              @click="revokeAllOtherSessions"
+            >
+              <LogOut class="h-3.5 w-3.5" />
+              <span>{{ revokingOtherSessions ? '处理中…' : `下线其他全部设备 (${otherSessionsCount})` }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="loadingSessions && activeSessions.length === 0"
+          class="flex items-center justify-center gap-2 py-6 text-xs text-[#8EA9C9]"
+        >
+          <RefreshCw class="h-4 w-4 animate-spin text-[#00F0FF]" />
+          <span>正在加载活跃登录设备…</span>
+        </div>
+
+        <div
+          v-else-if="activeSessions.length === 0"
+          class="rounded-lg border border-dashed border-[#00F0FF]/18 bg-[#040814]/60 py-6 text-center text-xs text-[#5B7699]"
+        >
+          暂无活跃会话记录
+        </div>
+
+        <div v-else class="flex flex-col gap-2">
+          <div
+            v-for="sess in activeSessions"
+            :key="sess.id"
+            class="flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs transition"
+            :class="
+              sess.is_current
+                ? 'border-[#00FF9D]/40 bg-[#00FF9D]/[0.06]'
+                : 'border-[#00F0FF]/14 bg-[#040814]/70 hover:border-[#00F0FF]/30'
+            "
+          >
+            <div class="flex min-w-0 flex-1 items-start gap-2.5">
+              <div
+                class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border"
+                :class="
+                  sess.is_current
+                    ? 'border-[#00FF9D]/35 bg-[#00FF9D]/12 text-[#00FF9D]'
+                    : 'border-[#00F0FF]/20 bg-[#071124] text-[#00F0FF]'
+                "
+              >
+                <Smartphone v-if="isMobileDeviceLabel(sess.device_label)" class="h-4 w-4" />
+                <Monitor v-else class="h-4 w-4" />
+              </div>
+
+              <div class="min-w-0 flex-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-semibold text-[#EAF6FF]">{{ sess.device_label }}</span>
+                  <span
+                    v-if="sess.is_current"
+                    class="inline-flex items-center rounded border border-[#00FF9D]/45 bg-[#00FF9D]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#00FF9D]"
+                  >
+                    当前设备
+                  </span>
+                  <span class="tabular-nums font-mono text-[11px] text-[#00F0FF]">
+                    {{ sess.client_ip || '未知来源 IP' }}
+                  </span>
+                </div>
+                <div class="tabular-nums mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#8EA9C9]">
+                  <span>登录时间：{{ formatSessionTime(sess.created_at) }}</span>
+                  <span>最近活跃：{{ formatSessionTime(sess.last_active_at) }}</span>
+                  <span class="text-[#5B7699]">到期：{{ formatSessionTime(sess.expires_at) }}</span>
+                </div>
+              </div>
+            </div>
+
+            <button
+              v-if="!sess.is_current"
+              type="button"
+              :disabled="revokingSessionId === sess.id || revokingOtherSessions"
+              class="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[#FF4D7D]/40 bg-[#FF4D7D]/10 px-3 text-xs font-medium text-[#FF85A5] transition hover:bg-[#FF4D7D]/20 disabled:opacity-50"
+              @click="revokeSingleSession(sess)"
+            >
+              <LogOut class="h-3.5 w-3.5" />
+              <span>{{ revokingSessionId === sess.id ? '下线中…' : '强制下线' }}</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
       <!-- 4. 检查更新与在线升级/回滚 -->
       <section class="hud-card p-5">
         <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -981,6 +1178,14 @@ async function saveRecoveryPolicy() {
               <RotateCcw class="h-3.5 w-3.5" />
               回滚至 {{ updStatus.prev_version || '上一版本' }}
             </button>
+
+            <a
+              href="/api/v2/system/backup"
+              class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/28 bg-[#040814]/80 px-3.5 text-xs font-medium text-[#8EA9C9] transition hover:border-[#00F0FF]/60 hover:text-[#00F0FF]"
+            >
+              <Save class="h-3.5 w-3.5" />
+              导出配置备份 (.db)
+            </a>
           </div>
         </div>
 
@@ -1314,6 +1519,16 @@ async function saveRecoveryPolicy() {
               type="number"
               min="1"
               max="10"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+          <label class="flex flex-col gap-1.5 text-xs sm:col-span-2">
+            <span class="text-[#8EA9C9]">节点失败基础冷却时长（分钟，5～120，按 1x / 6x / 36x 递增，封顶 24 小时）</span>
+            <input
+              v-model.number="recovery.cooldown_base_min"
+              type="number"
+              min="5"
+              max="120"
               class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
             />
           </label>

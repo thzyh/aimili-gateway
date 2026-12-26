@@ -340,6 +340,22 @@ export interface SocksPoolPayload {
   items: SocksPoolItem[]
 }
 
+export interface ActiveSessionItem {
+  id: number
+  is_current: boolean
+  device_label: string
+  client_ip: string
+  user_agent?: string
+  created_at: string
+  last_active_at: string
+  expires_at: string
+}
+
+export interface ActiveSessionsResponse {
+  current_session_id: number
+  sessions: ActiveSessionItem[]
+}
+
 export interface RecoveryPolicyPayload {
   max_session_age_min: number
   healthy_interval_sec: number
@@ -508,7 +524,7 @@ async function requestText(path: string): Promise<string> {
 }
 
 export const v2Api = {
-  me: () => request<{ username: string }>('/api/v2/auth/me'),
+  me: () => request<{ username: string; using_initial_password?: boolean }>('/api/v2/auth/me'),
   login: (username: string, password: string) =>
     request<{ username: string; csrf_token: string }>('/api/v2/auth/login', {
       method: 'POST',
@@ -519,6 +535,15 @@ export const v2Api = {
     request<{ status: string }>('/api/v2/auth/password', {
       method: 'POST',
       body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    }),
+  sessions: () => request<ActiveSessionsResponse>('/api/v2/auth/sessions'),
+  revokeSession: (id: number) =>
+    request<{ status: string; revoked_id: number }>(`/api/v2/auth/sessions/${encodeURIComponent(String(id))}`, {
+      method: 'DELETE',
+    }),
+  revokeOtherSessions: () =>
+    request<{ status: string; revoked: number }>('/api/v2/auth/sessions/revoke-others', {
+      method: 'POST',
     }),
 
   overview: () => request<OverviewPayload>('/api/v2/overview'),

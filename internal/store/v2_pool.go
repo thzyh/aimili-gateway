@@ -30,6 +30,7 @@ type V2HomeHistoryRecord struct {
 	IsHome       bool
 	RecentChecks int
 	RecentOK     int
+	ConsecOK     int
 	LastTwoOK    bool
 	AvgTTFBMs    int64
 	LastSeenAt   time.Time
@@ -150,8 +151,8 @@ func (s *Store) UpsertV2HomeHistory(ctx context.Context, rec V2HomeHistoryRecord
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO v2_home_history (
 			node_id, ip, host_name, country, ovpn_config, ovpn_proto, ovpn_port, se_port,
-			is_home, recent_checks, recent_ok, last_two_ok, avg_ttfb_ms, last_seen_at, last_ok_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			is_home, recent_checks, recent_ok, consec_ok, last_two_ok, avg_ttfb_ms, last_seen_at, last_ok_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(node_id) DO UPDATE SET
 			ip = excluded.ip,
 			host_name = excluded.host_name,
@@ -163,12 +164,13 @@ func (s *Store) UpsertV2HomeHistory(ctx context.Context, rec V2HomeHistoryRecord
 			is_home = excluded.is_home,
 			recent_checks = excluded.recent_checks,
 			recent_ok = excluded.recent_ok,
+			consec_ok = excluded.consec_ok,
 			last_two_ok = excluded.last_two_ok,
 			avg_ttfb_ms = excluded.avg_ttfb_ms,
 			last_seen_at = excluded.last_seen_at,
 			last_ok_at = CASE WHEN excluded.last_ok_at != '' THEN excluded.last_ok_at ELSE v2_home_history.last_ok_at END
 	`, rec.NodeID, rec.IP, rec.HostName, rec.Country, rec.OVPNConfig, rec.OVPNProto, rec.OVPNPort, rec.SEPort,
-		boolToInt(rec.IsHome), rec.RecentChecks, rec.RecentOK, boolToInt(rec.LastTwoOK), rec.AvgTTFBMs,
+		boolToInt(rec.IsHome), rec.RecentChecks, rec.RecentOK, rec.ConsecOK, boolToInt(rec.LastTwoOK), rec.AvgTTFBMs,
 		rec.LastSeenAt.UTC().Format(time.RFC3339), lastOK)
 	return err
 }
@@ -176,7 +178,7 @@ func (s *Store) UpsertV2HomeHistory(ctx context.Context, rec V2HomeHistoryRecord
 func (s *Store) ListV2HomeHistorySince(ctx context.Context, since time.Time) ([]V2HomeHistoryRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT node_id, ip, host_name, country, ovpn_config, ovpn_proto, ovpn_port, se_port,
-		       is_home, recent_checks, recent_ok, last_two_ok, avg_ttfb_ms, last_seen_at, last_ok_at
+		       is_home, recent_checks, recent_ok, consec_ok, last_two_ok, avg_ttfb_ms, last_seen_at, last_ok_at
 		FROM v2_home_history
 		WHERE last_seen_at >= ?
 		ORDER BY last_ok_at DESC
@@ -191,7 +193,7 @@ func (s *Store) ListV2HomeHistorySince(ctx context.Context, since time.Time) ([]
 		var isHome, lastTwo int
 		var seenStr, okStr string
 		if err := rows.Scan(&r.NodeID, &r.IP, &r.HostName, &r.Country, &r.OVPNConfig, &r.OVPNProto, &r.OVPNPort, &r.SEPort,
-			&isHome, &r.RecentChecks, &r.RecentOK, &lastTwo, &r.AvgTTFBMs, &seenStr, &okStr); err != nil {
+			&isHome, &r.RecentChecks, &r.RecentOK, &r.ConsecOK, &lastTwo, &r.AvgTTFBMs, &seenStr, &okStr); err != nil {
 			return nil, err
 		}
 		r.IsHome = isHome != 0
@@ -298,6 +300,22 @@ func (s *Store) DeleteV2Cooldown(ctx context.Context, nodeID string) error {
 func (s *Store) ClearAllV2Cooldowns(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM v2_node_cooldowns`)
 	return err
+}
+
+// PruneExpiredV2Caches removes stale IP enrichment cache rows and already-expired cooldown records
+// so SQLite stays compact on 512 MiB VPS instances.
+func (s *Store) PruneExpiredV2Caches(ctx context.Context, enrichBefore, now time.Time) (int64, int64, error) {
+	res1, err := s.db.ExecContext(ctx, `DELETE FROM v2_ip_enrich_cache WHERE fetched_at < ?`, enrichBefore.UTC().Format(time.RFC3339))
+	if err != nil {
+		return 0, 0, err
+	}
+	n1, _ := res1.RowsAffected()
+	res2, err := s.db.ExecContext(ctx, `DELETE FROM v2_node_cooldowns WHERE cooldown_until <= ?`, now.UTC().Format(time.RFC3339))
+	if err != nil {
+		return n1, 0, err
+	}
+	n2, _ := res2.RowsAffected()
+	return n1, n2, nil
 }
 
 func (s *Store) SaveV2CatalogCache(ctx context.Context, rec V2CatalogCacheRecord) error {

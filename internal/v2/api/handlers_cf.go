@@ -297,16 +297,17 @@ func (c *cfPreferredState) defaultPrecheck1034(ctx context.Context, ip, cfDomain
 	}
 
 	bodyLower := strings.ToLower(string(bodyBytes))
-	if resp.StatusCode == http.StatusForbidden ||
-		strings.Contains(bodyLower, "error code: 1034") ||
-		strings.Contains(bodyLower, "edge ip restricted") {
+	if strings.Contains(bodyLower, "error code: 1034") ||
+		strings.Contains(bodyLower, "edge ip restricted") ||
+		strings.Contains(bodyLower, "direct ip access not allowed") {
 		return cfPrecheckResult{ok: false, restricted1034: true, rttMs: rttMs}
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return cfPrecheckResult{ok: false, restricted1034: false, rttMs: rttMs}
 	}
 	if resp.StatusCode == http.StatusBadRequest ||
 		resp.StatusCode == http.StatusSwitchingProtocols ||
-		resp.StatusCode == http.StatusUpgradeRequired ||
-		resp.StatusCode == http.StatusOK ||
-		resp.StatusCode == http.StatusNotFound {
+		resp.StatusCode == http.StatusUpgradeRequired {
 		return cfPrecheckResult{ok: true, rttMs: rttMs}
 	}
 	return cfPrecheckResult{ok: false, rttMs: rttMs}

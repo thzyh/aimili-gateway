@@ -17,7 +17,8 @@ import (
 const (
 	dnsCacheMaxEntries = 256
 	dnsCacheTTL        = 3 * time.Minute
-	dnsQueryTimeout    = 2200 * time.Millisecond
+	dnsUDPTimeout      = 1200 * time.Millisecond
+	dnsTCPTimeout      = 1500 * time.Millisecond
 )
 
 type dnsCacheItem struct {
@@ -81,8 +82,9 @@ func forceIPv4Network(network string) string {
 	}
 }
 
-// resolveAddressThroughTunnel resolves hostnames to IPv4 via the active tunnel's own egress
-// (UDP/53 to 1.1.1.1 -> 8.8.8.8 -> host IPv4 fallback) and caches the result per tunnel.
+// resolveAddressThroughTunnel resolves hostnames to IPv4 strictly via the active tunnel's own egress
+// (1.1.1.1:53 -> 8.8.8.8:53 with separate UDP/TCP timeout budgets, never falling back to host DNS)
+// and caches the result per tunnel.
 func resolveAddressThroughTunnel(ctx context.Context, lt *liveTunnel, address string, now time.Time) string {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil || host == "" {
@@ -103,7 +105,8 @@ func resolveAddressThroughTunnel(ctx context.Context, lt *liveTunnel, address st
 		}
 	}
 
-	// Query A record strictly through the residential exit tunnel so geo-DNS lands locally.
+	// Query A record strictly through the residential exit tunnel so geo-DNS lands locally
+	// and never leaks domain lookups to the VPS host resolver.
 	for _, resolver := range []string{"1.1.1.1:53", "8.8.8.8:53"} {
 		ip, qerr := queryIPv4OverTunnel(ctx, lt.session, resolver, normHost)
 		if qerr == nil && ip != "" {
@@ -112,18 +115,6 @@ func resolveAddressThroughTunnel(ctx context.Context, lt *liveTunnel, address st
 			}
 			return net.JoinHostPort(ip, port)
 		}
-	}
-
-	// Fallback: host IPv4 lookup (still guaranteed IPv4 so gVisor never dials IPv6).
-	fctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	addrs, ferr := net.DefaultResolver.LookupNetIP(fctx, "ip4", normHost)
-	cancel()
-	if ferr == nil && len(addrs) > 0 {
-		ip := addrs[0].Unmap().String()
-		if lt.dnsCache != nil {
-			lt.dnsCache.put(normHost, ip, now)
-		}
-		return net.JoinHostPort(ip, port)
 	}
 	return address
 }
@@ -137,41 +128,45 @@ func queryIPv4OverTunnel(ctx context.Context, sess tunnel.Session, resolverAddr,
 		return "", err
 	}
 
-	qctx, cancel := context.WithTimeout(ctx, dnsQueryTimeout)
-	defer cancel()
-
-	// Prefer fast UDP/53 inside the userspace tunnel.
+	// Prefer fast UDP/53 inside the userspace tunnel with its own bounded timeout budget.
 	if pc, err := sess.ListenPacket("udp4", ""); err == nil {
-		defer pc.Close()
-		deadline, ok := qctx.Deadline()
-		if !ok {
-			deadline = time.Now().Add(dnsQueryTimeout)
+		udpDeadline := time.Now().Add(dnsUDPTimeout)
+		if parentDl, ok := ctx.Deadline(); ok && parentDl.Before(udpDeadline) {
+			udpDeadline = parentDl
 		}
-		_ = pc.SetDeadline(deadline)
+		_ = pc.SetDeadline(udpDeadline)
 		if udpAddr, rerr := net.ResolveUDPAddr("udp4", resolverAddr); rerr == nil {
 			if _, werr := pc.WriteTo(query, udpAddr); werr == nil {
 				buf := make([]byte, 512)
 				n, _, rerr2 := pc.ReadFrom(buf)
 				if rerr2 == nil && n > 12 {
 					if ip, perr := parseDNSAResponse(txID, buf[:n]); perr == nil && ip != "" {
+						_ = pc.Close()
 						return ip, nil
 					}
 				}
 			}
 		}
+		_ = pc.Close()
 	}
 
-	// Fallback to TCP/53 inside the tunnel (works even when UDP is filtered).
-	conn, err := sess.DialContext(qctx, "tcp4", resolverAddr)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+
+	// Fallback to TCP/53 inside the tunnel with a fresh timeout budget (works even when UDP is filtered).
+	tcpCtx, cancel := context.WithTimeout(ctx, dnsTCPTimeout)
+	defer cancel()
+	conn, err := sess.DialContext(tcpCtx, "tcp4", resolverAddr)
 	if err != nil {
 		return "", err
 	}
 	defer conn.Close()
-	deadline, ok := qctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(dnsQueryTimeout)
+	tcpDeadline := time.Now().Add(dnsTCPTimeout)
+	if dl, ok := tcpCtx.Deadline(); ok && dl.Before(tcpDeadline) {
+		tcpDeadline = dl
 	}
-	_ = conn.SetDeadline(deadline)
+	_ = conn.SetDeadline(tcpDeadline)
 
 	frame := make([]byte, 2+len(query))
 	binary.BigEndian.PutUint16(frame[:2], uint16(len(query)))

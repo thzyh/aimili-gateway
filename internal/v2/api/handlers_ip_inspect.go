@@ -429,6 +429,11 @@ func (st *ipInspectState) loadFromStore(s *store.Store) {
 
 	// One-time seamless migration from legacy single-key columns in v2_subscription_config.
 	if subCfg, ok, err := s.GetV2SubscriptionConfig(ctx); err == nil && ok {
+		hadLegacy := strings.TrimSpace(subCfg.IPAPIIsKey) != "" ||
+			strings.TrimSpace(subCfg.ProxyCheckKey) != "" ||
+			strings.TrimSpace(subCfg.ScamalyticsKey) != "" ||
+			strings.TrimSpace(subCfg.IP2LocationKey) != ""
+		allPersisted := true
 		migrate := func(provider, username, apiKey string) {
 			apiKey = strings.TrimSpace(apiKey)
 			username = strings.TrimSpace(username)
@@ -458,13 +463,19 @@ func (st *ipInspectState) loadFromStore(s *store.Store) {
 				LastStatus:      "untested",
 				CreatedAt:       now,
 			}
-			_ = s.UpsertV2IPIntelKey(ctx, entry)
+			if err := s.UpsertV2IPIntelKey(ctx, entry); err != nil {
+				allPersisted = false
+				return
+			}
 			st.pool[provider] = append(st.pool[provider], entry)
 		}
 		migrate(providerIPAPIIs, "", subCfg.IPAPIIsKey)
 		migrate(providerProxyCheck, "", subCfg.ProxyCheckKey)
 		migrate(providerScamalytics, subCfg.ScamalyticsUser, subCfg.ScamalyticsKey)
 		migrate(providerIP2Location, "", subCfg.IP2LocationKey)
+		if hadLegacy && allPersisted {
+			_ = s.ClearLegacyIPIntelKeys(ctx)
+		}
 	}
 }
 
@@ -555,17 +566,15 @@ func (st *ipInspectState) deleteKey(ctx context.Context, id string) (bool, error
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	found := false
-	for prov, list := range st.pool {
-		next := make([]store.V2IPIntelKey, 0, len(list))
+	for _, list := range st.pool {
 		for _, k := range list {
 			if k.ID == id {
 				found = true
-				continue
+				break
 			}
-			next = append(next, k)
 		}
-		if len(next) != len(list) {
-			st.pool[prov] = next
+		if found {
+			break
 		}
 	}
 	if !found {
@@ -574,6 +583,18 @@ func (st *ipInspectState) deleteKey(ctx context.Context, id string) (bool, error
 	if st.store != nil {
 		if err := st.store.DeleteV2IPIntelKey(ctx, id); err != nil {
 			return false, err
+		}
+	}
+	for prov, list := range st.pool {
+		next := make([]store.V2IPIntelKey, 0, len(list))
+		for _, k := range list {
+			if k.ID == id {
+				continue
+			}
+			next = append(next, k)
+		}
+		if len(next) != len(list) {
+			st.pool[prov] = next
 		}
 	}
 	st.clearCacheLocked()
@@ -1878,33 +1899,42 @@ func aggregateIPInspectReports(ip string, sources []IPSourceReport, now time.Tim
 	}
 
 	compositeScore := 0
-	if len(riskScores) > 0 {
-		sum := 0
-		for _, sc := range riskScores {
-			sum += sc
-		}
-		compositeScore = sum / len(riskScores)
-	}
-	if torHits > 0 && compositeScore < 85 {
-		compositeScore = 85
-	}
-	if datacenterHits > 0 && compositeScore < 35 {
-		compositeScore = 35
-	}
-	if len(riskScores) == 0 && (proxyHits > 0 || vpnHits > 0) {
-		compositeScore = clampInt(proxyHits*30+vpnHits*25, 0, 95)
-	}
-	compositeScore = clampInt(compositeScore, 0, 100)
-
 	riskLevel := "low"
 	riskLabel := "低风险 · 较纯净"
-	switch {
-	case compositeScore >= 61:
-		riskLevel = "high"
-		riskLabel = "高风险 · 易触发验证码/风控"
-	case compositeScore >= 26:
-		riskLevel = "medium"
-		riskLabel = "中风险 · 含代理历史或波动"
+	if sourcesOK == 0 {
+		compositeScore = -1
+		riskLevel = "unknown"
+		riskLabel = "无法判断 · 情报源均无响应"
+	} else {
+		if len(riskScores) > 0 {
+			sum := 0
+			for _, sc := range riskScores {
+				sum += sc
+			}
+			compositeScore = sum / len(riskScores)
+		}
+		if torHits > 0 && compositeScore < 85 {
+			compositeScore = 85
+		}
+		if datacenterHits > 0 && compositeScore < 35 {
+			compositeScore = 35
+		}
+		if len(riskScores) == 0 && (proxyHits > 0 || vpnHits > 0) {
+			compositeScore = clampInt(proxyHits*30+vpnHits*25, 0, 95)
+		}
+		compositeScore = clampInt(compositeScore, 0, 100)
+
+		switch {
+		case compositeScore >= 61:
+			riskLevel = "high"
+			riskLabel = "高风险 · 易触发验证码/风控"
+		case compositeScore >= 26:
+			riskLevel = "medium"
+			riskLabel = "中风险 · 含代理历史或波动"
+		}
+		if sourcesOK <= 2 {
+			riskLabel += "（有效源较少）"
+		}
 	}
 
 	return IPInspectReport{

@@ -58,10 +58,11 @@ func ParseAllowlist(raw string) ([]netip.Prefix, error) {
 }
 
 type socksListener struct {
-	slotID string
-	port   int
-	ln     net.Listener
-	cancel context.CancelFunc
+	slotID   string
+	port     int
+	bindAddr string
+	ln       net.Listener
+	cancel   context.CancelFunc
 }
 
 // SocksGateManager runs dedicated per-slot RFC1928/1929 SOCKS5H listeners routed through SlotRouter.
@@ -90,7 +91,15 @@ func NewSocksGateManager(sr *v2router.SlotRouter, listenAddr string, policy Sock
 	}
 }
 
-// UpdatePolicy hot-swaps credentials, public exposure, and allowlist with zero downtime.
+func (m *SocksGateManager) effectiveBindAddr(pol SocksPolicy) string {
+	if !pol.PublicEnabled {
+		return "127.0.0.1"
+	}
+	return m.listenAddr
+}
+
+// UpdatePolicy hot-swaps credentials, public exposure, and allowlist with zero downtime,
+// rebinding SOCKS5H listeners between loopback (127.0.0.1) and public listenAddr when PublicEnabled changes.
 func (m *SocksGateManager) UpdatePolicy(policy SocksPolicy) error {
 	prefixes, err := ParseAllowlist(policy.AllowlistRaw)
 	if err != nil {
@@ -98,9 +107,33 @@ func (m *SocksGateManager) UpdatePolicy(policy SocksPolicy) error {
 	}
 	policy.prefixes = prefixes
 	m.mu.Lock()
+	prevBind := m.effectiveBindAddr(m.policy)
+	nextBind := m.effectiveBindAddr(policy)
 	m.policy = policy
+	var slotsToRebind []struct {
+		slotID string
+		port   int
+	}
+	if prevBind != nextBind {
+		for id, cur := range m.listeners {
+			slotsToRebind = append(slotsToRebind, struct {
+				slotID string
+				port   int
+			}{slotID: id, port: cur.port})
+			cur.cancel()
+			_ = cur.ln.Close()
+			delete(m.listeners, id)
+		}
+	}
 	m.mu.Unlock()
-	return nil
+
+	var firstErr error
+	for _, sl := range slotsToRebind {
+		if err := m.EnsureSlot(sl.slotID, sl.port); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // Policy returns a copy of the active SOCKS5H access policy.
@@ -121,7 +154,8 @@ func (m *SocksGateManager) EnsureSlot(slotID string, port int) error {
 		return nil
 	}
 	m.mu.Lock()
-	if cur, ok := m.listeners[slotID]; ok && cur.port == port {
+	bindAddr := m.effectiveBindAddr(m.policy)
+	if cur, ok := m.listeners[slotID]; ok && cur.port == port && cur.bindAddr == bindAddr {
 		m.mu.Unlock()
 		return nil
 	} else if ok {
@@ -129,13 +163,13 @@ func (m *SocksGateManager) EnsureSlot(slotID string, port int) error {
 		_ = cur.ln.Close()
 		delete(m.listeners, slotID)
 	}
-	ln, err := net.Listen("tcp", net.JoinHostPort(m.listenAddr, strconv.Itoa(port)))
+	ln, err := net.Listen("tcp", net.JoinHostPort(bindAddr, strconv.Itoa(port)))
 	if err != nil {
 		m.mu.Unlock()
-		return fmt.Errorf("listen socks5h %s:%d: %w", m.listenAddr, port, err)
+		return fmt.Errorf("listen socks5h %s:%d: %w", bindAddr, port, err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	sl := &socksListener{slotID: slotID, port: port, ln: ln, cancel: cancel}
+	sl := &socksListener{slotID: slotID, port: port, bindAddr: bindAddr, ln: ln, cancel: cancel}
 	m.listeners[slotID] = sl
 	m.mu.Unlock()
 

@@ -210,3 +210,19 @@ func (s *Store) SaveV2SubscriptionConfig(ctx context.Context, cfg V2Subscription
 		cfg.UpdatedAt.UTC().Format(time.RFC3339))
 	return err
 }
+
+// ClearLegacyIPIntelKeys wipes deprecated single-key columns in v2_subscription_config
+// once migrated into v2_ip_intel_keys so deleted keys never resurrect on restart.
+func (s *Store) ClearLegacyIPIntelKeys(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE v2_subscription_config
+		SET ipapi_is_key = '',
+		    proxycheck_key = '',
+		    scamalytics_user = '',
+		    scamalytics_key = '',
+		    ip2location_key = '',
+		    updated_at = ?
+		WHERE id = 1
+	`, time.Now().UTC().Format(time.RFC3339))
+	return err
+}

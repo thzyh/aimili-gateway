@@ -239,8 +239,48 @@ func TestPerSlotProtocolHotSwitchRealityAndHysteria2(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("hot-switch slot-1 to hysteria2 failed: %v", err)
 	}
-	if len(eng.ActiveSlotIDs()) != 2 {
-		t.Fatalf("expected both slots active after single-slot reload, got %v", eng.ActiveSlotIDs())
+	// Re-applying identical slot specs must NOT restart or replace existing sing-box instances.
+	eng.mu.Lock()
+	box1Before := eng.boxes["slot-1"]
+	box2Before := eng.boxes["slot-2"]
+	eng.mu.Unlock()
+	if err := eng.ApplySlots(context.Background(), []store.V2InboundSlot{
+		{
+			SlotID:      "slot-1",
+			Protocol:    "hysteria2",
+			PublicPort:  p1,
+			Hy2Password: "hy2pass-slot1",
+			Enabled:     true,
+		},
+		{
+			SlotID:      "slot-2",
+			Protocol:    "hysteria2",
+			PublicPort:  p2,
+			Hy2Password: "hy2pass",
+			Enabled:     true,
+		},
+	}); err != nil {
+		t.Fatalf("idempotent ApplySlots failed: %v", err)
+	}
+	eng.mu.Lock()
+	if eng.boxes["slot-1"] != box1Before || eng.boxes["slot-2"] != box2Before {
+		eng.mu.Unlock()
+		t.Fatal("ApplySlots unnecessarily restarted unchanged inbound slots")
+	}
+	eng.mu.Unlock()
+
+	// SOCKS5H binds strictly to 127.0.0.1 when PublicEnabled is false.
+	socksPort := freeTCPPort(t)
+	sg := NewSocksGateManager(sr, "0.0.0.0", SocksPolicy{PublicEnabled: false})
+	defer sg.Close()
+	if err := sg.EnsureSlot("slot-1", socksPort); err != nil {
+		t.Fatalf("EnsureSlot socks loopback failed: %v", err)
+	}
+	sg.mu.RLock()
+	bindAddr := sg.listeners["slot-1"].bindAddr
+	sg.mu.RUnlock()
+	if bindAddr != "127.0.0.1" {
+		t.Fatalf("expected loopback bind 127.0.0.1 when PublicEnabled=false, got %q", bindAddr)
 	}
 }
 

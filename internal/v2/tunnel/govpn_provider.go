@@ -354,14 +354,14 @@ func (p *GovpnProvider) dialOpenVPN(ctx context.Context, node CandidateNode) (Se
 }
 
 // VerifyExit issues IP-literal probes strictly inside the tunnel (fail-closed, zero host DNS leak).
-// Uses fast HTTP trace endpoints across two Anycast IPs (1.1.1.1 -> 1.0.0.1 -> HTTPS fallback) so
-// transient single-endpoint packet loss or TLS jitter does not falsely kill a healthy residential tunnel.
+// Prefers HTTPS trace (TLS-verified against 1.1.1.1) to defeat plaintext HTTP hijackers on volunteer nodes,
+// falling back to HTTP trace endpoints if a residential node blocks TLS to 1.1.1.1.
 func (p *GovpnProvider) VerifyExit(ctx context.Context, session Session) (ProbeResult, error) {
 	if session == nil {
 		return ProbeResult{}, errors.New("session is nil")
 	}
 
-	urls := []string{defaultTraceURL, fallbackTraceURL, httpsFallbackTraceURL}
+	urls := []string{httpsFallbackTraceURL, defaultTraceURL, fallbackTraceURL}
 	if p.opts.traceURL != "" {
 		urls = []string{p.opts.traceURL}
 	}

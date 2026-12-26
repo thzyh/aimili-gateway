@@ -90,3 +90,46 @@ func TestUpdaterCheckAgainstMockGitHub(t *testing.T) {
 		t.Fatalf("unexpected check status: %+v", st)
 	}
 }
+
+func TestUpdaterRejectsMissingChecksumAndClearsCacheOnRepoChange(t *testing.T) {
+	assetName := "aimili-gateway-" + runtime.GOOS + "-" + runtime.GOARCH
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/test/nocksum/releases/latest" {
+			_ = json.NewEncoder(w).Encode(githubRelease{
+				TagName: "v2.9.0",
+				Name:    "Release without checksum",
+				Assets: []githubAsset{
+					{Name: assetName, Size: 200000, BrowserDownloadURL: srv.URL + "/dl/bin"},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "aimili-gateway-v2")
+	_ = os.WriteFile(binPath, []byte("old-binary"), 0o755)
+
+	mgr := NewManager(Options{
+		Info:       BuildInfo{Version: "v2.6.0", Commit: "abc1234", BuildTime: "2026-12-26"},
+		Repo:       "test/nocksum",
+		APIBase:    srv.URL,
+		BinaryPath: binPath,
+	})
+	if _, err := mgr.Check(context.Background()); err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if _, err := mgr.Apply(context.Background()); err == nil {
+		t.Fatal("expected Apply to reject release missing SHA256SUMS")
+	}
+
+	// Changing repo must clear previously cached release metadata.
+	mgr.UpdateConfig("test/other-repo", "")
+	st := mgr.Status()
+	if st.LatestVersion != "" || st.HasUpdate || st.AssetName != "" {
+		t.Fatalf("expected cached release cleared on repo change, got %+v", st)
+	}
+}

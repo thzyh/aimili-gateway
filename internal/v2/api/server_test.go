@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -221,5 +222,79 @@ func TestV2APILoginOverviewSSESubscriptionAndStandbyMode(t *testing.T) {
 	_ = goodSub.Body.Close()
 	if !strings.Contains(buf.String(), "type: hysteria2") || !strings.Contains(buf.String(), "type: vless") {
 		t.Fatalf("expected switched hysteria2 + vless in clash yaml:\n%s", buf.String())
+	}
+
+	// 8) Active login devices management: second login from mobile UA, list, revoke single & revoke others
+	login2Req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v2/auth/login", bytes.NewReader(loginBody))
+	login2Req.Header.Set("Content-Type", "application/json")
+	login2Req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1")
+	login2Res, err := http.DefaultClient.Do(login2Req)
+	if err != nil || login2Res.StatusCode != http.StatusOK {
+		t.Fatalf("second login failed: status=%d err=%v", login2Res.StatusCode, err)
+	}
+	cookies2 := login2Res.Cookies()
+	_ = login2Res.Body.Close()
+
+	sessRes := authReq(http.MethodGet, "/api/v2/auth/sessions", nil)
+	if sessRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v2/auth/sessions failed: %d", sessRes.StatusCode)
+	}
+	var sessPayload struct {
+		CurrentSessionID int64               `json:"current_session_id"`
+		Sessions         []activeSessionView `json:"sessions"`
+	}
+	_ = json.NewDecoder(sessRes.Body).Decode(&sessPayload)
+	_ = sessRes.Body.Close()
+	if len(sessPayload.Sessions) != 2 || sessPayload.CurrentSessionID <= 0 {
+		t.Fatalf("expected 2 active sessions, got %+v", sessPayload)
+	}
+
+	var otherID int64
+	for _, s := range sessPayload.Sessions {
+		if !s.IsCurrent {
+			otherID = s.ID
+			if !strings.Contains(s.DeviceLabel, "iPhone") {
+				t.Fatalf("expected iPhone device label, got %q", s.DeviceLabel)
+			}
+		}
+	}
+	if otherID == 0 {
+		t.Fatalf("expected non-current session ID in list: %+v", sessPayload.Sessions)
+	}
+
+	// Cannot revoke current session via DELETE /api/v2/auth/sessions/{id}
+	selfDel := authReq(http.MethodDelete, "/api/v2/auth/sessions/"+strconv.FormatInt(sessPayload.CurrentSessionID, 10), nil)
+	if selfDel.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when revoking current session, got %d", selfDel.StatusCode)
+	}
+	_ = selfDel.Body.Close()
+
+	// Revoke other device and confirm its cookie is immediately rejected with 401
+	otherDel := authReq(http.MethodDelete, "/api/v2/auth/sessions/"+strconv.FormatInt(otherID, 10), nil)
+	if otherDel.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 revoking other session, got %d", otherDel.StatusCode)
+	}
+	_ = otherDel.Body.Close()
+
+	probeOtherReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v2/auth/me", nil)
+	for _, c := range cookies2 {
+		probeOtherReq.AddCookie(c)
+	}
+	probeOtherRes, err := http.DefaultClient.Do(probeOtherReq)
+	if err != nil || probeOtherRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected revoked device to receive 401, got status=%d err=%v", probeOtherRes.StatusCode, err)
+	}
+	_ = probeOtherRes.Body.Close()
+
+	// 9) WAL-consistent SQLite backup endpoint returns a valid SQLite header
+	bkpRes := authReq(http.MethodGet, "/api/v2/system/backup", nil)
+	if bkpRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v2/system/backup failed: %d", bkpRes.StatusCode)
+	}
+	var bkpBuf bytes.Buffer
+	_, _ = bkpBuf.ReadFrom(bkpRes.Body)
+	_ = bkpRes.Body.Close()
+	if bkpBuf.Len() < 4096 || !bytes.HasPrefix(bkpBuf.Bytes(), []byte("SQLite format 3\x00")) {
+		t.Fatalf("expected valid SQLite backup file, got %d bytes prefix=%q", bkpBuf.Len(), bkpBuf.String()[:min(16, bkpBuf.Len())])
 	}
 }

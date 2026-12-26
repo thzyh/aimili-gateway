@@ -1,11 +1,16 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/thzyh/aimili-gateway/internal/store"
 )
 
 func TestHandleIPInspectCrossVerificationAndCache(t *testing.T) {
@@ -234,5 +239,68 @@ func TestHandleIPInspectCrossVerificationAndCache(t *testing.T) {
 		if s.Source == "ipapi.is" && s.UsedAPIKey {
 			t.Fatalf("expected ipapi.is back to keyless mode after deleting all keys")
 		}
+	}
+}
+
+func TestIPInspectAllSourcesFailedReturnsUnknownAndDeletedLegacyKeyNeverResurrects(t *testing.T) {
+	// 1) All 7 sources fail -> risk_level must be "unknown" and score -1 (never fake "low" risk 0)
+	now := time.Now().UTC()
+	failedSources := []IPSourceReport{
+		{Source: "scamalytics.com", OK: false, Error: "timeout"},
+		{Source: "proxycheck.io", OK: false, Error: "timeout"},
+		{Source: "ipquery.io", OK: false, Error: "timeout"},
+		{Source: "ip-api.com", OK: false, Error: "timeout"},
+		{Source: "ipapi.is", OK: false, Error: "timeout"},
+		{Source: "ip2location.io", OK: false, Error: "timeout"},
+		{Source: "blackbox.ipinfo.app", OK: false, Error: "timeout"},
+	}
+	rep := aggregateIPInspectReports("198.51.100.55", failedSources, now)
+	if rep.SourcesOK != 0 || rep.RiskLevel != "unknown" || rep.CompositeRiskScore != -1 {
+		t.Fatalf("expected unknown/-1 when all sources fail, got level=%q score=%d ok=%d", rep.RiskLevel, rep.CompositeRiskScore, rep.SourcesOK)
+	}
+
+	// 2) Legacy single-key column migrated on boot is wiped so deleting key persists across restart
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "legacy_keys.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.SaveV2SubscriptionConfig(ctx, store.V2SubscriptionConfig{
+		Token:      "tok123",
+		SocksUser:  "u",
+		SocksPass:  "p",
+		IPAPIIsKey: "legacy-ipapi-key-xyz",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// First boot migrates legacy key and wipes old column
+	s1 := newIPInspectState()
+	s1.loadFromStore(st)
+	snap1 := s1.poolSnapshot()
+	var keyID string
+	for _, p := range snap1.Providers {
+		if p.Provider == providerIPAPIIs && len(p.Keys) == 1 {
+			keyID = p.Keys[0].ID
+		}
+	}
+	if keyID == "" {
+		t.Fatalf("expected legacy ipapi.is key migrated on first boot, got %+v", snap1)
+	}
+
+	// Delete migrated key
+	deleted, err := s1.deleteKey(ctx, keyID)
+	if err != nil || !deleted {
+		t.Fatalf("deleteKey failed: deleted=%v err=%v", deleted, err)
+	}
+
+	// Simulate restart: new state loading from same SQLite store MUST NOT resurrect deleted key
+	s2 := newIPInspectState()
+	s2.loadFromStore(st)
+	snap2 := s2.poolSnapshot()
+	if snap2.TotalKeys != 0 {
+		t.Fatalf("deleted legacy key resurrected after restart: %+v", snap2)
 	}
 }
