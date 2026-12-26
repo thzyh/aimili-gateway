@@ -9,7 +9,6 @@ import {
   Eye,
   EyeOff,
   FlaskConical,
-  KeyRound,
   Lock,
   Plus,
   RefreshCw,
@@ -44,10 +43,6 @@ const standbyMode = ref<'shared' | 'dedicated'>('shared')
 const sharedStandbySize = ref(2)
 const poolCapacity = ref(72)
 const savingRouter = ref(false)
-
-const domain = ref('')
-const publicHost = ref('')
-const savingSub = ref(false)
 
 // Cloudflare CDN 优选 IP 加速与 Hysteria2 带宽调优
 const cfEnabled = ref(false)
@@ -99,7 +94,7 @@ async function fetchCFPreferred(forceRefresh = false) {
   loadingCFPreferred.value = true
   cfPreferredError.value = ''
   try {
-    const res = await v2Api.cfPreferredIPs('all', forceRefresh)
+    const res = await v2Api.cfPreferredIPs('all', forceRefresh, cfDomain.value.trim())
     cfPreferredData.value = res
     // 如果当前默认 Tab 恰好为空，自动切到有数据的首个 Tab
     if (cfVisibleEntries.value.length === 0) {
@@ -108,7 +103,9 @@ async function fetchCFPreferred(forceRefresh = false) {
       if (firstNonEmpty) cfPreferredTab.value = firstNonEmpty
     }
     if ((res.items?.length ?? 0) === 0 && (res.domains?.length ?? 0) === 0) {
-      cfPreferredError.value = '暂未从上游拉取到可用的 Cloudflare 官方优选地址，请稍后重试或手动填写'
+      cfPreferredError.value = res.precheck_performed
+        ? '未筛选出通过防 1034 预检的 Cloudflare 优选地址，请稍后刷新重试或手动填写'
+        : '暂未从上游拉取到可用的 Cloudflare 官方优选地址，请稍后重试或手动填写'
     }
   } catch (err) {
     cfPreferredError.value = humanizeError(err, '自动查询 Cloudflare 优选 IP 失败')
@@ -161,12 +158,8 @@ const savingPass = ref(false)
 
 // 检查更新与在线升级
 const updStatus = ref<UpdateStatusPayload | null>(null)
-const updRepo = ref('thzyh/aimili-gateway')
-const updToken = ref('')
-const showUpdConfig = ref(false)
 const checkingUpd = ref(false)
 const applyingUpd = ref(false)
-const savingUpdCfg = ref(false)
 
 // 可选：IP 情报 API Key 多 Key 池配置（默认折叠，支持多 Key 自动轮换 + 在线测试）
 const showIPKeys = ref(false)
@@ -208,13 +201,15 @@ function syncRouterFromState(force = false) {
   slotCount.value = r.active_slot_count || 4
   standbyMode.value = r.standby_mode || 'shared'
   sharedStandbySize.value = r.shared_standby_size || 2
+  const cap = state.overview?.candidate_stats?.capacity
+  if (typeof cap === 'number' && Number.isFinite(cap) && cap >= 16) {
+    poolCapacity.value = cap
+  }
   routerHydrated.value = true
 }
 
 function syncSubFromState(force = false) {
   if (!state.subInfo || (!force && subHydrated.value)) return
-  domain.value = state.subInfo.domain || ''
-  publicHost.value = state.subInfo.public_host || ''
   cfEnabled.value = Boolean(state.subInfo.cf_enabled)
   cfDomain.value = state.subInfo.cf_domain || ''
   cfCleanIP.value = state.subInfo.cf_clean_ip || ''
@@ -240,7 +235,6 @@ onMounted(async () => {
   if (rec) recovery.value = rec
   if (upd) {
     updStatus.value = upd
-    updRepo.value = upd.repo || 'thzyh/aimili-gateway'
   }
   if (ipk) {
     ipKeysPool.value = ipk
@@ -402,12 +396,15 @@ async function removeSavedIPKey(pv: IPProviderPoolView, keyItem: IPIntelKeyView)
 async function saveRouterSettings() {
   savingRouter.value = true
   try {
-    await v2Api.updateStandbyAndCapacity({
+    const saved = await v2Api.updateStandbyAndCapacity({
       slot_count: slotCount.value,
       standby_mode: standbyMode.value,
       shared_standby_size: sharedStandbySize.value,
       pool_capacity: poolCapacity.value,
     })
+    if (typeof saved.pool_capacity === 'number' && saved.pool_capacity >= 16) {
+      poolCapacity.value = saved.pool_capacity
+    }
     recordOverview(await v2Api.overview())
     syncRouterFromState(true)
     state.subInfo = await v2Api.subscriptionInfo().catch(() => state.subInfo)
@@ -416,25 +413,6 @@ async function saveRouterSettings() {
     pushNotice('error', err instanceof Error ? err.message : '保存路由设置失败')
   } finally {
     savingRouter.value = false
-  }
-}
-
-async function saveSubSettings(rotateToken = false) {
-  savingSub.value = true
-  try {
-    await v2Api.updateSubscriptionSettings({
-      domain: domain.value.trim(),
-      public_host: publicHost.value.trim(),
-      rotate_token: rotateToken,
-    })
-    state.subInfo = await v2Api.subscriptionInfo()
-    domain.value = state.subInfo.domain || ''
-    publicHost.value = state.subInfo.public_host || ''
-    pushNotice('success', rotateToken ? '订阅密钥已轮换，请重新导入客户端订阅' : '域名与订阅地址配置已保存')
-  } catch (err) {
-    pushNotice('error', err instanceof Error ? err.message : '保存订阅配置失败')
-  } finally {
-    savingSub.value = false
   }
 }
 
@@ -544,24 +522,6 @@ async function handleRollbackUpdate() {
   }
 }
 
-async function saveUpdaterConfig(clearToken = false) {
-  savingUpdCfg.value = true
-  try {
-    const res = await v2Api.updateUpdaterConfig({
-      repo: updRepo.value.trim(),
-      token: clearToken ? '' : updToken.value.trim(),
-      clear_token: clearToken,
-    })
-    updStatus.value = res
-    updToken.value = ''
-    pushNotice('success', clearToken ? '已清除 GitHub Token' : '更新仓库配置已保存')
-  } catch (err) {
-    pushNotice('error', err instanceof Error ? err.message : '保存更新配置失败')
-  } finally {
-    savingUpdCfg.value = false
-  }
-}
-
 async function saveRecoveryPolicy() {
   savingRecovery.value = true
   try {
@@ -582,7 +542,7 @@ async function saveRecoveryPolicy() {
       <div>
         <h1 class="text-base font-semibold text-[#EAF6FF]">系统设置</h1>
         <p class="mt-0.5 text-xs text-[#8EA9C9]">
-          调整出口容量、热备架构、HTTPS 订阅域名、管理员安全密码及单二进制在线更新
+          调整出口容量、热备架构、Cloudflare 优选提速、管理员安全密码及单二进制在线更新
         </p>
       </div>
 
@@ -651,57 +611,7 @@ async function saveRecoveryPolicy() {
         </form>
       </section>
 
-      <!-- 2. 域名与三端订阅配置 -->
-      <section class="hud-card p-5">
-        <div class="mb-4 flex items-center gap-2">
-          <KeyRound class="h-4 w-4 text-[#00F0FF]" />
-          <h2 class="text-sm font-semibold text-[#EAF6FF]">原生 HTTPS 域名与订阅出口</h2>
-        </div>
-
-        <form class="grid grid-cols-1 gap-4 sm:grid-cols-2" @submit.prevent="saveSubSettings(false)">
-          <label class="flex flex-col gap-1.5 text-xs">
-            <span class="text-[#8EA9C9]">直连 ACME 域名（用于自动 HTTPS 与 Hysteria2 证书复用）</span>
-            <input
-              v-model="domain"
-              type="text"
-              placeholder="例如 gw.example.com"
-              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
-            />
-          </label>
-
-          <label class="flex flex-col gap-1.5 text-xs">
-            <span class="text-[#8EA9C9]">回退公网 IP / 主机名（无域名时写入订阅）</span>
-            <input
-              v-model="publicHost"
-              type="text"
-              placeholder="例如 VPS 公网 IPv4"
-              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
-            />
-          </label>
-
-          <div class="flex flex-wrap items-center gap-3 sm:col-span-2">
-            <button
-              type="submit"
-              :disabled="savingSub"
-              class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/45 bg-[#00F0FF]/15 px-4 text-xs font-semibold text-[#00F0FF] transition hover:bg-[#00F0FF]/25 disabled:opacity-50"
-            >
-              <Save class="h-3.5 w-3.5" />
-              {{ savingSub ? '保存中…' : '保存域名配置' }}
-            </button>
-
-            <button
-              type="button"
-              :disabled="savingSub"
-              class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#FFB84D]/40 bg-[#FFB84D]/12 px-4 text-xs font-medium text-[#FFB84D] transition hover:bg-[#FFB84D]/22 disabled:opacity-50"
-              @click="saveSubSettings(true)"
-            >
-              轮换订阅密钥
-            </button>
-          </div>
-        </form>
-      </section>
-
-      <!-- 2.5. 高速加速：Cloudflare CDN 优选 IP（VLESS+WS 复用 443）与 Hysteria2 带宽调优 -->
+      <!-- 2. 高速加速：Cloudflare CDN 优选 IP（VLESS+WS 复用 443）与 Hysteria2 带宽调优 -->
       <section class="hud-card p-5">
         <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
@@ -807,7 +717,7 @@ async function saveRecoveryPolicy() {
               </div>
             </div>
 
-            <!-- 官方段校验与来源状态栏 -->
+            <!-- 官方段校验与防 1034 预检状态栏 -->
             <div
               v-if="cfPreferredData"
               class="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#8EA9C9]"
@@ -815,6 +725,24 @@ async function saveRecoveryPolicy() {
               <span class="inline-flex items-center gap-1 text-[#00FF9D]">
                 <ShieldCheck class="h-3.5 w-3.5" />
                 已严格校验 Cloudflare 官方 {{ cfPreferredData.cidr_count }} 个 IPv4 网段
+              </span>
+              <span
+                v-if="cfPreferredData.precheck_performed"
+                class="rounded border border-[#00FF9D]/35 bg-[#00FF9D]/10 px-1.5 py-0.5 text-[10px] text-[#00FF9D]"
+              >
+                已对 {{ cfPreferredData.precheck_domain }} 完成防 1034 实时预检
+              </span>
+              <span
+                v-else
+                class="rounded border border-[#00F0FF]/25 bg-[#00F0FF]/8 px-1.5 py-0.5 text-[10px] text-[#8EA9C9]"
+              >
+                已过滤常见 1034 受限段（填写橙云域名后刷新可开启实时预检）
+              </span>
+              <span
+                v-if="(cfPreferredData.filtered_1034 ?? 0) > 0"
+                class="rounded border border-[#FF4D7D]/35 bg-[#FF4D7D]/10 px-1.5 py-0.5 text-[10px] text-[#FF85A5]"
+              >
+                已拦截 {{ cfPreferredData.filtered_1034 }} 个 CF 1034 受限 IP
               </span>
               <span
                 v-if="cfPreferredData.filtered_non_cf > 0"
@@ -876,6 +804,12 @@ async function saveRecoveryPolicy() {
                       class="inline-flex h-5 items-center rounded border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-1.5 text-[10px] text-[#00FF9D]"
                     >
                       官方 CF 段
+                    </span>
+                    <span
+                      v-if="item.precheck_ok"
+                      class="tabular-nums inline-flex h-5 items-center rounded border border-[#00FF9D]/45 bg-[#00FF9D]/15 px-1.5 text-[10px] font-medium text-[#00FF9D]"
+                    >
+                      防1034通过{{ item.precheck_rtt_ms ? ` · ${item.precheck_rtt_ms}ms` : '' }}
                     </span>
                     <span
                       v-if="item.metric"
@@ -1083,63 +1017,6 @@ async function saveRecoveryPolicy() {
           class="mt-3 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg border border-[#00F0FF]/14 bg-[#040814]/70 p-3 text-xs text-[#8EA9C9]"
         >
           {{ updStatus.release_notes }}
-        </div>
-
-        <!-- 折叠：更新源仓库与私有仓 Token 配置 -->
-        <div class="mt-4 border-t border-[#00F0FF]/12 pt-3">
-          <button
-            type="button"
-            class="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[#8EA9C9] transition hover:text-[#00F0FF]"
-            @click="showUpdConfig = !showUpdConfig"
-          >
-            <ChevronDown v-if="showUpdConfig" class="h-3.5 w-3.5" />
-            <ChevronRight v-else class="h-3.5 w-3.5" />
-            <span>更新源仓库与私有仓库 Token 配置（{{ updStatus?.has_token ? '已配置 Token' : '未配置 Token' }}）</span>
-          </button>
-
-          <form
-            v-if="showUpdConfig"
-            class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2"
-            @submit.prevent="saveUpdaterConfig(false)"
-          >
-            <label class="flex flex-col gap-1.5 text-xs">
-              <span class="text-[#8EA9C9]">GitHub 仓库（owner/repo）</span>
-              <input
-                v-model="updRepo"
-                type="text"
-                placeholder="thzyh/aimili-gateway"
-                class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
-              />
-            </label>
-            <label class="flex flex-col gap-1.5 text-xs">
-              <span class="text-[#8EA9C9]">只读 GitHub Token（私有仓库必填，留空保持不变）</span>
-              <input
-                v-model="updToken"
-                type="password"
-                placeholder="ghp_... / github_pat_..."
-                class="h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
-              />
-            </label>
-            <div class="flex flex-wrap items-center gap-2 sm:col-span-2">
-              <button
-                type="submit"
-                :disabled="savingUpdCfg"
-                class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-4 text-xs font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/25 disabled:opacity-50"
-              >
-                <Save class="h-3.5 w-3.5" />
-                保存更新源
-              </button>
-              <button
-                v-if="updStatus?.has_token"
-                type="button"
-                :disabled="savingUpdCfg"
-                class="inline-flex h-9 cursor-pointer items-center rounded-lg border border-[#FF4D7D]/35 bg-[#FF4D7D]/10 px-3.5 text-xs text-[#FF4D7D] transition hover:bg-[#FF4D7D]/20 disabled:opacity-50"
-                @click="saveUpdaterConfig(true)"
-              >
-                清除 Token
-              </button>
-            </div>
-          </form>
         </div>
       </section>
 

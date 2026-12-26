@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -14,12 +15,27 @@ import (
 )
 
 const (
-	cfCacheTTL        = 10 * time.Minute
-	cfCIDRCacheTTL    = 24 * time.Hour
-	cfSourceMaxBytes  = 64 * 1024
-	cfSourceTimeout   = 6 * time.Second
-	cfOfficialCIDRURL = "https://www.cloudflare.com/ips-v4"
+	cfCacheTTL           = 10 * time.Minute
+	cfCIDRCacheTTL       = 24 * time.Hour
+	cfSourceMaxBytes     = 64 * 1024
+	cfSourceTimeout      = 6 * time.Second
+	cfPrecheckTimeout    = 2500 * time.Millisecond
+	cfPrecheckMaxBody    = 4096
+	cfPrecheckConc       = 12
+	cfOfficialCIDRURL    = "https://www.cloudflare.com/ips-v4"
 )
+
+// defaultCloudflare1034RestrictedCIDRs lists official Cloudflare ranges that consistently
+// return HTTP 403 / error code: 1034 (Edge IP Restricted) for free-zone custom domains.
+var defaultCloudflare1034RestrictedCIDRs = []string{
+	"173.245.48.0/20",
+	"162.158.0.0/15",
+	"108.162.192.0/18",
+	"198.41.128.0/17",
+	"172.64.0.0/16",
+	"104.16.0.0/16",
+	"104.19.0.0/16",
+}
 
 // defaultCloudflareIPv4CIDRs mirrors https://www.cloudflare.com/ips-v4 as a reliable fallback.
 var defaultCloudflareIPv4CIDRs = []string{
@@ -113,38 +129,57 @@ type CFPreferredItem struct {
 	Metric           string `json:"metric,omitempty"`
 	Note             string `json:"note,omitempty"`
 	OfficialVerified bool   `json:"official_verified"`
+	PrecheckOK       bool   `json:"precheck_ok,omitempty"`
+	PrecheckRTTMs    int64  `json:"precheck_rtt_ms,omitempty"`
 }
 
 // CFPreferredResponse is returned by GET /api/v2/cf/preferred-ips.
 type CFPreferredResponse struct {
-	Items         []CFPreferredItem `json:"items"`
-	Domains       []CFPreferredItem `json:"domains"`
-	TotalReturned int               `json:"total_returned"`
-	FilteredNonCF int               `json:"filtered_non_cf"`
-	SourcesOK     []string          `json:"sources_ok"`
-	SourcesFailed []string          `json:"sources_failed,omitempty"`
-	CIDRCount     int               `json:"cidr_count"`
-	Cached        bool              `json:"cached"`
-	FetchedAt     string            `json:"fetched_at"`
+	Items             []CFPreferredItem `json:"items"`
+	Domains           []CFPreferredItem `json:"domains"`
+	TotalReturned     int               `json:"total_returned"`
+	FilteredNonCF     int               `json:"filtered_non_cf"`
+	Filtered1034      int               `json:"filtered_1034"`
+	PrecheckDomain    string            `json:"precheck_domain,omitempty"`
+	PrecheckPerformed bool              `json:"precheck_performed"`
+	SourcesOK         []string          `json:"sources_ok"`
+	SourcesFailed     []string          `json:"sources_failed,omitempty"`
+	CIDRCount         int               `json:"cidr_count"`
+	Cached            bool              `json:"cached"`
+	FetchedAt         string            `json:"fetched_at"`
+}
+
+type cfCachedSnapshot struct {
+	cachedAt time.Time
+	snapshot CFPreferredResponse
+}
+
+type cfPrecheckResult struct {
+	ok             bool
+	restricted1034 bool
+	rttMs          int64
 }
 
 type cfPreferredState struct {
-	mu           sync.Mutex
-	cachedAt     time.Time
-	snapshot     *CFPreferredResponse
-	cidrsFetched time.Time
-	cidrs        []*net.IPNet
+	mu              sync.Mutex
+	cacheByDomain   map[string]cfCachedSnapshot
+	cidrsFetched    time.Time
+	cidrs           []*net.IPNet
+	restrictedCIDRs []*net.IPNet
 
 	httpClient *http.Client
 	sources    []cfPreferredSource
 	cidrURL    string
 	domains    []cfCuratedDomain
 	lookupIPv4 func(ctx context.Context, host string) ([]net.IP, error)
+	precheckFn func(ctx context.Context, ip, cfDomain string) cfPrecheckResult
 }
 
 func newCFPreferredState() *cfPreferredState {
-	return &cfPreferredState{
-		cidrs: parseIPv4CIDRs(defaultCloudflareIPv4CIDRs),
+	st := &cfPreferredState{
+		cacheByDomain:   make(map[string]cfCachedSnapshot),
+		cidrs:           parseIPv4CIDRs(defaultCloudflareIPv4CIDRs),
+		restrictedCIDRs: parseIPv4CIDRs(defaultCloudflare1034RestrictedCIDRs),
 		httpClient: &http.Client{
 			Timeout: cfSourceTimeout,
 		},
@@ -155,6 +190,8 @@ func newCFPreferredState() *cfPreferredState {
 			return net.DefaultResolver.LookupIP(ctx, "ip4", host)
 		},
 	}
+	st.precheckFn = st.defaultPrecheck1034
+	return st
 }
 
 func parseIPv4CIDRs(raw []string) []*net.IPNet {
@@ -189,6 +226,92 @@ func isOfficialCloudflareIP(ip net.IP, cidrs []*net.IPNet) bool {
 	return false
 }
 
+func normalizeCFPrecheckDomain(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	}
+	s = strings.Trim(strings.TrimSpace(s), ".")
+	if s == "" || !strings.Contains(s, ".") || net.ParseIP(s) != nil {
+		return ""
+	}
+	for _, ch := range s {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.') {
+			return ""
+		}
+	}
+	return s
+}
+
+func (c *cfPreferredState) defaultPrecheck1034(ctx context.Context, ip, cfDomain string) cfPrecheckResult {
+	pctx, cancel := context.WithTimeout(ctx, cfPrecheckTimeout)
+	defer cancel()
+
+	dialer := &net.Dialer{Timeout: cfPrecheckTimeout}
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		ForceAttemptHTTP2: false,
+		TLSNextProto:      make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		DialContext: func(dctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(dctx, "tcp4", net.JoinHostPort(ip, "443"))
+		},
+		TLSClientConfig: &tls.Config{
+			ServerName: cfDomain,
+			NextProtos: []string{"http/1.1"},
+			MinVersion: tls.VersionTLS12,
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   cfPrecheckTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, "https://"+cfDomain+"/ws/slot-1", nil)
+	if err != nil {
+		return cfPrecheckResult{}
+	}
+	req.Host = cfDomain
+	req.Header.Set("User-Agent", "Aimili-Gateway/2.6")
+	req.Header.Set("Accept", "*/*")
+
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		return cfPrecheckResult{}
+	}
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, cfPrecheckMaxBody))
+	_ = resp.Body.Close()
+	rttMs := time.Since(start).Milliseconds()
+	if rttMs <= 0 {
+		rttMs = 1
+	}
+
+	bodyLower := strings.ToLower(string(bodyBytes))
+	if resp.StatusCode == http.StatusForbidden ||
+		strings.Contains(bodyLower, "error code: 1034") ||
+		strings.Contains(bodyLower, "edge ip restricted") {
+		return cfPrecheckResult{ok: false, restricted1034: true, rttMs: rttMs}
+	}
+	if resp.StatusCode == http.StatusBadRequest ||
+		resp.StatusCode == http.StatusSwitchingProtocols ||
+		resp.StatusCode == http.StatusUpgradeRequired ||
+		resp.StatusCode == http.StatusOK ||
+		resp.StatusCode == http.StatusNotFound {
+		return cfPrecheckResult{ok: true, rttMs: rttMs}
+	}
+	return cfPrecheckResult{ok: false, rttMs: rttMs}
+}
+
 func cfISPLabel(isp string) string {
 	switch isp {
 	case "ct":
@@ -209,6 +332,11 @@ func cfISPLabel(isp string) string {
 var cfSpeedMetricRe = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(MB/s|Mbps|KB/s)`)
 
 func parseCFSourceLines(body string, src cfPreferredSource, cidrs []*net.IPNet) (items []CFPreferredItem, filteredNonCF int) {
+	items, filteredNonCF, _ = parseCFSourceLinesWith1034(body, src, cidrs, nil)
+	return items, filteredNonCF
+}
+
+func parseCFSourceLinesWith1034(body string, src cfPreferredSource, cidrs, restricted []*net.IPNet) (items []CFPreferredItem, filteredNonCF, filtered1034 int) {
 	seen := make(map[string]struct{})
 	for _, rawLine := range strings.Split(body, "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -240,6 +368,10 @@ func parseCFSourceLines(body string, src cfPreferredSource, cidrs []*net.IPNet) 
 		ipStr := ip.To4().String()
 		if !isOfficialCloudflareIP(ip, cidrs) {
 			filteredNonCF++
+			continue
+		}
+		if len(restricted) > 0 && isOfficialCloudflareIP(ip, restricted) {
+			filtered1034++
 			continue
 		}
 
@@ -279,7 +411,7 @@ func parseCFSourceLines(body string, src cfPreferredSource, cidrs []*net.IPNet) 
 			OfficialVerified: true,
 		})
 	}
-	return items, filteredNonCF
+	return items, filteredNonCF, filtered1034
 }
 
 func detectCFISPFromTag(tag string) string {
@@ -337,18 +469,24 @@ func (c *cfPreferredState) getCIDRs(ctx context.Context) []*net.IPNet {
 	return fallback
 }
 
-func (c *cfPreferredState) fetchSnapshot(ctx context.Context, forceRefresh bool) CFPreferredResponse {
+func (c *cfPreferredState) fetchSnapshot(ctx context.Context, forceRefresh bool, precheckDomain string) CFPreferredResponse {
+	precheckDomain = normalizeCFPrecheckDomain(precheckDomain)
+
 	c.mu.Lock()
-	if !forceRefresh && c.snapshot != nil && time.Since(c.cachedAt) < cfCacheTTL {
-		snap := *c.snapshot
-		snap.Cached = true
-		c.mu.Unlock()
-		return snap
+	if !forceRefresh {
+		if entry, ok := c.cacheByDomain[precheckDomain]; ok && time.Since(entry.cachedAt) < cfCacheTTL {
+			snap := entry.snapshot
+			snap.Cached = true
+			c.mu.Unlock()
+			return snap
+		}
 	}
 	sources := c.sources
 	domains := c.domains
 	client := c.httpClient
 	lookup := c.lookupIPv4
+	restricted := c.restrictedCIDRs
+	precheckFn := c.precheckFn
 	c.mu.Unlock()
 
 	cidrs := c.getCIDRs(ctx)
@@ -357,6 +495,7 @@ func (c *cfPreferredState) fetchSnapshot(ctx context.Context, forceRefresh bool)
 		name          string
 		items         []CFPreferredItem
 		filteredNonCF int
+		filtered1034  int
 		err           error
 	}
 
@@ -373,7 +512,7 @@ func (c *cfPreferredState) fetchSnapshot(ctx context.Context, forceRefresh bool)
 				resCh <- srcResult{name: s.Name, err: err}
 				return
 			}
-			req.Header.Set("User-Agent", "Aimili-Gateway/2.3")
+			req.Header.Set("User-Agent", "Aimili-Gateway/2.6")
 			resp, err := client.Do(req)
 			if err != nil {
 				resCh <- srcResult{name: s.Name, err: err}
@@ -389,13 +528,19 @@ func (c *cfPreferredState) fetchSnapshot(ctx context.Context, forceRefresh bool)
 				resCh <- srcResult{name: s.Name, err: fmt.Errorf("HTTP %d", resp.StatusCode)}
 				return
 			}
-			items, filtered := parseCFSourceLines(string(body), s, cidrs)
-			resCh <- srcResult{name: s.Name, items: items, filteredNonCF: filtered}
+			items, filteredNonCF, filtered1034 := parseCFSourceLinesWith1034(string(body), s, cidrs, restricted)
+			resCh <- srcResult{name: s.Name, items: items, filteredNonCF: filteredNonCF, filtered1034: filtered1034}
 		}(src)
 	}
 
-	// Verify curated preferred domains in parallel via DNS lookup against official CF CIDRs.
-	domCh := make(chan CFPreferredItem, len(domains))
+	type domainResult struct {
+		item         *CFPreferredItem
+		resolvedIPs  []string
+		filtered1034 bool
+	}
+
+	// Verify curated preferred domains in parallel via DNS lookup against official CF CIDRs & 1034 blocklist.
+	domCh := make(chan domainResult, len(domains))
 	var domWG sync.WaitGroup
 	for _, dom := range domains {
 		domWG.Add(1)
@@ -416,6 +561,10 @@ func (c *cfPreferredState) fetchSnapshot(ctx context.Context, forceRefresh bool)
 					if !isOfficialCloudflareIP(ip4, cidrs) {
 						return
 					}
+					if len(restricted) > 0 && isOfficialCloudflareIP(ip4, restricted) {
+						domCh <- domainResult{filtered1034: true}
+						return
+					}
 					validIPs = append(validIPs, ip4.String())
 				}
 			}
@@ -427,7 +576,7 @@ func (c *cfPreferredState) fetchSnapshot(ctx context.Context, forceRefresh bool)
 			if len(validIPs) > 1 {
 				metric = fmt.Sprintf("%s 等 %d 个官方 IP", validIPs[0], len(validIPs))
 			}
-			domCh <- CFPreferredItem{
+			item := CFPreferredItem{
 				Address:          d.Host,
 				Kind:             "domain",
 				ISP:              "domain",
@@ -437,6 +586,7 @@ func (c *cfPreferredState) fetchSnapshot(ctx context.Context, forceRefresh bool)
 				Note:             d.Note,
 				OfficialVerified: true,
 			}
+			domCh <- domainResult{item: &item, resolvedIPs: validIPs}
 		}(dom)
 	}
 
@@ -455,7 +605,8 @@ func (c *cfPreferredState) fetchSnapshot(ctx context.Context, forceRefresh bool)
 	seenKey := make(map[string]struct{})
 	var sourcesOK []string
 	var sourcesFailed []string
-	totalFiltered := 0
+	totalFilteredNonCF := 0
+	totalFiltered1034 := 0
 
 	for _, s := range sources {
 		r, ok := bySource[s.Name]
@@ -464,7 +615,8 @@ func (c *cfPreferredState) fetchSnapshot(ctx context.Context, forceRefresh bool)
 			continue
 		}
 		sourcesOK = append(sourcesOK, s.Name)
-		totalFiltered += r.filteredNonCF
+		totalFilteredNonCF += r.filteredNonCF
+		totalFiltered1034 += r.filtered1034
 		for _, item := range r.items {
 			k := item.ISP + "|" + item.Address
 			if _, dup := seenKey[k]; dup {
@@ -475,16 +627,108 @@ func (c *cfPreferredState) fetchSnapshot(ctx context.Context, forceRefresh bool)
 		}
 	}
 
-	// Preserve curated domain order.
-	verifiedDomMap := make(map[string]CFPreferredItem, len(domains))
-	for item := range domCh {
-		verifiedDomMap[item.Address] = item
+	// Preserve curated domain order and record resolved IPv4s for optional live 1034 precheck.
+	verifiedDomMap := make(map[string]domainResult, len(domains))
+	for dr := range domCh {
+		if dr.filtered1034 {
+			totalFiltered1034++
+			continue
+		}
+		if dr.item != nil {
+			verifiedDomMap[dr.item.Address] = dr
+		}
 	}
 	verifiedDomains := make([]CFPreferredItem, 0, len(verifiedDomMap))
+	domResolvedIPs := make(map[string][]string, len(verifiedDomMap))
 	for _, d := range domains {
-		if item, ok := verifiedDomMap[d.Host]; ok {
-			verifiedDomains = append(verifiedDomains, item)
+		if dr, ok := verifiedDomMap[d.Host]; ok && dr.item != nil {
+			verifiedDomains = append(verifiedDomains, *dr.item)
+			domResolvedIPs[d.Host] = dr.resolvedIPs
 		}
+	}
+
+	// Perform live HTTP/1.1 anti-1034 precheck against the configured CFDomain when available.
+	precheckPerformed := false
+	if precheckDomain != "" && precheckFn != nil && (len(allItems) > 0 || len(verifiedDomains) > 0) {
+		precheckPerformed = true
+		uniqueIPs := make([]string, 0, len(allItems)+len(verifiedDomains))
+		seenIP := make(map[string]struct{}, len(allItems)+len(verifiedDomains))
+		addProbeIP := func(ip string) {
+			if ip == "" {
+				return
+			}
+			if _, ok := seenIP[ip]; ok {
+				return
+			}
+			seenIP[ip] = struct{}{}
+			uniqueIPs = append(uniqueIPs, ip)
+		}
+		for _, it := range allItems {
+			addProbeIP(it.Address)
+		}
+		for _, d := range verifiedDomains {
+			if ips := domResolvedIPs[d.Address]; len(ips) > 0 {
+				addProbeIP(ips[0])
+			}
+		}
+
+		results := make(map[string]cfPrecheckResult, len(uniqueIPs))
+		var resMu sync.Mutex
+		sem := make(chan struct{}, cfPrecheckConc)
+		var pwg sync.WaitGroup
+		for _, ip := range uniqueIPs {
+			pwg.Add(1)
+			go func(targetIP string) {
+				defer pwg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				r := precheckFn(ctx, targetIP, precheckDomain)
+				resMu.Lock()
+				results[targetIP] = r
+				resMu.Unlock()
+			}(ip)
+		}
+		pwg.Wait()
+
+		checkedItems := make([]CFPreferredItem, 0, len(allItems))
+		countedRestrictedIP := make(map[string]bool)
+		for _, it := range allItems {
+			pr := results[it.Address]
+			if !pr.ok {
+				if pr.restricted1034 && !countedRestrictedIP[it.Address] {
+					countedRestrictedIP[it.Address] = true
+					totalFiltered1034++
+				}
+				continue
+			}
+			it.PrecheckOK = true
+			it.PrecheckRTTMs = pr.rttMs
+			checkedItems = append(checkedItems, it)
+		}
+		allItems = checkedItems
+
+		checkedDomains := make([]CFPreferredItem, 0, len(verifiedDomains))
+		for _, d := range verifiedDomains {
+			ips := domResolvedIPs[d.Address]
+			if len(ips) == 0 {
+				continue
+			}
+			pr := results[ips[0]]
+			if !pr.ok {
+				if pr.restricted1034 {
+					totalFiltered1034++
+				}
+				continue
+			}
+			d.PrecheckOK = true
+			d.PrecheckRTTMs = pr.rttMs
+			checkedDomains = append(checkedDomains, d)
+		}
+		verifiedDomains = checkedDomains
 	}
 
 	if allItems == nil {
@@ -499,23 +743,30 @@ func (c *cfPreferredState) fetchSnapshot(ctx context.Context, forceRefresh bool)
 
 	now := time.Now().UTC()
 	snap := CFPreferredResponse{
-		Items:         allItems,
-		Domains:       verifiedDomains,
-		TotalReturned: len(allItems),
-		FilteredNonCF: totalFiltered,
-		SourcesOK:     sourcesOK,
-		SourcesFailed: sourcesFailed,
-		CIDRCount:     len(cidrs),
-		Cached:        false,
-		FetchedAt:     now.Format(time.RFC3339),
+		Items:             allItems,
+		Domains:           verifiedDomains,
+		TotalReturned:     len(allItems),
+		FilteredNonCF:     totalFilteredNonCF,
+		Filtered1034:      totalFiltered1034,
+		PrecheckDomain:    precheckDomain,
+		PrecheckPerformed: precheckPerformed,
+		SourcesOK:         sourcesOK,
+		SourcesFailed:     sourcesFailed,
+		CIDRCount:         len(cidrs),
+		Cached:            false,
+		FetchedAt:         now.Format(time.RFC3339),
 	}
 
 	// Only cache if at least one upstream source or domain succeeded.
 	if len(sourcesOK) > 0 || len(verifiedDomains) > 0 {
 		c.mu.Lock()
-		copied := snap
-		c.snapshot = &copied
-		c.cachedAt = now
+		if len(c.cacheByDomain) >= 8 {
+			c.cacheByDomain = make(map[string]cfCachedSnapshot)
+		}
+		c.cacheByDomain[precheckDomain] = cfCachedSnapshot{
+			cachedAt: now,
+			snapshot: snap,
+		}
 		c.mu.Unlock()
 	}
 	return snap
@@ -524,8 +775,14 @@ func (c *cfPreferredState) fetchSnapshot(ctx context.Context, forceRefresh bool)
 func (s *Server) handleCFPreferredIPs(w http.ResponseWriter, r *http.Request) {
 	isp := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("isp")))
 	forceRefresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	precheckDomain := normalizeCFPrecheckDomain(r.URL.Query().Get("domain"))
+	if precheckDomain == "" && s.cfg.Store != nil {
+		if subCfg, ok, err := s.cfg.Store.GetV2SubscriptionConfig(r.Context()); err == nil && ok {
+			precheckDomain = normalizeCFPrecheckDomain(subCfg.CFDomain)
+		}
+	}
 
-	snap := s.cfState.fetchSnapshot(r.Context(), forceRefresh)
+	snap := s.cfState.fetchSnapshot(r.Context(), forceRefresh, precheckDomain)
 
 	if isp != "" && isp != "all" {
 		if isp == "domain" {

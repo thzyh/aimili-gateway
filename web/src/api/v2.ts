@@ -62,6 +62,7 @@ export interface InboundPublic {
 
 export interface CandidateStats {
   total: number
+  capacity?: number
   residential: number
   favorites: number
   verified_l2: number
@@ -180,6 +181,8 @@ export interface CFPreferredItem {
   metric?: string
   note?: string
   official_verified: boolean
+  precheck_ok?: boolean
+  precheck_rtt_ms?: number
 }
 
 export interface CFPreferredResponse {
@@ -187,6 +190,9 @@ export interface CFPreferredResponse {
   domains: CFPreferredItem[]
   total_returned: number
   filtered_non_cf: number
+  filtered_1034?: number
+  precheck_domain?: string
+  precheck_performed?: boolean
   sources_ok: string[]
   sources_failed?: string[]
   cidr_count: number
@@ -693,10 +699,12 @@ export const v2Api = {
     }),
 
   subscriptionInfo: () => request<SubscriptionInfo>('/api/v2/subscriptions/info'),
-  cfPreferredIPs: (isp = 'all', refresh = false) => {
+  cfPreferredIPs: (isp = 'all', refresh = false, domain = '') => {
     const params = new URLSearchParams()
     if (isp && isp !== 'all') params.set('isp', isp)
     if (refresh) params.set('refresh', '1')
+    const trimmedDomain = domain.trim()
+    if (trimmedDomain) params.set('domain', trimmedDomain)
     const qs = params.toString()
     return request<CFPreferredResponse>(`/api/v2/cf/preferred-ips${qs ? `?${qs}` : ''}`)
   },

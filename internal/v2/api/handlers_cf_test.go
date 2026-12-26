@@ -131,3 +131,71 @@ func TestHandleCFPreferredIPsAggregationFilterAndCache(t *testing.T) {
 		t.Fatalf("expected filtered ct item 172.66.0.172, got %+v", resp2.Items)
 	}
 }
+
+func TestHandleCFPreferredIPsAnti1034StaticAndLivePrecheck(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/speed", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(
+			"173.245.58.226#CF-85.0MB/s\n" + // Known 1034 restricted range
+				"104.18.44.240#CF-78.0MB/s\n" + // Clean IP passing live precheck
+				"104.21.12.34#CF-70.0MB/s\n" + // Fails live precheck with 1034
+				"172.67.20.30#CF-60.0MB/s\n", // Fails live precheck due to timeout
+		))
+	})
+	upstream := httptest.NewServer(mux)
+	defer upstream.Close()
+
+	srv := NewServer(ServerConfig{})
+	srv.cfState.cidrURL = ""
+	srv.cfState.httpClient = upstream.Client()
+	srv.cfState.sources = []cfPreferredSource{
+		{Name: "ip.164746.xyz", URL: upstream.URL + "/speed", DefaultISP: "speed"},
+	}
+	srv.cfState.domains = []cfCuratedDomain{
+		{Host: "good-cf.example", Source: "优选域名", Note: "通过预检"},
+		{Host: "restricted-cf.example", Source: "优选域名", Note: "解析到 173.245 受限段"},
+	}
+	srv.cfState.lookupIPv4 = func(ctx context.Context, host string) ([]net.IP, error) {
+		if host == "good-cf.example" {
+			return []net.IP{net.ParseIP("104.18.44.240")}, nil
+		}
+		return []net.IP{net.ParseIP("173.245.58.226")}, nil
+	}
+	srv.cfState.precheckFn = func(ctx context.Context, ip, cfDomain string) cfPrecheckResult {
+		if cfDomain != "cdn.example.com" {
+			t.Errorf("unexpected precheck domain: %q", cfDomain)
+		}
+		switch ip {
+		case "104.18.44.240":
+			return cfPrecheckResult{ok: true, rttMs: 42}
+		case "104.21.12.34":
+			return cfPrecheckResult{ok: false, restricted1034: true, rttMs: 30}
+		default:
+			return cfPrecheckResult{ok: false}
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v2/cf/preferred-ips?domain=cdn.example.com", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp CFPreferredResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if !resp.PrecheckPerformed || resp.PrecheckDomain != "cdn.example.com" {
+		t.Fatalf("expected precheck performed for cdn.example.com, got %+v", resp)
+	}
+	// Static 173.245.58.226 (1 IP + 1 domain) + live 104.21.12.34 (1 IP) => 3 filtered as 1034
+	if resp.Filtered1034 != 3 {
+		t.Fatalf("expected Filtered1034=3, got %d", resp.Filtered1034)
+	}
+	if len(resp.Items) != 1 || resp.Items[0].Address != "104.18.44.240" || !resp.Items[0].PrecheckOK || resp.Items[0].PrecheckRTTMs != 42 {
+		t.Fatalf("expected only 104.18.44.240 passing precheck, got %+v", resp.Items)
+	}
+	if len(resp.Domains) != 1 || resp.Domains[0].Address != "good-cf.example" || !resp.Domains[0].PrecheckOK {
+		t.Fatalf("expected only good-cf.example passing precheck, got %+v", resp.Domains)
+	}
+}

@@ -216,6 +216,8 @@ describe('Aimili 网关中文控制台验收测试', () => {
     state.candidates = JSON.parse(JSON.stringify(mockCandidates))
     state.countries = [
       { code: 'JP', official_count: 25, dialable_count: 10, residential_count: 8, datacenter_count: 2, verified_count: 4 },
+      { code: 'VN', official_count: 0, dialable_count: 1, residential_count: 1, datacenter_count: 0, verified_count: 0 },
+      { code: 'NL', official_count: 0, dialable_count: 1, residential_count: 0, datacenter_count: 1, verified_count: 0 },
     ]
     state.subInfo = JSON.parse(JSON.stringify(mockSub))
   })
@@ -262,6 +264,12 @@ describe('Aimili 网关中文控制台验收测试', () => {
     expect(text).not.toContain('请确保 VPS 防火墙已放行 UDP')
     expect(text).not.toMatch(/\bAimili 网关\s*v2\b/i)
     expect(text).not.toMatch(/\b(null|undefined|NaN)\b/)
+
+    // 补充国家下拉框仅显示官方数量 > 0 的国家，隐藏官方为 0 的国家（如 VN / NL）
+    const supplementSelect = wrapper.find('select[aria-label="选择要补充拉取的国家"]')
+    const supplementOpts = supplementSelect.findAll('option').map((o) => o.text())
+    expect(supplementOpts.some((t) => t.includes('JP'))).toBe(true)
+    expect(supplementOpts.some((t) => t.includes('VN') || t.includes('NL') || t.includes('官方 0'))).toBe(false)
 
     // 入站协议下拉仅保留 VLESS REALITY 与 Hysteria2（不含冗余 SOCKS5H）
     const protoSelect = wrapper.find('select[aria-label="切换公网入站协议"]')

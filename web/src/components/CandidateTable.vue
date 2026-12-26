@@ -83,6 +83,16 @@ const poolCountries = computed(() => {
   return Array.from(set).sort()
 })
 
+const supplementableCountries = computed(() =>
+  props.countryStats.filter((st) => st.official_count > 0),
+)
+
+watch(supplementableCountries, (list) => {
+  if (supplementCountry.value && !list.some((st) => st.code === supplementCountry.value)) {
+    supplementCountry.value = ''
+  }
+})
+
 const cooldownCount = computed(() => props.candidates.filter((c) => c.in_cooldown).length)
 
 function effectiveExitIp(node: CandidateEntry): string {
@@ -170,14 +180,14 @@ function cooldownRemaining(until?: string | null): string {
 
       <!-- 统一 h-8 工具控件排 -->
       <div class="flex flex-wrap items-center gap-2">
-        <!-- 补充国家定向拉取 -->
+        <!-- 补充国家定向拉取（仅展示官方实时数量 > 0 的国家） -->
         <select
           v-model="supplementCountry"
           aria-label="选择要补充拉取的国家"
           class="h-8 cursor-pointer rounded-lg border border-[#00F0FF]/22 bg-[#040814]/85 px-2.5 text-xs text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
         >
           <option value="">补充国家（定向拉取）</option>
-          <option v-for="st in countryStats" :key="st.code" :value="st.code">
+          <option v-for="st in supplementableCountries" :key="st.code" :value="st.code">
             {{ countryLabel(st.code) }} · 官方 {{ st.official_count }}
           </option>
         </select>
@@ -334,11 +344,11 @@ function cooldownRemaining(until?: string | null): string {
               <td class="px-3 py-1.5 text-right">
                 <button
                   type="button"
-                  :disabled="refreshing"
-                  class="inline-flex h-6 cursor-pointer items-center rounded border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2 text-[11px] text-[#00FF9D] transition hover:bg-[#00FF9D]/20 disabled:opacity-45"
+                  :disabled="refreshing || st.official_count <= 0"
+                  class="inline-flex h-6 cursor-pointer items-center rounded border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-2 text-[11px] text-[#00FF9D] transition hover:bg-[#00FF9D]/20 disabled:cursor-not-allowed disabled:opacity-45"
                   @click="emit('refresh', st.code)"
                 >
-                  定向补充
+                  {{ st.official_count > 0 ? '定向补充' : '官方无节点' }}
                 </button>
               </td>
             </tr>

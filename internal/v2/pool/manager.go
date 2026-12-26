@@ -118,6 +118,41 @@ func (m *Manager) bumpRevisionLocked() {
 	m.revision++
 }
 
+// Capacity returns the current maximum candidate pool size.
+func (m *Manager) Capacity() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.opts.Capacity <= 0 {
+		return 72
+	}
+	return m.opts.Capacity
+}
+
+// SetCapacity updates the candidate pool capacity at runtime (16..200),
+// adjusts the L1 probe budget accordingly, and trims immediately if shrinking.
+func (m *Manager) SetCapacity(capacity int) int {
+	if capacity < 16 {
+		capacity = 16
+	}
+	if capacity > 200 {
+		capacity = 200
+	}
+	m.mu.Lock()
+	m.opts.Capacity = capacity
+	l1Targets := 160
+	if capacity*2 > l1Targets {
+		l1Targets = capacity * 2
+	}
+	m.opts.L1MaxTargets = l1Targets
+	if len(m.candidates) > capacity {
+		m.candidates = TrimAndRankCandidates(m.candidates, capacity)
+		m.countryStats = computeCountryStats(m.lastRawRows, m.candidates)
+	}
+	m.bumpRevisionLocked()
+	m.mu.Unlock()
+	return capacity
+}
+
 // Revision returns a monotonically increasing version counter bumped whenever pool entries,
 // country availability stats, favorites, or cooldown states change.
 func (m *Manager) Revision() uint64 {
@@ -433,11 +468,15 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 	m.mu.RUnlock()
 
 	// Country-interleaved broad L1 target selection so JP and all countries get fair TCP probing.
-	l0Targets := SelectL1ProbeTargets(l0List, m.opts.L1MaxTargets)
+	m.mu.RLock()
+	l1MaxTargets := m.opts.L1MaxTargets
+	capSize := m.opts.Capacity
+	m.mu.RUnlock()
+	l0Targets := SelectL1ProbeTargets(l0List, l1MaxTargets)
 
 	// === L1: Lightweight TCP port & RTT probe (zero gVisor stack created, ~2-3.5s total) ===
 	l1Survived := m.runL1Probe(ctx, l0Targets, fetchErr != nil, now)
-	finalList := TrimAndRankCandidates(l1Survived, m.opts.Capacity)
+	finalList := TrimAndRankCandidates(l1Survived, capSize)
 
 	// Publish L1-verified candidates immediately so SlotRouter brings up active exits within seconds.
 	m.mu.Lock()
@@ -457,7 +496,7 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 	if m.opts.Provider != nil && m.opts.MemoryGuard.AllowLowPriority() == nil {
 		updated := append([]CandidateEntry(nil), finalList...)
 		m.runL2Verify(ctx, updated, now)
-		finalList = TrimAndRankCandidates(updated, m.opts.Capacity)
+		finalList = TrimAndRankCandidates(updated, m.Capacity())
 		m.mu.Lock()
 		m.candidates = finalList
 		m.countryStats = computeCountryStats(m.lastRawRows, finalList)
@@ -723,7 +762,7 @@ func (m *Manager) runL1Probe(ctx context.Context, list []CandidateEntry, preserv
 			}
 		}
 	}
-	return TrimAndRankCandidates(out, m.opts.Capacity)
+	return TrimAndRankCandidates(out, m.Capacity())
 }
 
 // persistL1Metadata saves L1-discovered residential node descriptors in history without inflating L2 RecentOK,

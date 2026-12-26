@@ -31,7 +31,7 @@ const mockState = reactive({
       updated_at: '2026-12-25T01:00:00Z',
     },
     inbound_by_slot: {},
-    candidate_stats: { total: 72, residential: 60, favorites: 0, verified_l2: 8 },
+    candidate_stats: { total: 72, capacity: 100, residential: 60, favorites: 0, verified_l2: 8 },
     has_acme: true,
     domain: 'gw.example.com',
     timestamp: '2026-12-25T01:00:00Z',
@@ -41,7 +41,7 @@ const mockState = reactive({
     domain: 'gw.example.com',
     has_acme: true,
     cf_enabled: false,
-    cf_domain: '',
+    cf_domain: 'fast.example.com',
     cf_clean_ip: '',
     hy2_up_mbps: 100,
     hy2_down_mbps: 100,
@@ -164,6 +164,8 @@ describe('SettingsView Cloudflare Preferred IP Picker', () => {
           metric: '77.50 MB/s',
           note: '国内探针实测速率 77.50 MB/s',
           official_verified: true,
+          precheck_ok: true,
+          precheck_rtt_ms: 48,
         },
         {
           address: '172.66.0.172',
@@ -173,6 +175,8 @@ describe('SettingsView Cloudflare Preferred IP Picker', () => {
           source: '090227/电信',
           note: '国内电信探针优选',
           official_verified: true,
+          precheck_ok: true,
+          precheck_rtt_ms: 52,
         },
       ],
       domains: [
@@ -185,10 +189,15 @@ describe('SettingsView Cloudflare Preferred IP Picker', () => {
           metric: '104.21.71.249 等 2 个官方 IP',
           note: '三网自动轮换官方边缘 IP，无需手动维护',
           official_verified: true,
+          precheck_ok: true,
+          precheck_rtt_ms: 41,
         },
       ],
       total_returned: 2,
       filtered_non_cf: 2,
+      filtered_1034: 5,
+      precheck_domain: 'fast.example.com',
+      precheck_performed: true,
       sources_ok: ['ip.164746.xyz', '090227/电信'],
       cidr_count: 15,
       cached: false,
@@ -211,13 +220,26 @@ describe('SettingsView Cloudflare Preferred IP Picker', () => {
     })
     await flushPromises()
 
+    // 验证已移除“原生 HTTPS 域名与订阅出口”及“更新源仓库与私有仓库 Token 配置”
+    expect(wrapper.text()).not.toContain('原生 HTTPS 域名与订阅出口')
+    expect(wrapper.text()).not.toContain('更新源仓库与私有仓库 Token 配置')
+
+    // 验证候选节点池容量上限从 overview.candidate_stats.capacity 正确回显为 100
+    const numberInputs = wrapper.findAll('input[type="number"]')
+    const poolCapInput = numberInputs.find((inp) => inp.attributes('min') === '16' && inp.attributes('max') === '200')
+    expect(poolCapInput).toBeTruthy()
+    expect((poolCapInput!.element as HTMLInputElement).value).toBe('100')
+
     const queryBtn = wrapper.findAll('button').find((b) => b.text().includes('自动查询优选'))
     expect(queryBtn).toBeTruthy()
     await queryBtn!.trigger('click')
     await flushPromises()
 
-    expect(cfSpy).toHaveBeenCalledWith('all', false)
+    expect(cfSpy).toHaveBeenCalledWith('all', false, 'fast.example.com')
     expect(wrapper.text()).toContain('104.18.45.170')
+    expect(wrapper.text()).toContain('已对 fast.example.com 完成防 1034 实时预检')
+    expect(wrapper.text()).toContain('已拦截 5 个 CF 1034 受限 IP')
+    expect(wrapper.text()).toContain('防1034通过')
     expect(wrapper.text()).toContain('已自动拦截 2 个非官方第三方反代 IP')
     expect(wrapper.text()).not.toContain('undefined')
     expect(wrapper.text()).not.toContain('NaN')

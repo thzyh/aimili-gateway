@@ -110,8 +110,23 @@ func IsEligible48hHomeRecall(rec store.V2HomeHistoryRecord, now time.Time) bool 
 	return true
 }
 
+const (
+	// MinRegularCandidateScore is the minimum base quality score required for non-floor regular pool backfill.
+	MinRegularCandidateScore = 45
+	// CountryFloorMinCount is the target minimum number of candidates preserved per represented country.
+	CountryFloorMinCount = 3
+)
+
 // ComputeQualityScore computes an explainable 0..100 quality score for a candidate node.
 func ComputeQualityScore(c CandidateEntry) int {
+	return computeQualityScore(c, true)
+}
+
+func baseQualityScore(c CandidateEntry) int {
+	return computeQualityScore(c, false)
+}
+
+func computeQualityScore(c CandidateEntry, includeCooldown bool) int {
 	score := 40
 
 	switch c.IPClass {
@@ -159,7 +174,7 @@ func ComputeQualityScore(c CandidateEntry) int {
 		}
 	}
 
-	if c.InCooldown {
+	if includeCooldown && c.InCooldown {
 		score -= 40
 	}
 	if score < 0 {
@@ -209,35 +224,51 @@ func candidateBetter(a, b CandidateEntry) bool {
 }
 
 // SelectL1ProbeTargets selects up to maxTargets candidates for lightweight L1 TCP port probing.
-// It guarantees all Favorites are included, then interleaves non-public-shared candidates
-// round-robin across countries so no country (e.g. JP) is ever starved before probing,
-// and only backfills public-vpn-* relays if remaining probe budget allows.
+// It guarantees all Favorites are included, interleaves non-public-shared candidates
+// round-robin across countries, and includes up to CountryFloorMinCount public-shared relays
+// ONLY for scarce countries that have no non-public-shared nodes at all.
 func SelectL1ProbeTargets(entries []CandidateEntry, maxTargets int) []CandidateEntry {
 	if maxTargets <= 0 {
 		maxTargets = 160
 	}
 	var favs []CandidateEntry
 	byCountry := make(map[string][]CandidateEntry)
-	var publicRelays []CandidateEntry
+	publicByCountry := make(map[string][]CandidateEntry)
+	countryHasNonPublic := make(map[string]bool)
 
 	for _, e := range entries {
 		e.QualityScore = ComputeQualityScore(e)
+		cc := strings.ToUpper(strings.TrimSpace(e.Country))
+		if cc == "" {
+			cc = "ZZ"
+		}
+		if e.IPClass != IPClassPublicShared {
+			countryHasNonPublic[cc] = true
+		}
 		switch {
 		case e.Favorite:
 			favs = append(favs, e)
 		case e.IPClass == IPClassPublicShared:
-			publicRelays = append(publicRelays, e)
+			publicByCountry[cc] = append(publicByCountry[cc], e)
 		default:
-			cc := strings.ToUpper(strings.TrimSpace(e.Country))
-			if cc == "" {
-				cc = "ZZ"
-			}
 			byCountry[cc] = append(byCountry[cc], e)
 		}
 	}
 
+	// Only allocate L1 probe slots to public-shared relays for countries that have zero non-public nodes.
+	for cc, bucket := range publicByCountry {
+		if countryHasNonPublic[cc] {
+			continue
+		}
+		sort.SliceStable(bucket, func(i, j int) bool { return candidateBetter(bucket[i], bucket[j]) })
+		limit := CountryFloorMinCount
+		if len(bucket) < limit {
+			limit = len(bucket)
+		}
+		byCountry[cc] = append(byCountry[cc], bucket[:limit]...)
+	}
+
 	sort.SliceStable(favs, func(i, j int) bool { return candidateBetter(favs[i], favs[j]) })
-	sort.SliceStable(publicRelays, func(i, j int) bool { return candidateBetter(publicRelays[i], publicRelays[j]) })
 
 	countries := make([]string, 0, len(byCountry))
 	for cc, bucket := range byCountry {
@@ -271,22 +302,15 @@ func SelectL1ProbeTargets(entries []CandidateEntry, maxTargets int) []CandidateE
 			break
 		}
 	}
-
-	for _, p := range publicRelays {
-		if len(out) >= maxTargets {
-			break
-		}
-		out = append(out, p)
-	}
 	return out
 }
 
 // TrimAndRankCandidates enforces:
 // 1) Favorites always pinned at top and protected from eviction;
-// 2) Country diversity floor: every country with available nodes keeps at least its top 1 node
-//    so scarce countries (e.g. US/DE/SG) are never starved out by 72 JP/KR residential nodes;
-// 3) Residential nodes prioritized ahead of datacenter/public-shared nodes;
-// 4) High-score datacenter nodes allowed to backfill remaining capacity and displaced by new residential nodes.
+// 2) Country diversity floor: every represented country keeps up to CountryFloorMinCount (3) best nodes
+//    (residential -> non-public datacenter -> public_shared only when that country has zero non-public nodes);
+// 3) Regular backfill strictly requires non-public-shared nodes with base quality score >= MinRegularCandidateScore (45),
+//    prioritizing residential ahead of high-score datacenter nodes and rejecting low-score clutter.
 func TrimAndRankCandidates(entries []CandidateEntry, capacity int) []CandidateEntry {
 	return TrimAndRankCandidatesWithProtected(entries, capacity, nil)
 }
@@ -298,9 +322,19 @@ func TrimAndRankCandidatesWithProtected(entries []CandidateEntry, capacity int, 
 	if capacity <= 0 {
 		capacity = 72
 	}
-	var favs, protected, homes, others []CandidateEntry
+	var favs, protected, homes, nonPublicOthers, publicRelays []CandidateEntry
+	countryHasNonPublic := make(map[string]bool)
+	allCountriesSet := make(map[string]bool)
+
 	for _, e := range entries {
 		e.QualityScore = ComputeQualityScore(e)
+		cc := strings.ToUpper(strings.TrimSpace(e.Country))
+		if cc != "" {
+			allCountriesSet[cc] = true
+			if e.IPClass != IPClassPublicShared {
+				countryHasNonPublic[cc] = true
+			}
+		}
 		switch {
 		case e.Favorite:
 			favs = append(favs, e)
@@ -308,26 +342,29 @@ func TrimAndRankCandidatesWithProtected(entries []CandidateEntry, capacity int, 
 			protected = append(protected, e)
 		case e.IPClass == IPClassResidential:
 			homes = append(homes, e)
+		case e.IPClass == IPClassPublicShared:
+			publicRelays = append(publicRelays, e)
 		default:
-			others = append(others, e)
+			nonPublicOthers = append(nonPublicOthers, e)
 		}
 	}
 
 	sort.SliceStable(favs, func(i, j int) bool { return candidateBetter(favs[i], favs[j]) })
 	sort.SliceStable(protected, func(i, j int) bool { return candidateBetter(protected[i], protected[j]) })
 	sort.SliceStable(homes, func(i, j int) bool { return candidateBetter(homes[i], homes[j]) })
-	sort.SliceStable(others, func(i, j int) bool { return candidateBetter(others[i], others[j]) })
+	sort.SliceStable(nonPublicOthers, func(i, j int) bool { return candidateBetter(nonPublicOthers[i], nonPublicOthers[j]) })
+	sort.SliceStable(publicRelays, func(i, j int) bool { return candidateBetter(publicRelays[i], publicRelays[j]) })
 
 	out := make([]CandidateEntry, 0, capacity)
 	seen := make(map[string]bool, capacity)
-	coveredCountries := make(map[string]bool)
+	countryCounts := make(map[string]int, len(allCountriesSet))
 	addEntry := func(e CandidateEntry) {
 		if seen[e.NodeID] {
 			return
 		}
 		seen[e.NodeID] = true
 		if cc := strings.ToUpper(strings.TrimSpace(e.Country)); cc != "" {
-			coveredCountries[cc] = true
+			countryCounts[cc]++
 		}
 		out = append(out, e)
 	}
@@ -349,37 +386,84 @@ func TrimAndRankCandidatesWithProtected(entries []CandidateEntry, capacity int, 
 		addEntry(p)
 	}
 
-	// 3) Country diversity floor: ensure each represented country keeps at least its single best node
-	// (preferring residential, falling back to non-residential) so scarce countries survive full refreshes.
+	// 3) Country diversity floor: round-robin up to CountryFloorMinCount (3) nodes per country so every
+	// country gets at least 1 node first, then 2, then 3. Public-shared relays are allowed here ONLY
+	// as a last-resort fallback when that scarce country has zero non-public nodes.
+	homesByCC := make(map[string][]CandidateEntry)
 	for _, h := range homes {
-		if len(out) >= capacity {
-			break
-		}
-		cc := strings.ToUpper(strings.TrimSpace(h.Country))
-		if cc != "" && !coveredCountries[cc] {
-			addEntry(h)
+		if cc := strings.ToUpper(strings.TrimSpace(h.Country)); cc != "" {
+			homesByCC[cc] = append(homesByCC[cc], h)
 		}
 	}
-	for _, o := range others {
-		if len(out) >= capacity {
-			break
+	othersByCC := make(map[string][]CandidateEntry)
+	for _, o := range nonPublicOthers {
+		if cc := strings.ToUpper(strings.TrimSpace(o.Country)); cc != "" {
+			othersByCC[cc] = append(othersByCC[cc], o)
 		}
-		cc := strings.ToUpper(strings.TrimSpace(o.Country))
-		if cc != "" && !coveredCountries[cc] && o.IPClass != IPClassPublicShared {
-			addEntry(o)
+	}
+	publicByCC := make(map[string][]CandidateEntry)
+	for _, p := range publicRelays {
+		if cc := strings.ToUpper(strings.TrimSpace(p.Country)); cc != "" {
+			publicByCC[cc] = append(publicByCC[cc], p)
 		}
 	}
 
-	// 4) Fill remaining capacity strictly by residential priority, then non-residential backfill.
+	allCountries := make([]string, 0, len(allCountriesSet))
+	for cc := range allCountriesSet {
+		allCountries = append(allCountries, cc)
+	}
+	sort.Strings(allCountries)
+
+	pickNextUnseen := func(list []CandidateEntry) (CandidateEntry, bool) {
+		for _, item := range list {
+			if !seen[item.NodeID] {
+				return item, true
+			}
+		}
+		return CandidateEntry{}, false
+	}
+
+	for target := 1; target <= CountryFloorMinCount && len(out) < capacity; target++ {
+		for _, cc := range allCountries {
+			if len(out) >= capacity {
+				break
+			}
+			if countryCounts[cc] >= target {
+				continue
+			}
+			if e, ok := pickNextUnseen(homesByCC[cc]); ok {
+				addEntry(e)
+				continue
+			}
+			if e, ok := pickNextUnseen(othersByCC[cc]); ok {
+				addEntry(e)
+				continue
+			}
+			if !countryHasNonPublic[cc] {
+				if e, ok := pickNextUnseen(publicByCC[cc]); ok {
+					addEntry(e)
+				}
+			}
+		}
+	}
+
+	// 4) Regular backfill: only admit non-public-shared nodes meeting MinRegularCandidateScore (45),
+	// strictly preferring residential nodes over datacenter nodes.
 	for _, h := range homes {
 		if len(out) >= capacity {
 			break
 		}
+		if baseQualityScore(h) < MinRegularCandidateScore {
+			continue
+		}
 		addEntry(h)
 	}
-	for _, o := range others {
+	for _, o := range nonPublicOthers {
 		if len(out) >= capacity {
 			break
+		}
+		if baseQualityScore(o) < MinRegularCandidateScore {
+			continue
 		}
 		addEntry(o)
 	}

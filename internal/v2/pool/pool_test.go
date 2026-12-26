@@ -562,3 +562,123 @@ func TestRefreshCountryProtectsScarceCountryWhenPoolIsFull(t *testing.T) {
 		t.Fatalf("scarce US country node lost during regular TrimAndRankCandidates")
 	}
 }
+
+func TestTrimAndRankFiltersLowScoreButPreservesScarceCountryFloor(t *testing.T) {
+	var entries []CandidateEntry
+	// JP has 5 high-score residential nodes (80+), 1 high-score DC (45+),
+	// 3 low-score high-latency DC nodes (30-37), and 4 public-shared relays (20).
+	for i := 1; i <= 5; i++ {
+		entries = append(entries, CandidateEntry{
+			NodeID:  fmt.Sprintf("jp-home-%d", i),
+			IP:      fmt.Sprintf("126.10.0.%d", i),
+			Country: "JP",
+			IPClass: IPClassResidential,
+			SEPort:  1443,
+			L1RTTMs: 60,
+		})
+	}
+	entries = append(entries, CandidateEntry{
+		NodeID:  "jp-dc-fast",
+		IP:      "45.10.0.1",
+		Country: "JP",
+		IPClass: IPClassDatacenter,
+		SEPort:  1443,
+		L1RTTMs: 120, // 40 - 5 + 10 + 5 = 50 (>=45)
+	})
+	for i := 1; i <= 3; i++ {
+		entries = append(entries, CandidateEntry{
+			NodeID:  fmt.Sprintf("jp-dc-slow-%d", i),
+			IP:      fmt.Sprintf("45.20.0.%d", i),
+			Country: "JP",
+			IPClass: IPClassDatacenter,
+			SEPort:  1443,
+			L1RTTMs: 800, // 40 - 5 + 10 - 8 = 37 (<45)
+		})
+	}
+	for i := 1; i <= 4; i++ {
+		entries = append(entries, CandidateEntry{
+			NodeID:   fmt.Sprintf("jp-pub-%d", i),
+			HostName: fmt.Sprintf("public-vpn-%d", i),
+			IP:       fmt.Sprintf("219.100.37.%d", i),
+			Country:  "JP",
+			IPClass:  IPClassPublicShared,
+			SEPort:   443,
+			L1RTTMs:  300, // 40 - 30 + 10 = 20 (<45)
+		})
+	}
+
+	// GB is a scarce country with 2 low-score DC nodes (35, 37) and 1 public-shared relay (20).
+	// Floor keeps the 2 DC nodes and does NOT pull in the public-shared relay since GB has non-public nodes.
+	entries = append(entries,
+		CandidateEntry{NodeID: "gb-dc-1", IP: "109.122.3.1", Country: "GB", IPClass: IPClassDatacenter, SEPort: 1443, L1RTTMs: 750},
+		CandidateEntry{NodeID: "gb-dc-2", IP: "109.122.3.2", Country: "GB", IPClass: IPClassDatacenter, OVPNPort: 1194, L1RTTMs: 400},
+		CandidateEntry{NodeID: "gb-pub-1", HostName: "public-vpn-gb", IP: "109.122.3.9", Country: "GB", IPClass: IPClassPublicShared, SEPort: 443, L1RTTMs: 250},
+	)
+
+	// RO is an ultra-scarce country with 4 low-score DC nodes: floor caps it at 3.
+	for i := 1; i <= 4; i++ {
+		entries = append(entries, CandidateEntry{
+			NodeID:  fmt.Sprintf("ro-dc-%d", i),
+			IP:      fmt.Sprintf("89.10.0.%d", i),
+			Country: "RO",
+			IPClass: IPClassDatacenter,
+			SEPort:  1443,
+			L1RTTMs: 900, // 37 (<45)
+		})
+	}
+
+	// AR has ONLY public-shared relays (4 of them, score 20): floor allows up to 3 as last-resort fallback!
+	for i := 1; i <= 4; i++ {
+		entries = append(entries, CandidateEntry{
+			NodeID:   fmt.Sprintf("ar-pub-%d", i),
+			HostName: fmt.Sprintf("public-vpn-ar-%d", i),
+			IP:       fmt.Sprintf("190.10.0.%d", i),
+			Country:  "AR",
+			IPClass:  IPClassPublicShared,
+			SEPort:   443,
+			L1RTTMs:  300,
+		})
+	}
+
+	// Verify SelectL1ProbeTargets skips JP public-shared relays but probes up to 3 AR public-shared relays.
+	probeTargets := SelectL1ProbeTargets(entries, 100)
+	arProbeCnt := 0
+	for _, pt := range probeTargets {
+		if pt.Country == "JP" && pt.IPClass == IPClassPublicShared {
+			t.Fatalf("SelectL1ProbeTargets should not probe JP public-shared relay %s", pt.NodeID)
+		}
+		if pt.Country == "AR" && pt.IPClass == IPClassPublicShared {
+			arProbeCnt++
+		}
+	}
+	if arProbeCnt != 3 {
+		t.Fatalf("expected 3 AR fallback public-shared relays in L1 targets, got %d", arProbeCnt)
+	}
+
+	// Pool capacity 100 has ample empty slots, yet low-score clutter MUST NOT backfill!
+	got := TrimAndRankCandidates(entries, 100)
+	counts := make(map[string]int)
+	ids := make(map[string]bool)
+	for _, c := range got {
+		counts[c.Country]++
+		ids[c.NodeID] = true
+		if c.Country == "JP" && (c.IPClass == IPClassPublicShared || c.QualityScore < MinRegularCandidateScore) {
+			t.Fatalf("JP low-score/public node leaked into pool: %+v", c)
+		}
+		if c.NodeID == "gb-pub-1" {
+			t.Fatalf("GB public-shared relay should not be admitted when GB has non-public nodes")
+		}
+	}
+	if counts["JP"] != 6 || !ids["jp-dc-fast"] {
+		t.Fatalf("expected 6 JP nodes (5 homes + 1 fast DC >=45), got %d", counts["JP"])
+	}
+	if counts["GB"] != 2 {
+		t.Fatalf("expected 2 GB floor DC nodes, got %d", counts["GB"])
+	}
+	if counts["RO"] != 3 {
+		t.Fatalf("expected 3 RO floor DC nodes (capped at 3), got %d", counts["RO"])
+	}
+	if counts["AR"] != 3 {
+		t.Fatalf("expected 3 AR fallback public-shared nodes, got %d", counts["AR"])
+	}
+}

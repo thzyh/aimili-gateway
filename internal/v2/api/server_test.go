@@ -152,12 +152,52 @@ func TestV2APILoginOverviewSSESubscriptionAndStandbyMode(t *testing.T) {
 		t.Fatalf("expected SSE overview event frame, sawEvent=%v sawData=%v", sawEvent, sawData)
 	}
 
-	// 6) Switch standby mode to dedicated and slot-1 protocol to hysteria2
-	res = authReq(http.MethodPost, "/api/v2/standby/mode", map[string]any{"standby_mode": "dedicated", "slot_count": 4})
+	// 6) Update standby mode + pool capacity (100) and verify immediate live + overview + persistence effect
+	res = authReq(http.MethodPost, "/api/v2/standby/mode", map[string]any{
+		"standby_mode":        "dedicated",
+		"slot_count":          4,
+		"shared_standby_size": 2,
+		"pool_capacity":       100,
+	})
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("standby mode update failed: %d", res.StatusCode)
 	}
+	var modeResp map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&modeResp)
 	_ = res.Body.Close()
+	if gotCap, _ := modeResp["pool_capacity"].(float64); int(gotCap) != 100 {
+		t.Fatalf("expected pool_capacity=100 in response, got %+v", modeResp)
+	}
+	if pm.Capacity() != 100 {
+		t.Fatalf("expected live pool manager capacity=100, got %d", pm.Capacity())
+	}
+	if rcfg, err := st.GetV2RouterSettings(ctx); err != nil || rcfg.PoolCapacity != 100 {
+		t.Fatalf("expected persisted pool_capacity=100, got %+v err=%v", rcfg, err)
+	}
+	ovRes2 := authReq(http.MethodGet, "/api/v2/overview", nil)
+	var ov2 OverviewPayload
+	_ = json.NewDecoder(ovRes2.Body).Decode(&ov2)
+	_ = ovRes2.Body.Close()
+	if ov2.CandidateStats.Capacity != 100 {
+		t.Fatalf("expected overview candidate_stats.capacity=100, got %d", ov2.CandidateStats.Capacity)
+	}
+
+	// Numeric bounds validation rejects out-of-range values with 400
+	badCap := authReq(http.MethodPost, "/api/v2/standby/mode", map[string]any{"pool_capacity": 500})
+	if badCap.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for out-of-range pool_capacity, got %d", badCap.StatusCode)
+	}
+	_ = badCap.Body.Close()
+	badShared := authReq(http.MethodPost, "/api/v2/standby/mode", map[string]any{"shared_standby_size": 9})
+	if badShared.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for out-of-range shared_standby_size, got %d", badShared.StatusCode)
+	}
+	_ = badShared.Body.Close()
+	badHy2 := authReq(http.MethodPut, "/api/v2/subscriptions/settings", map[string]any{"hy2_up_mbps": 5})
+	if badHy2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for out-of-range hy2_up_mbps, got %d", badHy2.StatusCode)
+	}
+	_ = badHy2.Body.Close()
 
 	res = authReq(http.MethodPost, "/api/v2/slots/slot-1/protocol", map[string]string{"protocol": "hysteria2"})
 	if res.StatusCode != http.StatusOK {

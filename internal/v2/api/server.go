@@ -374,6 +374,7 @@ type InboundPublic struct {
 // CandidateStats summarizes pool health for the header and dashboard cards.
 type CandidateStats struct {
 	Total       int    `json:"total"`
+	Capacity    int    `json:"capacity"`
 	Residential int    `json:"residential"`
 	Favorites   int    `json:"favorites"`
 	VerifiedL2  int    `json:"verified_l2"`
@@ -406,6 +407,7 @@ func (s *Server) buildOverview(ctx context.Context) OverviewPayload {
 	if s.cfg.Pool != nil {
 		cands := s.cfg.Pool.Candidates()
 		stats.Total = len(cands)
+		stats.Capacity = s.cfg.Pool.Capacity()
 		stats.Revision = s.cfg.Pool.Revision()
 		for _, c := range cands {
 			if c.IPClass == pool.IPClassResidential {
@@ -421,6 +423,13 @@ func (s *Server) buildOverview(ctx context.Context) OverviewPayload {
 				stats.Cooldown++
 			}
 		}
+	} else if s.cfg.Store != nil {
+		if rcfg, err := s.cfg.Store.GetV2RouterSettings(ctx); err == nil && rcfg.PoolCapacity > 0 {
+			stats.Capacity = rcfg.PoolCapacity
+		}
+	}
+	if stats.Capacity <= 0 {
+		stats.Capacity = 72
 	}
 
 	var hasACME bool
@@ -616,9 +625,9 @@ func (s *Server) handleSlotSpeedtest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStandbyMode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		StandbyMode       string `json:"standby_mode"`
-		SharedStandbySize int    `json:"shared_standby_size"`
-		SlotCount         int    `json:"slot_count"`
-		PoolCapacity      int    `json:"pool_capacity"`
+		SharedStandbySize *int   `json:"shared_standby_size"`
+		SlotCount         *int   `json:"slot_count"`
+		PoolCapacity      *int   `json:"pool_capacity"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式无效")
@@ -632,17 +641,41 @@ func (s *Server) handleStandbyMode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if req.StandbyMode != "" {
-		cur.StandbyMode = req.StandbyMode
+	prevSlots := cur.SlotCount
+	prevShared := cur.SharedStandbySize
+	prevMode := cur.StandbyMode
+
+	if strings.TrimSpace(req.StandbyMode) != "" {
+		mode := strings.ToLower(strings.TrimSpace(req.StandbyMode))
+		if mode != string(router.StandbyModeShared) && mode != string(router.StandbyModeDedicated) {
+			writeErr(w, http.StatusBadRequest, "热备模式仅支持 shared 或 dedicated")
+			return
+		}
+		cur.StandbyMode = mode
 	}
-	if req.SharedStandbySize > 0 {
-		cur.SharedStandbySize = req.SharedStandbySize
+	if req.SharedStandbySize != nil {
+		if *req.SharedStandbySize < 1 || *req.SharedStandbySize > 4 {
+			writeErr(w, http.StatusBadRequest, "共享热备池预热条数需在 1～4 之间")
+			return
+		}
+		cur.SharedStandbySize = *req.SharedStandbySize
 	}
-	if req.SlotCount > 0 {
-		cur.SlotCount = req.SlotCount
+	if req.SlotCount != nil {
+		if *req.SlotCount < 1 || *req.SlotCount > 8 {
+			writeErr(w, http.StatusBadRequest, "活跃出口槽位数需在 1～8 之间")
+			return
+		}
+		cur.SlotCount = *req.SlotCount
 	}
-	if req.PoolCapacity > 0 {
-		cur.PoolCapacity = req.PoolCapacity
+	if req.PoolCapacity != nil {
+		if *req.PoolCapacity < 16 || *req.PoolCapacity > 200 {
+			writeErr(w, http.StatusBadRequest, "候选节点池容量上限需在 16～200 之间")
+			return
+		}
+		cur.PoolCapacity = *req.PoolCapacity
+	}
+	if cur.PoolCapacity <= 0 {
+		cur.PoolCapacity = 72
 	}
 	cur.UpdatedAt = time.Now().UTC()
 
@@ -653,6 +686,9 @@ func (s *Server) handleStandbyMode(w http.ResponseWriter, r *http.Request) {
 	if err := s.cfg.Router.SetStandbyMode(router.StandbyMode(cur.StandbyMode), cur.SharedStandbySize); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if s.cfg.Pool != nil {
+		cur.PoolCapacity = s.cfg.Pool.SetCapacity(cur.PoolCapacity)
 	}
 	if err := EnsureInboundSlots(r.Context(), s.cfg.Store, cur.SlotCount); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -667,7 +703,19 @@ func (s *Server) handleStandbyMode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, cur)
+	if s.cfg.Router != nil && (cur.SlotCount > prevSlots || cur.SharedStandbySize > prevShared || cur.StandbyMode != prevMode) {
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			s.cfg.Router.MaintainOnce(bgCtx)
+		}()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"slot_count":          cur.SlotCount,
+		"standby_mode":        cur.StandbyMode,
+		"shared_standby_size": cur.SharedStandbySize,
+		"pool_capacity":       cur.PoolCapacity,
+	})
 }
 
 func (s *Server) handleCandidatesList(w http.ResponseWriter, r *http.Request) {
@@ -854,13 +902,21 @@ func (s *Server) handleSubscriptionSettings(w http.ResponseWriter, r *http.Reque
 		prevDown = 100
 	}
 	hy2Changed := false
-	if req.Hy2UpMbps != nil && *req.Hy2UpMbps >= 10 && *req.Hy2UpMbps <= 1000 {
+	if req.Hy2UpMbps != nil {
+		if *req.Hy2UpMbps < 10 || *req.Hy2UpMbps > 1000 {
+			writeErr(w, http.StatusBadRequest, "Hysteria2 上行目标带宽需在 10～1000 Mbps 之间")
+			return
+		}
 		if *req.Hy2UpMbps != prevUp {
 			hy2Changed = true
 		}
 		cur.Hy2UpMbps = *req.Hy2UpMbps
 	}
-	if req.Hy2DownMbps != nil && *req.Hy2DownMbps >= 10 && *req.Hy2DownMbps <= 1000 {
+	if req.Hy2DownMbps != nil {
+		if *req.Hy2DownMbps < 10 || *req.Hy2DownMbps > 1000 {
+			writeErr(w, http.StatusBadRequest, "Hysteria2 下行目标带宽需在 10～1000 Mbps 之间")
+			return
+		}
 		if *req.Hy2DownMbps != prevDown {
 			hy2Changed = true
 		}
