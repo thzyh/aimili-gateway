@@ -733,3 +733,141 @@ func TestLastTwoOKRequiresTrueConsecutiveSuccesses(t *testing.T) {
 		t.Fatalf("expected 15m first-tier cooldown for baseMin=15, got %v", got)
 	}
 }
+
+func TestRegionCityEnrichmentAndZombieOfflineCooldownEviction(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v2_geo_zombie.db")
+	st, err := store.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("store.Open failed: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	var includeUS atomic.Bool
+	includeUS.Store(true)
+
+	csvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := "*vpn_servers\n" + sampleCSVLine("home-jp-1", "126.34.160.86", "JP", 1376) + "\n"
+		if includeUS.Load() {
+			body += sampleCSVLine("udp-us-dead", "50.7.87.164", "US", 47024) + "\n"
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	defer csvSrv.Close()
+
+	ipSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ips []string
+		_ = json.NewDecoder(r.Body).Decode(&ips)
+		var out []ipAPIBatchResponse
+		for _, ip := range ips {
+			if ip == "126.34.160.86" {
+				out = append(out, ipAPIBatchResponse{
+					Status:      "success",
+					Query:       ip,
+					CountryCode: "JP",
+					RegionName:  "爱知县",
+					City:        "名古屋市",
+					ISP:         "SoftBank BB",
+					Hosting:     false,
+				})
+			} else {
+				out = append(out, ipAPIBatchResponse{
+					Status:      "success",
+					Query:       ip,
+					CountryCode: "US",
+					RegionName:  "加利福尼亚州",
+					City:        "洛杉矶",
+					ISP:         "FDCservers.net",
+					Hosting:     true,
+				})
+			}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer ipSrv.Close()
+
+	mgr := NewManager(ManagerOptions{
+		Capacity:    32,
+		Collector:   NewCollector([]string{csvSrv.URL}, nil),
+		Enricher:    NewEnricher(ipSrv.URL, nil, st),
+		Store:       st,
+		Limiter:     tunnel.NewConcurrencyLimiter(2, 1, 32),
+		MemoryGuard: tunnel.NewMemoryGuard(64),
+		NowFunc:     func() time.Time { return now },
+		l1ProbeFn: func(ctx context.Context, node tunnel.CandidateNode) (int, time.Duration, bool) {
+			if node.IP == "126.34.160.86" {
+				return 1376, 35 * time.Millisecond, true
+			}
+			// Simulate pure-UDP / TCP-unreachable US node failing L1 TCP probe.
+			return 0, 0, false
+		},
+	})
+
+	// Seed the US node as already in cooldown (SEPort=0) from prior dial attempts.
+	mgr.mu.Lock()
+	mgr.candidates = []CandidateEntry{
+		{
+			NodeID:     "50.7.87.164",
+			HostName:   "udp-us-dead",
+			IP:         "50.7.87.164",
+			Country:    "US",
+			OVPNProto:  "udp",
+			OVPNPort:   47024,
+			SEPort:     0,
+			LastSeenAt: now.Add(-10 * time.Minute),
+		},
+	}
+	mgr.mu.Unlock()
+	mgr.RecordFailure(context.Background(), "50.7.87.164", "timeout")
+
+	// First Refresh: US is still in live CSV, JP gets Chinese Region/City enriched & persisted.
+	list1, err := mgr.Refresh(context.Background())
+	if err != nil {
+		t.Fatalf("Refresh 1 failed: %v", err)
+	}
+	foundJP := false
+	for _, c := range list1 {
+		if c.NodeID == "126.34.160.86" {
+			foundJP = true
+			if c.Region != "爱知县" || c.City != "名古屋市" {
+				t.Fatalf("expected JP region/city 爱知县/名古屋市, got %q/%q", c.Region, c.City)
+			}
+			tn := c.ToTunnelCandidate()
+			if tn.Region != "爱知县" || tn.City != "名古屋市" {
+				t.Fatalf("ToTunnelCandidate dropped region/city: %+v", tn)
+			}
+		}
+	}
+	if !foundJP {
+		t.Fatalf("expected JP node in candidate pool, got %+v", list1)
+	}
+
+	// Second Refresh: US node disappeared from live CSV -> zombie offline cooldown node must be evicted!
+	includeUS.Store(false)
+	now = now.Add(5 * time.Minute)
+	list2, err := mgr.Refresh(context.Background())
+	if err != nil {
+		t.Fatalf("Refresh 2 failed: %v", err)
+	}
+	for _, c := range list2 {
+		if c.NodeID == "50.7.87.164" {
+			t.Fatalf("expected offline cooled-down pure-UDP zombie node to be evicted, still present: %+v", c)
+		}
+	}
+
+	// Restart recovery: LoadState must restore JP region/city from SQLite history.
+	mgr2 := NewManager(ManagerOptions{
+		Capacity:  32,
+		Collector: NewCollector([]string{csvSrv.URL}, nil),
+		Enricher:  NewEnricher(ipSrv.URL, nil, st),
+		Store:     st,
+		NowFunc:   func() time.Time { return now },
+	})
+	if err := mgr2.LoadState(context.Background()); err != nil {
+		t.Fatalf("LoadState failed: %v", err)
+	}
+	cand, ok := mgr2.GetCandidateByID("126.34.160.86")
+	if !ok || cand.Region != "爱知县" || cand.City != "名古屋市" {
+		t.Fatalf("expected LoadState/GetCandidateByID to preserve region/city, got ok=%v cand=%+v", ok, cand)
+	}
+}

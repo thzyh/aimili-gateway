@@ -23,6 +23,18 @@ func TestHumanizeTunnelError(t *testing.T) {
 			raw:  "no available candidate in pool",
 			want: "暂无可用的非冷却节点",
 		},
+		{
+			raw:  "speedtest http 403 (cloudflare)",
+			want: "测速目标站临时触发风控拦截",
+		},
+		{
+			raw:  "softether: port 443: softether: hello: HTTP 405 Not Allowed; openvpn: openvpn: authentication failed: AUTH_FAILED",
+			want: "端口 443：目标端口并非有效的 SoftEther 隧道服务；OpenVPN 匿名鉴权被拒",
+		},
+		{
+			raw:  "softether: port 443: softether: TLS handshake: remote error: tls: handshake failure; openvpn: read udp 203.0.113.10:41234->50.7.87.164:47024: i/o timeout",
+			want: "端口 443：上游节点 TLS 握手被拒（证书或加密套件不兼容）；目标 50.7.87.164:47024：OpenVPN 回退拨号超时",
+		},
 	}
 	for _, tc := range cases {
 		got := humanizeTunnelError(errors.New(tc.raw))

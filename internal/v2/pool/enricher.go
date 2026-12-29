@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	defaultIPAPIBatchURL = "http://ip-api.com/batch?fields=status,query,countryCode,isp,org,hosting,proxy,mobile"
+	defaultIPAPIBatchURL = "http://ip-api.com/batch?fields=status,query,countryCode,regionName,city,isp,org,hosting,proxy,mobile&lang=zh-CN"
 	defaultEnrichTTL     = 6 * time.Hour
 	maxIPAPIBatchSize    = 100
 )
@@ -88,6 +88,8 @@ type ipAPIBatchResponse struct {
 	Status      string `json:"status"`
 	Query       string `json:"query"`
 	CountryCode string `json:"countryCode"`
+	RegionName  string `json:"regionName"`
+	City        string `json:"city"`
 	ISP         string `json:"isp"`
 	Org         string `json:"org"`
 	Hosting     bool   `json:"hosting"`
@@ -181,6 +183,8 @@ func (e *Enricher) fetchChunk(ctx context.Context, ips []string, now time.Time) 
 		out[it.Query] = store.V2IPEnrichRecord{
 			IP:          it.Query,
 			CountryCode: strings.ToUpper(strings.TrimSpace(it.CountryCode)),
+			Region:      strings.TrimSpace(it.RegionName),
+			City:        strings.TrimSpace(it.City),
 			ISP:         strings.TrimSpace(it.ISP),
 			Org:         strings.TrimSpace(it.Org),
 			Hosting:     it.Hosting,

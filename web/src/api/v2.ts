@@ -19,6 +19,8 @@ export interface TunnelSnapshot {
   host_name: string
   ip: string
   country: string
+  region?: string
+  city?: string
   protocol: 'softether' | 'openvpn' | string
   remote_port: number
   exit_ip: string
@@ -113,6 +115,8 @@ export interface CandidateEntry {
   ip: string
   exit_ip?: string
   country: string
+  region?: string
+  city?: string
   isp?: string
   ip_class: 'residential' | 'datacenter' | 'public_shared' | 'unknown'
   ovpn_proto?: string
@@ -900,6 +904,82 @@ export function countryLabel(code: string | null | undefined): string {
   const c = (code ?? '').trim().toUpperCase()
   if (!c) return '未知区域'
   return COUNTRY_NAMES[c] ? `${COUNTRY_NAMES[c]} (${c})` : c
+}
+
+const LOCATION_ZH_ALIASES: Record<string, string> = {
+  tokyo: '东京',
+  osaka: '大阪',
+  nagoya: '名古屋',
+  yokohama: '横滨',
+  sapporo: '札幌',
+  fukuoka: '福冈',
+  kobe: '神户',
+  kyoto: '京都',
+  saitama: '埼玉',
+  chiba: '千叶',
+  'minato-ku': '港区',
+  minato: '港区',
+  'shibuya-ku': '涩谷区',
+  shibuya: '涩谷区',
+  'shinjuku-ku': '新宿区',
+  shinjuku: '新宿区',
+  'chiyoda-ku': '千代田区',
+  chiyoda: '千代田区',
+  'chuo-ku': '中央区',
+  seoul: '首尔',
+  busan: '釜山',
+  incheon: '仁川',
+  daegu: '大邱',
+  daejeon: '大田',
+  gwangju: '光州',
+  'gyeonggi-do': '京畿道',
+  'los angeles': '洛杉矶',
+  'new york': '纽约',
+  'san jose': '圣何塞',
+  'san francisco': '旧金山',
+  seattle: '西雅图',
+  chicago: '芝加哥',
+  dallas: '达拉斯',
+  miami: '迈阿密',
+  ashburn: '阿什本',
+  singapore: '新加坡',
+  'hong kong': '香港',
+  taipei: '台北',
+  hanoi: '河内',
+  'ho chi minh city': '胡志明市',
+  bangkok: '曼谷',
+  london: '伦敦',
+  frankfurt: '法兰克福',
+  amsterdam: '阿姆斯特丹',
+  paris: '巴黎',
+  moscow: '莫斯科',
+  'saint petersburg': '圣彼得堡',
+  sydney: '悉尼',
+  melbourne: '墨尔本',
+  toronto: '多伦多',
+  vancouver: '温哥华',
+  bucharest: '布加勒斯特',
+}
+
+function normalizeLocationToken(raw: string | null | undefined): string {
+  const s = (raw ?? '').trim()
+  if (!s) return ''
+  return LOCATION_ZH_ALIASES[s.toLowerCase()] || s
+}
+
+export function formatLocationCN(
+  region: string | null | undefined,
+  city: string | null | undefined,
+): string {
+  const r = normalizeLocationToken(region)
+  const c = normalizeLocationToken(city)
+  if (!r && !c) return ''
+  if (!r) return c
+  if (!c) return r
+  if (r.toLowerCase() === c.toLowerCase()) return r
+  if (r.includes(c)) return r
+  if (c.includes(r)) return c
+  return `${r} ${c}`
 }
 
 export function protocolLabel(proto: string | null | undefined): string {

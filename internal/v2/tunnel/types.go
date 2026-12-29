@@ -20,6 +20,8 @@ type CandidateNode struct {
 	HostName   string `json:"host_name"`
 	IP         string `json:"ip"`
 	Country    string `json:"country"`
+	Region     string `json:"region,omitempty"`
+	City       string `json:"city,omitempty"`
 	OVPNConfig string `json:"ovpn_config,omitempty"`
 	OVPNProto  string `json:"ovpn_proto,omitempty"`
 	OVPNPort   int    `json:"ovpn_port,omitempty"`

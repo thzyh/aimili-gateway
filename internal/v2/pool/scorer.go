@@ -64,6 +64,8 @@ type CandidateEntry struct {
 	IP             string     `json:"ip"`
 	ExitIP         string     `json:"exit_ip,omitempty"`
 	Country        string     `json:"country"`
+	Region         string     `json:"region,omitempty"`
+	City           string     `json:"city,omitempty"`
 	ISP            string     `json:"isp,omitempty"`
 	IPClass        IPClass    `json:"ip_class"`
 	OVPNConfig     string     `json:"-"`
@@ -97,6 +99,8 @@ func (c CandidateEntry) ToTunnelCandidate() tunnel.CandidateNode {
 		HostName:   c.HostName,
 		IP:         c.IP,
 		Country:    c.Country,
+		Region:     c.Region,
+		City:       c.City,
 		OVPNConfig: c.OVPNConfig,
 		OVPNProto:  c.OVPNProto,
 		OVPNPort:   c.OVPNPort,

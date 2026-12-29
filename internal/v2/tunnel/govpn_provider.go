@@ -30,7 +30,60 @@ const (
 	defaultSpeedtestHost       = "speed.cloudflare.com"
 	defaultSpeedtestFallbackIP = "104.16.132.229"
 	defaultSpeedtestBytes      = 2500000
+	hostIPCacheTTL             = 15 * time.Minute
 )
+
+type speedtestEndpoint struct {
+	Name       string
+	Host       string
+	Path       string
+	UseRange   bool
+	FallbackIP string
+	Scheme     string // defaults to "https"
+	Port       string // defaults to "443"
+}
+
+var defaultDownloadEndpoints = []speedtestEndpoint{
+	{
+		Name:     "apple-cdn",
+		Host:     "mensura.cdn-apple.com",
+		Path:     "/api/v1/gm/large",
+		UseRange: true,
+	},
+	{
+		Name:     "google-cdn",
+		Host:     "dl.google.com",
+		Path:     "/chrome/mac/universal/stable/GGRO/googlechrome.dmg",
+		UseRange: true,
+	},
+	{
+		Name:     "fastly-jsdelivr",
+		Host:     "cdn.jsdelivr.net",
+		Path:     "/npm/monaco-editor@0.50.0/min/vs/editor/editor.main.js",
+		UseRange: true,
+	},
+	{
+		Name:       "cloudflare",
+		Host:       defaultSpeedtestHost,
+		Path:       "/__down",
+		UseRange:   false,
+		FallbackIP: defaultSpeedtestFallbackIP,
+	},
+}
+
+var defaultUploadEndpoints = []speedtestEndpoint{
+	{
+		Name: "apple-slurp",
+		Host: "mensura.cdn-apple.com",
+		Path: "/api/v1/gm/slurp",
+	},
+	{
+		Name:       "cloudflare-up",
+		Host:       defaultSpeedtestHost,
+		Path:       "/__up",
+		FallbackIP: defaultSpeedtestFallbackIP,
+	},
+}
 
 // GovpnOptions configures the dual-protocol userspace tunnel provider.
 type GovpnOptions struct {
@@ -43,17 +96,24 @@ type GovpnOptions struct {
 	SpeedtestTimeout time.Duration
 	Limiter          *ConcurrencyLimiter
 	// Internal hooks for deterministic testing.
-	dialSoftEtherFn func(ctx context.Context, node CandidateNode) (Session, error)
-	dialOpenVPNFn   func(ctx context.Context, node CandidateNode) (Session, error)
-	speedtestIPFn   func() string
-	traceURL        string
+	dialSoftEtherFn   func(ctx context.Context, node CandidateNode) (Session, error)
+	dialOpenVPNFn     func(ctx context.Context, node CandidateNode) (Session, error)
+	speedtestIPFn     func() string
+	downloadEndpoints []speedtestEndpoint
+	uploadEndpoints   []speedtestEndpoint
+	traceURL          string
+}
+
+type cachedHostIP struct {
+	ip        string
+	expiresAt time.Time
 }
 
 // GovpnProvider dials VPN Gate nodes using SoftEther native TLS first, falling back to OpenVPN.
 type GovpnProvider struct {
-	opts       GovpnOptions
-	cfIPMu     sync.Mutex
-	cachedCFIP string
+	opts        GovpnOptions
+	cfIPMu      sync.Mutex
+	hostIPCache map[string]cachedHostIP
 }
 
 // NewGovpnProvider builds a production-ready dual-protocol provider based on Phase 0 findings.
@@ -75,9 +135,12 @@ func NewGovpnProvider(opts GovpnOptions) *GovpnProvider {
 		opts.ProbeTimeout = 8 * time.Second
 	}
 	if opts.SpeedtestTimeout <= 0 {
-		opts.SpeedtestTimeout = 12 * time.Second
+		opts.SpeedtestTimeout = 18 * time.Second
 	}
-	return &GovpnProvider{opts: opts}
+	return &GovpnProvider{
+		opts:        opts,
+		hostIPCache: make(map[string]cachedHostIP),
+	}
 }
 
 type govpnSession struct {
@@ -442,29 +505,184 @@ func (p *GovpnProvider) probeTraceURL(ctx context.Context, session Session, trac
 	}, nil
 }
 
-func (p *GovpnProvider) resolveSpeedtestIP() string {
+func (p *GovpnProvider) resolveHostIPv4(host, fallbackIP string) (string, error) {
 	if p.opts.speedtestIPFn != nil {
-		return p.opts.speedtestIPFn()
+		if ip := strings.TrimSpace(p.opts.speedtestIPFn()); ip != "" {
+			return ip, nil
+		}
 	}
+	if net.ParseIP(host) != nil {
+		return host, nil
+	}
+	now := time.Now()
 	p.cfIPMu.Lock()
-	defer p.cfIPMu.Unlock()
-	if p.cachedCFIP != "" {
-		return p.cachedCFIP
+	if entry, ok := p.hostIPCache[host]; ok && entry.ip != "" && now.Before(entry.expiresAt) {
+		p.cfIPMu.Unlock()
+		return entry.ip, nil
 	}
-	ips, err := net.LookupIP(defaultSpeedtestHost)
+	p.cfIPMu.Unlock()
+
+	ips, err := net.LookupIP(host)
 	if err == nil {
 		for _, ip := range ips {
 			if ip4 := ip.To4(); ip4 != nil {
-				p.cachedCFIP = ip4.String()
-				return p.cachedCFIP
+				resolved := ip4.String()
+				p.cfIPMu.Lock()
+				p.hostIPCache[host] = cachedHostIP{ip: resolved, expiresAt: now.Add(hostIPCacheTTL)}
+				p.cfIPMu.Unlock()
+				return resolved, nil
 			}
 		}
 	}
-	p.cachedCFIP = defaultSpeedtestFallbackIP
-	return p.cachedCFIP
+	if fallbackIP != "" {
+		return fallbackIP, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return "", fmt.Errorf("no ipv4 found for %s", host)
 }
 
-// Speedtest runs a single-concurrency streaming HTTPS download test through the tunnel.
+func (p *GovpnProvider) runDownloadEndpoint(ctx context.Context, session Session, ep speedtestEndpoint, bytes int) (int64, time.Duration, error) {
+	targetIP, err := p.resolveHostIPv4(ep.Host, ep.FallbackIP)
+	if err != nil {
+		return 0, 0, err
+	}
+	scheme := ep.Scheme
+	if scheme == "" {
+		scheme = "https"
+	}
+	port := ep.Port
+	if port == "" {
+		if scheme == "http" {
+			port = "80"
+		} else {
+			port = "443"
+		}
+	}
+
+	tr := &http.Transport{
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return session.DialContext(dctx, "tcp4", net.JoinHostPort(targetIP, port))
+		},
+		TLSClientConfig:   &tls.Config{ServerName: ep.Host},
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+
+	attemptTimeout := 10 * time.Second
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 0 && rem < attemptTimeout {
+			attemptTimeout = rem
+		}
+	}
+	actx, cancel := context.WithTimeout(ctx, attemptTimeout)
+	defer cancel()
+
+	rawURL := fmt.Sprintf("%s://%s%s", scheme, ep.Host, ep.Path)
+	if !ep.UseRange && strings.Contains(ep.Path, "__down") {
+		rawURL = fmt.Sprintf("%s://%s%s?bytes=%d", scheme, ep.Host, ep.Path, bytes)
+	}
+	req, err := http.NewRequestWithContext(actx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	if ep.UseRange && bytes > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", bytes-1))
+	}
+
+	hc := &http.Client{Transport: tr, Timeout: attemptTimeout}
+	start := time.Now()
+	resp, err := hc.Do(req)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return 0, 0, fmt.Errorf("speedtest http %d (%s)", resp.StatusCode, ep.Name)
+	}
+	n, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, int64(bytes)))
+	dur := time.Since(start)
+	if dur <= 0 {
+		dur = time.Millisecond
+	}
+	minAccepted := int64(32 * 1024)
+	if int64(bytes) < minAccepted {
+		minAccepted = int64(bytes)
+	}
+	if n < minAccepted {
+		if copyErr != nil {
+			return n, dur, copyErr
+		}
+		return n, dur, fmt.Errorf("speedtest short body %d bytes (%s)", n, ep.Name)
+	}
+	return n, dur, nil
+}
+
+func (p *GovpnProvider) runUploadEndpoint(ctx context.Context, session Session, ep speedtestEndpoint, uploadSize int64) (int64, time.Duration, error) {
+	targetIP, err := p.resolveHostIPv4(ep.Host, ep.FallbackIP)
+	if err != nil {
+		return 0, 0, err
+	}
+	scheme := ep.Scheme
+	if scheme == "" {
+		scheme = "https"
+	}
+	port := ep.Port
+	if port == "" {
+		if scheme == "http" {
+			port = "80"
+		} else {
+			port = "443"
+		}
+	}
+
+	tr := &http.Transport{
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return session.DialContext(dctx, "tcp4", net.JoinHostPort(targetIP, port))
+		},
+		TLSClientConfig:   &tls.Config{ServerName: ep.Host},
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+
+	upCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+
+	upReader := &zeroChunkReader{remaining: uploadSize}
+	req, err := http.NewRequestWithContext(upCtx, http.MethodPost, fmt.Sprintf("%s://%s%s", scheme, ep.Host, ep.Path), upReader)
+	if err != nil {
+		return 0, 0, err
+	}
+	req.ContentLength = uploadSize
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+	hc := &http.Client{Transport: tr, Timeout: 7 * time.Second}
+	start := time.Now()
+	resp, err := hc.Do(req)
+	if err != nil {
+		return 0, 0, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0, 0, fmt.Errorf("upload http %d (%s)", resp.StatusCode, ep.Name)
+	}
+	dur := time.Since(start)
+	if dur <= 0 {
+		dur = time.Millisecond
+	}
+	sent := uploadSize - upReader.remaining
+	if sent <= 0 {
+		return 0, dur, errors.New("upload sent 0 bytes")
+	}
+	return sent, dur, nil
+}
+
+// Speedtest runs a single-concurrency streaming HTTPS download & upload test through the tunnel,
+// rotating across multiple global Anycast CDN endpoints so WAF/challenge on one host never breaks测速.
 func (p *GovpnProvider) Speedtest(ctx context.Context, session Session, bytes int) (SpeedtestResult, error) {
 	if session == nil {
 		return SpeedtestResult{}, errors.New("session is nil")
@@ -486,73 +704,62 @@ func (p *GovpnProvider) Speedtest(ctx context.Context, session Session, bytes in
 	sctx, cancel := context.WithTimeout(ctx, p.opts.SpeedtestTimeout)
 	defer cancel()
 
-	targetIP := p.resolveSpeedtestIP()
-	tr := &http.Transport{
-		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-			return session.DialContext(dctx, "tcp", net.JoinHostPort(targetIP, "443"))
-		},
-		TLSClientConfig:   &tls.Config{ServerName: defaultSpeedtestHost},
-		DisableKeepAlives: true,
+	dlEndpoints := p.opts.downloadEndpoints
+	if len(dlEndpoints) == 0 {
+		dlEndpoints = defaultDownloadEndpoints
 	}
-	defer tr.CloseIdleConnections()
 
-	hc := &http.Client{Transport: tr, Timeout: p.opts.SpeedtestTimeout}
-	u := fmt.Sprintf("https://%s/__down?bytes=%d", defaultSpeedtestHost, bytes)
-	req, err := http.NewRequestWithContext(sctx, http.MethodGet, u, nil)
-	if err != nil {
-		return SpeedtestResult{}, err
+	var (
+		n       int64
+		dur     time.Duration
+		lastErr error
+	)
+	for _, ep := range dlEndpoints {
+		if sctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = sctx.Err()
+			}
+			break
+		}
+		gotN, gotDur, derr := p.runDownloadEndpoint(sctx, session, ep, bytes)
+		if derr == nil {
+			n = gotN
+			dur = gotDur
+			lastErr = nil
+			break
+		}
+		lastErr = derr
+		low := strings.ToLower(derr.Error())
+		if strings.Contains(low, "no route to host") || strings.Contains(low, "session is nil") {
+			break
+		}
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; aimili-gateway/v2)")
-
-	start := time.Now()
-	resp, err := hc.Do(req)
-	if err != nil {
-		return SpeedtestResult{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return SpeedtestResult{}, fmt.Errorf("speedtest http %d", resp.StatusCode)
-	}
-	n, err := io.Copy(io.Discard, resp.Body)
-	dur := time.Since(start)
-	if dur <= 0 {
-		dur = time.Millisecond
-	}
-	if n < 64*1024 && err != nil {
-		return SpeedtestResult{}, err
+	if lastErr != nil {
+		return SpeedtestResult{}, lastErr
 	}
 	mbps := (float64(n) * 8.0) / (dur.Seconds() * 1000.0 * 1000.0)
 
-	// Lightweight zero-alloc streaming upload test (512 KiB, 8s cap; degrades gracefully if blocked).
+	// Lightweight zero-alloc streaming upload test (512 KiB; rotates across endpoints and degrades gracefully).
 	var upMbps float64
 	var upBytes int64
 	var upDur time.Duration
 	const uploadSize = 512 * 1024
-	upCtx, upCancel := context.WithTimeout(ctx, 8*time.Second)
-	upReader := &zeroChunkReader{remaining: uploadSize}
-	upReq, uerr := http.NewRequestWithContext(upCtx, http.MethodPost, fmt.Sprintf("https://%s/__up", defaultSpeedtestHost), upReader)
-	if uerr == nil {
-		upReq.ContentLength = uploadSize
-		upReq.Header.Set("Content-Type", "application/octet-stream")
-		upReq.Header.Set("User-Agent", "Mozilla/5.0 (compatible; aimili-gateway)")
-		upStart := time.Now()
-		upResp, derr := hc.Do(upReq)
-		if derr == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 4096))
-			_ = upResp.Body.Close()
-			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
-				upDur = time.Since(upStart)
-				if upDur <= 0 {
-					upDur = time.Millisecond
-				}
-				upBytes = uploadSize - upReader.remaining
-				if upBytes > 0 {
-					upMbps = (float64(upBytes) * 8.0) / (upDur.Seconds() * 1000.0 * 1000.0)
-				}
-			}
+	upEndpoints := p.opts.uploadEndpoints
+	if len(upEndpoints) == 0 {
+		upEndpoints = defaultUploadEndpoints
+	}
+	for _, ep := range upEndpoints {
+		if ctx.Err() != nil {
+			break
+		}
+		sent, uDur, uerr := p.runUploadEndpoint(ctx, session, ep, uploadSize)
+		if uerr == nil && sent > 0 {
+			upBytes = sent
+			upDur = uDur
+			upMbps = (float64(sent) * 8.0) / (uDur.Seconds() * 1000.0 * 1000.0)
+			break
 		}
 	}
-	upCancel()
 
 	return SpeedtestResult{
 		ExitIP:         probe.ExitIP,

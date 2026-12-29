@@ -250,6 +250,8 @@ func (m *Manager) LoadState(ctx context.Context) error {
 			HostName:     h.HostName,
 			IP:           h.IP,
 			Country:      h.Country,
+			Region:       h.Region,
+			City:         h.City,
 			IPClass:      ipClass,
 			OVPNConfig:   h.OVPNConfig,
 			OVPNProto:    h.OVPNProto,
@@ -374,9 +376,14 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 	prevByID := make(map[string]CandidateEntry, len(m.candidates))
 	for _, prev := range m.candidates {
 		prevByID[prev.NodeID] = prev
-		// Non-destructive retention: preserve recently active/supplemented candidates missing from a single CSV tick.
+		if prev.ExitIP != "" && prev.ExitIP != prev.IP {
+			addIP(prev.ExitIP)
+		}
+		// Non-destructive retention: preserve recently active/supplemented candidates missing from a single CSV tick,
+		// while evicting non-favorite zombie offline nodes that are already repeatedly failing or pure-UDP in cooldown.
 		if _, exists := rawByID[prev.NodeID]; !exists {
-			if fetchErr != nil || (!prev.LastSeenAt.IsZero() && now.Sub(prev.LastSeenAt) <= 2*time.Hour) || prev.Favorite {
+			zombieOffline := fetchErr == nil && !prev.Favorite && (prev.FailCount >= 2 || (prev.InCooldown && prev.SEPort == 0))
+			if !zombieOffline && (fetchErr != nil || (!prev.LastSeenAt.IsZero() && now.Sub(prev.LastSeenAt) <= 2*time.Hour) || prev.Favorite) {
 				rawByID[prev.NodeID] = prev
 				addIP(prev.IP)
 			}
@@ -400,6 +407,8 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 				HostName:     h.HostName,
 				IP:           h.IP,
 				Country:      h.Country,
+				Region:       h.Region,
+				City:         h.City,
 				IPClass:      ipClass,
 				OVPNConfig:   h.OVPNConfig,
 				OVPNProto:    h.OVPNProto,
@@ -442,6 +451,12 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 			if entry.ISP == "" && prev.ISP != "" {
 				entry.ISP = prev.ISP
 			}
+			if entry.Region == "" && prev.Region != "" {
+				entry.Region = prev.Region
+			}
+			if entry.City == "" && prev.City != "" {
+				entry.City = prev.City
+			}
 			if entry.OVPNConfig == "" && prev.OVPNConfig != "" {
 				entry.OVPNConfig = prev.OVPNConfig
 				entry.OVPNProto = prev.OVPNProto
@@ -453,9 +468,25 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 			if entry.Country == "" && er.CountryCode != "" {
 				entry.Country = er.CountryCode
 			}
+			if er.Region != "" {
+				entry.Region = er.Region
+			}
+			if er.City != "" {
+				entry.City = er.City
+			}
 			entry.IPClass = ClassifyIP(entry.HostName, &er)
 		} else if entry.IPClass == "" || entry.IPClass == IPClassUnknown {
 			entry.IPClass = ClassifyIP(entry.HostName, nil)
+		}
+		if entry.ExitIP != "" && entry.ExitIP != entry.IP {
+			if exitEr, ok := enriched[entry.ExitIP]; ok {
+				if exitEr.Region != "" {
+					entry.Region = exitEr.Region
+				}
+				if exitEr.City != "" {
+					entry.City = exitEr.City
+				}
+			}
 		}
 		if fav, isFav := m.favorites[id]; isFav {
 			entry.Favorite = true
@@ -465,6 +496,12 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 			entry.RecentChecks = h.RecentChecks
 			entry.RecentOK = h.RecentOK
 			entry.LastTwoOK = h.LastTwoOK
+			if entry.Region == "" && h.Region != "" {
+				entry.Region = h.Region
+			}
+			if entry.City == "" && h.City != "" {
+				entry.City = h.City
+			}
 			if entry.SEPort == 0 && h.SEPort > 0 {
 				entry.SEPort = h.SEPort
 			}
@@ -597,6 +634,12 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 	for i := range matched {
 		if er, ok := enriched[matched[i].IP]; ok {
 			matched[i].ISP = er.ISP
+			if er.Region != "" {
+				matched[i].Region = er.Region
+			}
+			if er.City != "" {
+				matched[i].City = er.City
+			}
 			matched[i].IPClass = ClassifyIP(matched[i].HostName, &er)
 		} else {
 			matched[i].IPClass = ClassifyIP(matched[i].HostName, nil)
@@ -609,6 +652,12 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 			matched[i].RecentChecks = h.RecentChecks
 			matched[i].RecentOK = h.RecentOK
 			matched[i].LastTwoOK = h.LastTwoOK
+			if matched[i].Region == "" && h.Region != "" {
+				matched[i].Region = h.Region
+			}
+			if matched[i].City == "" && h.City != "" {
+				matched[i].City = h.City
+			}
 			if matched[i].SEPort == 0 && h.SEPort > 0 {
 				matched[i].SEPort = h.SEPort
 			}
@@ -656,6 +705,12 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 			}
 			if c.ExitIP == "" && prev.ExitIP != "" {
 				c.ExitIP = prev.ExitIP
+			}
+			if c.Region == "" && prev.Region != "" {
+				c.Region = prev.Region
+			}
+			if c.City == "" && prev.City != "" {
+				c.City = prev.City
 			}
 		}
 		mergedMap[c.NodeID] = c
@@ -801,6 +856,12 @@ func (m *Manager) persistL1Metadata(ctx context.Context, entry CandidateEntry, n
 	h.IP = entry.IP
 	h.HostName = entry.HostName
 	h.Country = entry.Country
+	if entry.Region != "" {
+		h.Region = entry.Region
+	}
+	if entry.City != "" {
+		h.City = entry.City
+	}
 	if entry.OVPNConfig != "" {
 		h.OVPNConfig = entry.OVPNConfig
 	}
@@ -953,6 +1014,12 @@ func (m *Manager) recordProbeOutcome(ctx context.Context, entry CandidateEntry, 
 	if entry.Country != "" {
 		h.Country = entry.Country
 	}
+	if entry.Region != "" {
+		h.Region = entry.Region
+	}
+	if entry.City != "" {
+		h.City = entry.City
+	}
 	if entry.OVPNConfig != "" {
 		h.OVPNConfig = entry.OVPNConfig
 	}
@@ -1002,6 +1069,12 @@ func (m *Manager) recordProbeOutcome(ctx context.Context, entry CandidateEntry, 
 				if strings.TrimSpace(entry.ExitIP) != "" && m.candidates[i].ExitIP != strings.TrimSpace(entry.ExitIP) {
 					m.candidates[i].ExitIP = strings.TrimSpace(entry.ExitIP)
 					updatedCand = true
+				}
+				if entry.Region != "" && m.candidates[i].Region == "" {
+					m.candidates[i].Region = entry.Region
+				}
+				if entry.City != "" && m.candidates[i].City == "" {
+					m.candidates[i].City = entry.City
 				}
 				m.candidates[i].L2Verified = true
 				m.candidates[i].L2VerifiedAt = now
@@ -1234,6 +1307,8 @@ func (m *Manager) RecordSuccess(ctx context.Context, nodeID string, exitIP strin
 				HostName:   h.HostName,
 				IP:         h.IP,
 				Country:    h.Country,
+				Region:     h.Region,
+				City:       h.City,
 				IPClass:    ipClass,
 				OVPNConfig: h.OVPNConfig,
 				OVPNProto:  h.OVPNProto,
@@ -1428,6 +1503,8 @@ func (m *Manager) GetCandidateByID(nodeID string) (tunnel.CandidateNode, bool) {
 			HostName:   h.HostName,
 			IP:         h.IP,
 			Country:    h.Country,
+			Region:     h.Region,
+			City:       h.City,
 			OVPNConfig: h.OVPNConfig,
 			OVPNProto:  h.OVPNProto,
 			OVPNPort:   h.OVPNPort,

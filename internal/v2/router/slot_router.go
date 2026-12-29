@@ -155,6 +155,8 @@ func (lt *liveTunnel) snapshot(now time.Time) TunnelSnapshot {
 		HostName:      lt.node.HostName,
 		IP:            lt.node.IP,
 		Country:       lt.node.Country,
+		Region:        lt.node.Region,
+		City:          lt.node.City,
 		Protocol:      lt.info.Protocol,
 		RemotePort:    lt.info.RemotePort,
 		ExitIP:        exitIP,

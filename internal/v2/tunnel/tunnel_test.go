@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -176,5 +177,67 @@ func TestConcurrencyLimiterAndMemoryGuard(t *testing.T) {
 	}
 	if err := guard.AllowLowPriority(); !errors.Is(err, ErrMemoryPressure) {
 		t.Fatalf("expected ErrMemoryPressure, got %v", err)
+	}
+}
+
+func TestSpeedtestRotatesPastHTTP403ChallengeToHealthyMirror(t *testing.T) {
+	payload := make([]byte, 128*1024)
+	for i := range payload {
+		payload[i] = 'A'
+	}
+	var hitBlocked, hitHealthy, hitUpload int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cdn-cgi/trace":
+			_, _ = w.Write([]byte("ip=203.0.113.88\n"))
+		case "/blocked":
+			hitBlocked++
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("challenge"))
+		case "/healthy":
+			hitHealthy++
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload)
+		case "/slurp":
+			hitUpload++
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	srvHost, srvPort, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	sess := &stubSession{
+		dialFn: func(ctx context.Context, network, address string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", net.JoinHostPort(srvHost, srvPort))
+		},
+	}
+
+	provider := NewGovpnProvider(GovpnOptions{
+		ProbeTimeout:     3 * time.Second,
+		SpeedtestTimeout: 5 * time.Second,
+		traceURL:         "http://" + srvHost + ":" + srvPort + "/cdn-cgi/trace",
+		downloadEndpoints: []speedtestEndpoint{
+			{Name: "blocked-403", Host: srvHost, Path: "/blocked", Scheme: "http", Port: srvPort},
+			{Name: "healthy-206", Host: srvHost, Path: "/healthy", UseRange: true, Scheme: "http", Port: srvPort},
+		},
+		uploadEndpoints: []speedtestEndpoint{
+			{Name: "blocked-up", Host: srvHost, Path: "/blocked", Scheme: "http", Port: srvPort},
+			{Name: "healthy-up", Host: srvHost, Path: "/slurp", Scheme: "http", Port: srvPort},
+		},
+	})
+
+	res, err := provider.Speedtest(context.Background(), sess, len(payload))
+	if err != nil {
+		t.Fatalf("expected fallback speedtest to succeed, got %v", err)
+	}
+	if hitBlocked < 2 || hitHealthy != 1 || hitUpload != 1 {
+		t.Fatalf("unexpected hit counts: blocked=%d healthy=%d upload=%d", hitBlocked, hitHealthy, hitUpload)
+	}
+	if res.ExitIP != "203.0.113.88" || res.BytesRead != int64(len(payload)) || res.DownloadMbps <= 0 || res.UploadMbps <= 0 {
+		t.Fatalf("unexpected speedtest result: %+v", res)
 	}
 }

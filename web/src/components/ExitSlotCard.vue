@@ -20,6 +20,7 @@ import {
   countryLabel,
   formatBytes,
   formatDurationCN,
+  formatLocationCN,
   formatMbps,
   formatMs,
   protocolLabel,
@@ -165,6 +166,13 @@ function onCountryChange(evt: Event) {
           <template v-if="slot.active">
             <CountryFlag :code="slot.active.country" />
             <span class="shrink-0 font-medium text-[#EAF6FF]">{{ countryLabel(slot.active.country) }}</span>
+            <span
+              v-if="formatLocationCN(slot.active.region, slot.active.city)"
+              class="max-w-[104px] truncate text-[11px] text-[#8EA9C9]"
+              :title="formatLocationCN(slot.active.region, slot.active.city)"
+            >
+              {{ formatLocationCN(slot.active.region, slot.active.city) }}
+            </span>
             <span class="text-[#5B7699]">·</span>
             <span class="tabular-nums truncate text-[#EAF6FF]">{{ slot.active.exit_ip || slot.active.ip }}</span>
             <span

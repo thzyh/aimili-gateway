@@ -69,6 +69,8 @@ type TunnelSnapshot struct {
 	HostName      string              `json:"host_name"`
 	IP            string              `json:"ip"`
 	Country       string              `json:"country"`
+	Region        string              `json:"region,omitempty"`
+	City          string              `json:"city,omitempty"`
 	Protocol      tunnel.ProtocolKind `json:"protocol"`
 	RemotePort    int                 `json:"remote_port"`
 	ExitIP        string              `json:"exit_ip"`

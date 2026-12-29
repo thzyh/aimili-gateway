@@ -4,6 +4,7 @@ import { ChevronDown, ChevronRight, Gauge, Globe2, RefreshCw, Search, ShieldChec
 import CountryFlag from './CountryFlag.vue'
 import {
   countryLabel,
+  formatLocationCN,
   formatMbps,
   formatMs,
   ipClassLabel,
@@ -112,7 +113,8 @@ const filtered = computed(() => {
     if (filterClass.value === 'cooldown' && !c.in_cooldown) return false
     if (filterCountry.value !== 'ALL' && c.country.toUpperCase() !== filterCountry.value) return false
     if (kw) {
-      const hay = `${c.node_id} ${c.host_name} ${c.ip} ${effectiveExitIp(c)} ${c.country} ${c.isp ?? ''} ${c.favorite_note ?? ''}`.toLowerCase()
+      const loc = formatLocationCN(c.region, c.city)
+      const hay = `${c.node_id} ${c.host_name} ${c.ip} ${effectiveExitIp(c)} ${c.country} ${c.region ?? ''} ${c.city ?? ''} ${loc} ${c.isp ?? ''} ${c.favorite_note ?? ''}`.toLowerCase()
       if (!hay.includes(kw)) return false
     }
     return true
@@ -232,7 +234,7 @@ function cooldownRemaining(until?: string | null): string {
           <input
             v-model="keyword"
             type="text"
-            placeholder="搜索 IP / 运营商 / 备注"
+            placeholder="搜索 IP / 城市 / 运营商 / 备注"
             class="h-8 w-48 rounded-lg border border-[#00F0FF]/20 bg-[#040814]/85 pr-2.5 pl-8 text-xs text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
           />
         </div>
@@ -431,7 +433,15 @@ function cooldownRemaining(until?: string | null): string {
                   {{ cooldownRemaining(node.cooldown_until) }}
                 </span>
               </div>
-              <div class="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[#5B7699]">
+              <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#5B7699]">
+                <span
+                  v-if="formatLocationCN(node.region, node.city)"
+                  class="max-w-[160px] truncate text-[#8EA9C9]"
+                  :title="formatLocationCN(node.region, node.city)"
+                >
+                  {{ formatLocationCN(node.region, node.city) }}
+                </span>
+                <span v-if="formatLocationCN(node.region, node.city)" class="text-[#5B7699]">·</span>
                 <span class="max-w-xs truncate">{{ node.isp || node.host_name || '志愿者线路' }}</span>
                 <span v-if="node.favorite_note" class="text-[#FFB84D]">· {{ node.favorite_note }}</span>
               </div>

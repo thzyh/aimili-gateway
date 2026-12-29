@@ -39,6 +39,8 @@ const mockOverview: OverviewPayload = {
           host_name: 'home-jp',
           ip: '126.34.160.86',
           country: 'JP',
+          region: '爱知县',
+          city: '名古屋市',
           protocol: 'softether',
           remote_port: 1376,
           exit_ip: '114.163.101.144',
@@ -121,6 +123,8 @@ const mockCandidates: CandidateEntry[] = [
     host_name: 'home-jp-1',
     ip: '126.34.160.86',
     country: 'JP',
+    region: '爱知县',
+    city: '名古屋市',
     isp: 'SoftBank BB',
     ip_class: 'residential',
     se_port: 1376,
@@ -141,6 +145,8 @@ const mockCandidates: CandidateEntry[] = [
     host_name: 'home-hk',
     ip: '58.152.117.236',
     country: 'HK',
+    region: 'Hong Kong',
+    city: 'Hong Kong',
     isp: 'HKT',
     ip_class: 'residential',
     se_port: 1852,
@@ -253,6 +259,8 @@ describe('Aimili 网关中文控制台验收测试', () => {
     expect(tableHtml).toContain('出口 1')
     expect(tableHtml).toContain('114.163.101.144')
     expect(tableHtml).toContain('入口 126.34.160.86')
+    expect(tableHtml).toContain('爱知县 名古屋市')
+    expect(tableHtml).toContain('香港')
     expect(tableHtml).toContain('热备 1')
     expect(tableHtml).toContain('48h稳态召回')
     expect(text).not.toContain('网关进程内存 (RSS)')

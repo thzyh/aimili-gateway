@@ -23,6 +23,8 @@ type V2HomeHistoryRecord struct {
 	IP           string
 	HostName     string
 	Country      string
+	Region       string
+	City         string
 	OVPNConfig   string
 	OVPNProto    string
 	OVPNPort     int
@@ -41,6 +43,8 @@ type V2HomeHistoryRecord struct {
 type V2IPEnrichRecord struct {
 	IP          string
 	CountryCode string
+	Region      string
+	City        string
 	ISP         string
 	Org         string
 	Hosting     bool
@@ -150,13 +154,15 @@ func (s *Store) UpsertV2HomeHistory(ctx context.Context, rec V2HomeHistoryRecord
 	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO v2_home_history (
-			node_id, ip, host_name, country, ovpn_config, ovpn_proto, ovpn_port, se_port,
+			node_id, ip, host_name, country, region, city, ovpn_config, ovpn_proto, ovpn_port, se_port,
 			is_home, recent_checks, recent_ok, consec_ok, last_two_ok, avg_ttfb_ms, last_seen_at, last_ok_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(node_id) DO UPDATE SET
 			ip = excluded.ip,
 			host_name = excluded.host_name,
 			country = excluded.country,
+			region = CASE WHEN excluded.region != '' THEN excluded.region ELSE v2_home_history.region END,
+			city = CASE WHEN excluded.city != '' THEN excluded.city ELSE v2_home_history.city END,
 			ovpn_config = CASE WHEN excluded.ovpn_config != '' THEN excluded.ovpn_config ELSE v2_home_history.ovpn_config END,
 			ovpn_proto = CASE WHEN excluded.ovpn_proto != '' THEN excluded.ovpn_proto ELSE v2_home_history.ovpn_proto END,
 			ovpn_port = CASE WHEN excluded.ovpn_port > 0 THEN excluded.ovpn_port ELSE v2_home_history.ovpn_port END,
@@ -169,7 +175,7 @@ func (s *Store) UpsertV2HomeHistory(ctx context.Context, rec V2HomeHistoryRecord
 			avg_ttfb_ms = excluded.avg_ttfb_ms,
 			last_seen_at = excluded.last_seen_at,
 			last_ok_at = CASE WHEN excluded.last_ok_at != '' THEN excluded.last_ok_at ELSE v2_home_history.last_ok_at END
-	`, rec.NodeID, rec.IP, rec.HostName, rec.Country, rec.OVPNConfig, rec.OVPNProto, rec.OVPNPort, rec.SEPort,
+	`, rec.NodeID, rec.IP, rec.HostName, rec.Country, rec.Region, rec.City, rec.OVPNConfig, rec.OVPNProto, rec.OVPNPort, rec.SEPort,
 		boolToInt(rec.IsHome), rec.RecentChecks, rec.RecentOK, rec.ConsecOK, boolToInt(rec.LastTwoOK), rec.AvgTTFBMs,
 		rec.LastSeenAt.UTC().Format(time.RFC3339), lastOK)
 	return err
@@ -177,7 +183,7 @@ func (s *Store) UpsertV2HomeHistory(ctx context.Context, rec V2HomeHistoryRecord
 
 func (s *Store) ListV2HomeHistorySince(ctx context.Context, since time.Time) ([]V2HomeHistoryRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT node_id, ip, host_name, country, ovpn_config, ovpn_proto, ovpn_port, se_port,
+		SELECT node_id, ip, host_name, country, region, city, ovpn_config, ovpn_proto, ovpn_port, se_port,
 		       is_home, recent_checks, recent_ok, consec_ok, last_two_ok, avg_ttfb_ms, last_seen_at, last_ok_at
 		FROM v2_home_history
 		WHERE last_seen_at >= ?
@@ -192,7 +198,7 @@ func (s *Store) ListV2HomeHistorySince(ctx context.Context, since time.Time) ([]
 		var r V2HomeHistoryRecord
 		var isHome, lastTwo int
 		var seenStr, okStr string
-		if err := rows.Scan(&r.NodeID, &r.IP, &r.HostName, &r.Country, &r.OVPNConfig, &r.OVPNProto, &r.OVPNPort, &r.SEPort,
+		if err := rows.Scan(&r.NodeID, &r.IP, &r.HostName, &r.Country, &r.Region, &r.City, &r.OVPNConfig, &r.OVPNProto, &r.OVPNPort, &r.SEPort,
 			&isHome, &r.RecentChecks, &r.RecentOK, &r.ConsecOK, &lastTwo, &r.AvgTTFBMs, &seenStr, &okStr); err != nil {
 			return nil, err
 		}
@@ -210,24 +216,26 @@ func (s *Store) UpsertV2IPEnrich(ctx context.Context, rec V2IPEnrichRecord) erro
 		rec.FetchedAt = time.Now().UTC()
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO v2_ip_enrich_cache (ip, country_code, isp, org, hosting, proxy, mobile, fetched_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO v2_ip_enrich_cache (ip, country_code, region, city, isp, org, hosting, proxy, mobile, fetched_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(ip) DO UPDATE SET
 			country_code = excluded.country_code,
+			region = excluded.region,
+			city = excluded.city,
 			isp = excluded.isp,
 			org = excluded.org,
 			hosting = excluded.hosting,
 			proxy = excluded.proxy,
 			mobile = excluded.mobile,
 			fetched_at = excluded.fetched_at
-	`, rec.IP, rec.CountryCode, rec.ISP, rec.Org, boolToInt(rec.Hosting), boolToInt(rec.Proxy), boolToInt(rec.Mobile),
+	`, rec.IP, rec.CountryCode, rec.Region, rec.City, rec.ISP, rec.Org, boolToInt(rec.Hosting), boolToInt(rec.Proxy), boolToInt(rec.Mobile),
 		rec.FetchedAt.UTC().Format(time.RFC3339))
 	return err
 }
 
 func (s *Store) ListV2IPEnrichSince(ctx context.Context, since time.Time) (map[string]V2IPEnrichRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT ip, country_code, isp, org, hosting, proxy, mobile, fetched_at
+		SELECT ip, country_code, region, city, isp, org, hosting, proxy, mobile, fetched_at
 		FROM v2_ip_enrich_cache
 		WHERE fetched_at >= ?
 	`, since.UTC().Format(time.RFC3339))
@@ -240,7 +248,7 @@ func (s *Store) ListV2IPEnrichSince(ctx context.Context, since time.Time) (map[s
 		var r V2IPEnrichRecord
 		var h, p, m int
 		var ts string
-		if err := rows.Scan(&r.IP, &r.CountryCode, &r.ISP, &r.Org, &h, &p, &m, &ts); err != nil {
+		if err := rows.Scan(&r.IP, &r.CountryCode, &r.Region, &r.City, &r.ISP, &r.Org, &h, &p, &m, &ts); err != nil {
 			return nil, err
 		}
 		r.Hosting = h != 0
