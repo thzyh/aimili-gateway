@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bclswl0827/govpn"
@@ -88,6 +89,7 @@ var defaultUploadEndpoints = []speedtestEndpoint{
 // GovpnOptions configures the dual-protocol userspace tunnel provider.
 type GovpnOptions struct {
 	PreferSoftEther  bool
+	PreferOpenVPN    bool
 	AllowOpenVPN     bool
 	PortProbeTimeout time.Duration
 	ConnectTimeout   time.Duration
@@ -109,11 +111,12 @@ type cachedHostIP struct {
 	expiresAt time.Time
 }
 
-// GovpnProvider dials VPN Gate nodes using SoftEther native TLS first, falling back to OpenVPN.
+// GovpnProvider dials VPN Gate nodes with configurable protocol priority (SoftEther L2 or OpenVPN L3 first).
 type GovpnProvider struct {
-	opts        GovpnOptions
-	cfIPMu      sync.Mutex
-	hostIPCache map[string]cachedHostIP
+	opts          GovpnOptions
+	preferOpenVPN atomic.Bool
+	cfIPMu        sync.Mutex
+	hostIPCache   map[string]cachedHostIP
 }
 
 // NewGovpnProvider builds a production-ready dual-protocol provider based on Phase 0 findings.
@@ -137,10 +140,30 @@ func NewGovpnProvider(opts GovpnOptions) *GovpnProvider {
 	if opts.SpeedtestTimeout <= 0 {
 		opts.SpeedtestTimeout = 18 * time.Second
 	}
-	return &GovpnProvider{
+	p := &GovpnProvider{
 		opts:        opts,
 		hostIPCache: make(map[string]cachedHostIP),
 	}
+	p.preferOpenVPN.Store(opts.PreferOpenVPN)
+	return p
+}
+
+// SetPreferOpenVPN dynamically switches dial preference between OpenVPN L3 first
+// (zero L2 broadcast noise, ideal for bidirectional-billed VPS like Evoxt)
+// and SoftEther L2 first (higher connect rate for outbound-only VPS like DigitalOcean).
+func (p *GovpnProvider) SetPreferOpenVPN(prefer bool) {
+	if p == nil {
+		return
+	}
+	p.preferOpenVPN.Store(prefer)
+}
+
+// PreferOpenVPN reports whether OpenVPN L3 is currently prioritized on new dials.
+func (p *GovpnProvider) PreferOpenVPN() bool {
+	if p == nil {
+		return false
+	}
+	return p.preferOpenVPN.Load()
 }
 
 type govpnSession struct {
@@ -188,7 +211,8 @@ func (s *govpnSession) Close() error {
 	return err
 }
 
-// Dial connects to the candidate node using SoftEther TLS first and falling back to OpenVPN.
+// Dial connects to the candidate node using SoftEther TLS or OpenVPN L3 first depending on PreferOpenVPN,
+// automatically falling back to the alternate protocol on failure.
 func (p *GovpnProvider) Dial(ctx context.Context, node CandidateNode) (Session, error) {
 	if strings.TrimSpace(node.IP) == "" {
 		return nil, errors.New("candidate node IP is required")
@@ -199,32 +223,61 @@ func (p *GovpnProvider) Dial(ctx context.Context, node CandidateNode) (Session, 
 	}
 	defer release()
 
-	var errs []string
-	if p.opts.PreferSoftEther {
+	trySoftEther := func() (Session, error) {
 		seFn := p.opts.dialSoftEtherFn
 		if seFn == nil {
 			seFn = p.dialSoftEther
 		}
-		sess, err := seFn(ctx, node)
-		if err == nil {
-			return sess, nil
-		}
-		errs = append(errs, "softether: "+err.Error())
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
+		return seFn(ctx, node)
 	}
-
-	if p.opts.AllowOpenVPN && strings.TrimSpace(node.OVPNConfig) != "" {
+	tryOpenVPN := func() (Session, error) {
 		ovpnFn := p.opts.dialOpenVPNFn
 		if ovpnFn == nil {
 			ovpnFn = p.dialOpenVPN
 		}
-		sess, err := ovpnFn(ctx, node)
-		if err == nil {
-			return sess, nil
+		return ovpnFn(ctx, node)
+	}
+
+	canSE := p.opts.PreferSoftEther
+	canOVPN := p.opts.AllowOpenVPN && strings.TrimSpace(node.OVPNConfig) != ""
+
+	var errs []string
+	if p.preferOpenVPN.Load() {
+		if canOVPN {
+			sess, err := tryOpenVPN()
+			if err == nil {
+				return sess, nil
+			}
+			errs = append(errs, "openvpn: "+err.Error())
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 		}
-		errs = append(errs, "openvpn: "+err.Error())
+		if canSE {
+			sess, err := trySoftEther()
+			if err == nil {
+				return sess, nil
+			}
+			errs = append(errs, "softether: "+err.Error())
+		}
+	} else {
+		if canSE {
+			sess, err := trySoftEther()
+			if err == nil {
+				return sess, nil
+			}
+			errs = append(errs, "softether: "+err.Error())
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+		if canOVPN {
+			sess, err := tryOpenVPN()
+			if err == nil {
+				return sess, nil
+			}
+			errs = append(errs, "openvpn: "+err.Error())
+		}
 	}
 
 	if len(errs) == 0 {

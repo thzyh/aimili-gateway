@@ -266,7 +266,16 @@ const recovery = ref<RecoveryPolicyPayload>({
   traffic_quota_gb: 500,
   traffic_billing_mode: 'bidirectional',
   traffic_reset_day: 1,
+  vps_api_provider: '',
+  vps_api_username: '',
+  vps_api_public_key: '',
+  vps_api_private_key_configured: false,
+  vps_api_private_key_masked: '',
+  vps_api_server_id: '',
 })
+const vpsApiPrivateKeyDraft = ref('')
+const testingOfficialTraffic = ref(false)
+const officialTrafficTestResult = ref<import('../api/v2').OfficialTrafficSummary | null>(null)
 const savingRecovery = ref(false)
 
 const routerHydrated = ref(false)
@@ -319,6 +328,12 @@ onMounted(async () => {
       traffic_quota_gb: rec.traffic_quota_gb ?? 500,
       traffic_billing_mode: rec.traffic_billing_mode ?? 'bidirectional',
       traffic_reset_day: rec.traffic_reset_day ?? 1,
+      vps_api_provider: rec.vps_api_provider ?? '',
+      vps_api_username: rec.vps_api_username ?? '',
+      vps_api_public_key: rec.vps_api_public_key ?? '',
+      vps_api_private_key_configured: Boolean(rec.vps_api_private_key_configured),
+      vps_api_private_key_masked: rec.vps_api_private_key_masked ?? '',
+      vps_api_server_id: rec.vps_api_server_id ?? '',
     }
   }
   if (upd) {
@@ -618,12 +633,61 @@ async function handleRollbackUpdate() {
   }
 }
 
+async function handleTestOfficialTraffic() {
+  if (!recovery.value.vps_api_provider) {
+    pushNotice('error', '请先选择 VPS 官方流量 API 厂商（如 Evoxt）')
+    return
+  }
+  testingOfficialTraffic.value = true
+  officialTrafficTestResult.value = null
+  try {
+    const res = await v2Api.testOfficialTraffic({
+      vps_api_provider: recovery.value.vps_api_provider,
+      vps_api_username: (recovery.value.vps_api_username || '').trim(),
+      vps_api_public_key: (recovery.value.vps_api_public_key || '').trim(),
+      vps_api_private_key: vpsApiPrivateKeyDraft.value.trim(),
+      vps_api_server_id: (recovery.value.vps_api_server_id || '').trim(),
+    })
+    officialTrafficTestResult.value = res
+    if (res.available) {
+      pushNotice('success', `官方 API 连通成功：已用 ${res.used_gb} GB / 总配额 ${res.quota_gb} GB`)
+    } else {
+      pushNotice('error', res.error || '官方流量 API 测试失败')
+    }
+  } catch (err) {
+    pushNotice('error', err instanceof Error ? err.message : '官方流量 API 测试失败')
+  } finally {
+    testingOfficialTraffic.value = false
+  }
+}
+
 async function saveRecoveryPolicy() {
   savingRecovery.value = true
   try {
-    recovery.value = await v2Api.updateRecovery(recovery.value)
+    const payload: RecoveryPolicyPayload = {
+      ...recovery.value,
+      vps_api_provider: (recovery.value.vps_api_provider || '').trim(),
+      vps_api_username: (recovery.value.vps_api_username || '').trim(),
+      vps_api_public_key: (recovery.value.vps_api_public_key || '').trim(),
+      vps_api_server_id: (recovery.value.vps_api_server_id || '').trim(),
+    }
+    if (vpsApiPrivateKeyDraft.value.trim()) {
+      payload.vps_api_private_key = vpsApiPrivateKeyDraft.value.trim()
+    }
+    const saved = await v2Api.updateRecovery(payload)
+    recovery.value = {
+      ...recovery.value,
+      ...saved,
+      vps_api_provider: saved.vps_api_provider ?? '',
+      vps_api_username: saved.vps_api_username ?? '',
+      vps_api_public_key: saved.vps_api_public_key ?? '',
+      vps_api_private_key_configured: Boolean(saved.vps_api_private_key_configured),
+      vps_api_private_key_masked: saved.vps_api_private_key_masked ?? '',
+      vps_api_server_id: saved.vps_api_server_id ?? '',
+    }
+    vpsApiPrivateKeyDraft.value = ''
     recordOverview(await v2Api.overview())
-    pushNotice('success', '高级恢复与防老化参数已保存并生效')
+    pushNotice('success', '高级恢复、降噪与 VPS 流量策略已保存并生效')
   } catch (err) {
     pushNotice('error', err instanceof Error ? err.message : '保存高级参数失败')
   } finally {
@@ -1573,8 +1637,8 @@ async function saveRecoveryPolicy() {
               v-model="recovery.traffic_billing_mode"
               class="h-10 cursor-pointer rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
             >
-              <option value="bidirectional">双向计费（入站 + 出站，如 Evoxt）</option>
-              <option value="outbound">单向出站计费（仅出站，如 DigitalOcean）</option>
+              <option value="bidirectional">双向计费（入站 + 出站，如 Evoxt；自动优先 OpenVPN 零广播省流）</option>
+              <option value="outbound">单向出站计费（仅出站，如 DigitalOcean；SoftEther 优先）</option>
             </select>
           </label>
           <label class="flex flex-col gap-1.5 text-xs sm:col-span-2">
@@ -1587,6 +1651,120 @@ async function saveRecoveryPolicy() {
               class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
             />
           </label>
+
+          <!-- 可选：官方 VPS 流量统计 API 校准 -->
+          <div class="flex flex-col gap-3 rounded-xl border border-[#00F0FF]/18 bg-[#040814]/65 p-3.5 sm:col-span-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2 text-xs font-semibold text-[#EAF6FF]">
+                <span>可选：VPS 官方 API 精确流量统计</span>
+                <span class="rounded border border-[#00FF9D]/30 bg-[#00FF9D]/10 px-1.5 py-0.5 text-[10px] font-normal text-[#00FF9D]">
+                  已接入时主面板优先显示官方已用/剩余
+                </span>
+              </div>
+              <span class="text-[11px] text-[#5B7699]">
+                未支持的厂商（如 DigitalOcean）保持不启用，自动使用本机网卡实测
+              </span>
+            </div>
+
+            <label class="flex flex-col gap-1.5 text-xs">
+              <span class="text-[#8EA9C9]">官方流量数据源</span>
+              <select
+                v-model="recovery.vps_api_provider"
+                class="h-10 cursor-pointer rounded-lg border border-[#00F0FF]/25 bg-[#071124] px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+              >
+                <option value="">不启用（仅使用本机 Linux 网卡实测）</option>
+                <option value="evoxt">Evoxt 官方 API（GET /listserver 精确已用与剩余流量）</option>
+              </select>
+            </label>
+
+            <template v-if="recovery.vps_api_provider === 'evoxt'">
+              <p class="rounded-lg border border-[#00F0FF]/20 bg-[#071124]/90 px-3 py-2 text-[11px] leading-relaxed text-[#8EA9C9]">
+                请在 Evoxt 控制台「API 凭据」生成 Public Key / Private Key，并将本机公网 IP
+                <code v-if="state.subInfo?.public_host" class="mx-1 rounded bg-[#00F0FF]/12 px-1.5 py-0.5 font-mono text-[#00F0FF]">{{ state.subInfo.public_host }}</code>
+                加入 Evoxt API IP 白名单。Private Key 保存后仅存本机，绝不回传明文。
+              </p>
+
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label class="flex flex-col gap-1.5 text-xs">
+                  <span class="text-[#8EA9C9]">Evoxt 账号用户名 / 邮箱（username）</span>
+                  <input
+                    v-model="recovery.vps_api_username"
+                    type="text"
+                    placeholder="例如 yourname@example.com"
+                    class="h-9 rounded-lg border border-[#00F0FF]/25 bg-[#071124] px-3 text-xs text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+                  />
+                </label>
+
+                <label class="flex flex-col gap-1.5 text-xs">
+                  <span class="text-[#8EA9C9]">服务器 Service ID 或公网 IP（选填，留空自动匹配本机 IP）</span>
+                  <input
+                    v-model="recovery.vps_api_server_id"
+                    type="text"
+                    :placeholder="state.subInfo?.public_host ? `留空自动使用 ${state.subInfo.public_host}` : '例如 1012638'"
+                    class="h-9 rounded-lg border border-[#00F0FF]/25 bg-[#071124] px-3 text-xs text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+                  />
+                </label>
+
+                <label class="flex flex-col gap-1.5 text-xs">
+                  <span class="text-[#8EA9C9]">API Public Key</span>
+                  <input
+                    v-model="recovery.vps_api_public_key"
+                    type="text"
+                    placeholder="粘贴 Evoxt API Public Key"
+                    class="h-9 rounded-lg border border-[#00F0FF]/25 bg-[#071124] px-3 font-mono text-xs text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+                  />
+                </label>
+
+                <label class="flex flex-col gap-1.5 text-xs">
+                  <span class="text-[#8EA9C9]">
+                    API Private Key
+                    <span v-if="recovery.vps_api_private_key_configured" class="ml-1 text-[10px] text-[#00FF9D]">
+                      （已保存 {{ recovery.vps_api_private_key_masked || '****' }}）
+                    </span>
+                  </span>
+                  <input
+                    v-model="vpsApiPrivateKeyDraft"
+                    type="password"
+                    :placeholder="recovery.vps_api_private_key_configured ? '留空保持已保存密钥不变' : '粘贴 Evoxt API Private Key'"
+                    class="h-9 rounded-lg border border-[#00F0FF]/25 bg-[#071124] px-3 font-mono text-xs text-[#EAF6FF] placeholder-[#5B7699] outline-none focus:border-[#00F0FF]"
+                  />
+                </label>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  :disabled="testingOfficialTraffic"
+                  class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/12 px-3 text-xs font-medium text-[#00F0FF] transition hover:bg-[#00F0FF]/22 disabled:opacity-50"
+                  @click="handleTestOfficialTraffic"
+                >
+                  <RefreshCw v-if="testingOfficialTraffic" class="h-3.5 w-3.5 animate-spin" />
+                  <FlaskConical v-else class="h-3.5 w-3.5" />
+                  <span>{{ testingOfficialTraffic ? '测试连接中…' : '测试并拉取官方流量' }}</span>
+                </button>
+                <span class="text-[11px] text-[#5B7699]">测试通过后记得点击下方「保存高级策略」持久化生效</span>
+              </div>
+
+              <div
+                v-if="officialTrafficTestResult"
+                class="rounded-lg border px-3 py-2 text-[11px] leading-relaxed"
+                :class="
+                  officialTrafficTestResult.available
+                    ? 'border-[#00FF9D]/35 bg-[#00FF9D]/10 text-[#00FF9D]'
+                    : 'border-[#FF4D7D]/40 bg-[#FF4D7D]/12 text-[#FF85A5]'
+                "
+              >
+                <template v-if="officialTrafficTestResult.available">
+                  连接成功 · {{ officialTrafficTestResult.server_name || '已匹配服务器' }} ·
+                  官方已用 <strong>{{ officialTrafficTestResult.used_gb }} GB</strong> /
+                  剩余 <strong>{{ officialTrafficTestResult.remaining_gb }} GB</strong>（总配额 {{ officialTrafficTestResult.quota_gb }} GB<template v-if="officialTrafficTestResult.next_reset_date"> · 重置日 {{ officialTrafficTestResult.next_reset_date }}</template>）
+                </template>
+                <template v-else>
+                  {{ officialTrafficTestResult.error || '拉取官方流量失败' }}
+                </template>
+              </div>
+            </template>
+          </div>
 
           <div class="sm:col-span-2">
             <button

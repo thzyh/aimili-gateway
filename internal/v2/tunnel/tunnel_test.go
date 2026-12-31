@@ -291,3 +291,50 @@ func TestWireMeterCountsUpstreamRXAndTXBytes(t *testing.T) {
 		t.Fatalf("expected wireMeter rx=%d tx=%d, got rx=%d tx=%d", len(upstreamReply), len(clientReq), rx, tx)
 	}
 }
+
+func TestDialOrderPreferOpenVPNForBidirectionalBilling(t *testing.T) {
+	var order []string
+	ovpnErr := error(nil)
+	p := NewGovpnProvider(GovpnOptions{
+		PreferSoftEther: true,
+		PreferOpenVPN:   true,
+		AllowOpenVPN:    true,
+		dialSoftEtherFn: func(ctx context.Context, node CandidateNode) (Session, error) {
+			order = append(order, "softether")
+			return &stubSession{info: TunnelInfo{Protocol: ProtocolSoftEther}}, nil
+		},
+		dialOpenVPNFn: func(ctx context.Context, node CandidateNode) (Session, error) {
+			order = append(order, "openvpn")
+			if ovpnErr != nil {
+				return nil, ovpnErr
+			}
+			return &stubSession{info: TunnelInfo{Protocol: ProtocolOpenVPN}}, nil
+		},
+	})
+
+	node := CandidateNode{ID: "n1", IP: "203.0.113.10", OVPNConfig: "remote 203.0.113.10 1194"}
+	sess, err := p.Dial(context.Background(), node)
+	if err != nil || sess.Info().Protocol != ProtocolOpenVPN {
+		t.Fatalf("expected openvpn first when PreferOpenVPN=true, got sess=%v err=%v", sess, err)
+	}
+
+	// OpenVPN failure must fall back to SoftEther cleanly.
+	order = nil
+	ovpnErr = errors.New("ovpn auth rejected")
+	sess, err = p.Dial(context.Background(), node)
+	if err != nil || sess.Info().Protocol != ProtocolSoftEther {
+		t.Fatalf("expected softether fallback when openvpn fails, got sess=%v err=%v", sess, err)
+	}
+	if len(order) != 2 || order[0] != "openvpn" || order[1] != "softether" {
+		t.Fatalf("unexpected dial order: %v", order)
+	}
+
+	// Switching PreferOpenVPN off restores SoftEther-first order immediately.
+	order = nil
+	ovpnErr = nil
+	p.SetPreferOpenVPN(false)
+	sess, err = p.Dial(context.Background(), node)
+	if err != nil || sess.Info().Protocol != ProtocolSoftEther {
+		t.Fatalf("expected softether first after SetPreferOpenVPN(false), got sess=%v err=%v", sess, err)
+	}
+}

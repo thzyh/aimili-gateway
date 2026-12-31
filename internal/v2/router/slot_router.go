@@ -1842,6 +1842,11 @@ func (r *SlotRouter) UpdateRecoveryPolicy(p RecoveryPolicy) {
 		r.opts.MaxIdleNoiseBytesPerSec = int64(p.MaxIdleNoiseKBps) * 1024
 	}
 	r.mu.Unlock()
+	if p.PreferOpenVPN != nil {
+		if setter, ok := r.provider.(interface{ SetPreferOpenVPN(bool) }); ok {
+			setter.SetPreferOpenVPN(*p.PreferOpenVPN)
+		}
+	}
 }
 
 // RecoveryPolicy returns the active recovery/anti-aging policy.

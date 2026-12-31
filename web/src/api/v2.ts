@@ -34,6 +34,21 @@ export interface TrafficCycleSummary {
   est_monthly_bytes: number
 }
 
+export interface OfficialTrafficSummary {
+  configured: boolean
+  available: boolean
+  provider: string
+  provider_label: string
+  server_name?: string
+  quota_gb: number
+  used_gb: number
+  remaining_gb: number
+  used_percent: number
+  next_reset_date?: string
+  fetched_at?: string
+  error?: string
+}
+
 export interface HostTrafficSummary {
   available: boolean
   iface?: string
@@ -42,6 +57,7 @@ export interface HostTrafficSummary {
   day1: TrafficWindow
   day7: TrafficWindow
   cycle: TrafficCycleSummary
+  official?: OfficialTrafficSummary | null
 }
 
 export interface TunnelSnapshot {
@@ -408,6 +424,14 @@ export interface RecoveryPolicyPayload {
   traffic_quota_gb?: number
   traffic_billing_mode?: 'bidirectional' | 'outbound'
   traffic_reset_day?: number
+  vps_api_provider?: '' | 'evoxt' | string
+  vps_api_username?: string
+  vps_api_public_key?: string
+  vps_api_private_key?: string
+  vps_api_private_key_configured?: boolean
+  vps_api_private_key_masked?: string
+  vps_api_clear_private_key?: boolean
+  vps_api_server_id?: string
 }
 
 export interface UpdateStatusPayload {
@@ -758,6 +782,17 @@ export const v2Api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+  testOfficialTraffic: (payload: {
+    vps_api_provider?: string
+    vps_api_username?: string
+    vps_api_public_key?: string
+    vps_api_private_key?: string
+    vps_api_server_id?: string
+  } = {}) =>
+    request<OfficialTrafficSummary>('/api/v2/host-traffic/official/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   updatesStatus: () => request<UpdateStatusPayload>('/api/v2/updates'),
   checkUpdates: () => request<UpdateStatusPayload>('/api/v2/updates/check', { method: 'POST' }),
@@ -872,6 +907,14 @@ export function formatDecimalGB(bytes: number | null | undefined): string {
   if (gb < 10) return `${gb.toFixed(2)} GB`
   if (gb < 100) return `${gb.toFixed(1)} GB`
   return `${gb.toFixed(0)} GB`
+}
+
+export function formatGBValue(gb: number | null | undefined): string {
+  if (typeof gb !== 'number' || !Number.isFinite(gb) || gb < 0) return '0 GB'
+  if (gb === 0) return '0 GB'
+  if (Math.abs(gb - Math.round(gb)) < 0.005) return `${Math.round(gb)} GB`
+  if (gb < 100) return `${gb.toFixed(2)} GB`
+  return `${gb.toFixed(1)} GB`
 }
 
 export function formatKBps(kbps: number | null | undefined): string {

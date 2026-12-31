@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"math"
+	"net/http"
 	"os"
 	"runtime"
 	"strconv"
@@ -39,21 +40,24 @@ type TrafficCycleSummary struct {
 
 // HostTrafficSummary exposes live NIC throughput, 1d/7d real traffic, and billing-cycle quota state.
 type HostTrafficSummary struct {
-	Available bool                `json:"available"`
-	Iface     string              `json:"iface,omitempty"`
-	RXKBps    float64             `json:"rx_kbps"`
-	TXKBps    float64             `json:"tx_kbps"`
-	Day1      TrafficWindow       `json:"day1"`
-	Day7      TrafficWindow       `json:"day7"`
-	Cycle     TrafficCycleSummary `json:"cycle"`
+	Available bool                    `json:"available"`
+	Iface     string                  `json:"iface,omitempty"`
+	RXKBps    float64                 `json:"rx_kbps"`
+	TXKBps    float64                 `json:"tx_kbps"`
+	Day1      TrafficWindow           `json:"day1"`
+	Day7      TrafficWindow           `json:"day7"`
+	Cycle     TrafficCycleSummary     `json:"cycle"`
+	Official  *OfficialTrafficSummary `json:"official,omitempty"`
 }
 
 // HostTrafficTracker samples Linux /proc/net/dev deltas and persists daily totals in SQLite
 // so 1-day, 7-day, and monthly quota usage survive gateway restarts and VPS reboots.
 type HostTrafficTracker struct {
-	store   *store.Store
-	nowFunc func() time.Time
-	readFn  func() (iface string, rx, tx int64, ok bool)
+	store        *store.Store
+	nowFunc      func() time.Time
+	readFn       func() (iface string, rx, tx int64, ok bool)
+	httpClient   *http.Client
+	evoxtBaseURL string
 
 	mu            sync.Mutex
 	iface         string
@@ -64,6 +68,11 @@ type HostTrafficTracker struct {
 	rxKBps        float64
 	txKBps        float64
 	lastPrunedDay string
+
+	officialMu        sync.Mutex
+	officialCache     *OfficialTrafficSummary
+	officialFetchedAt time.Time
+	officialFetching  bool
 }
 
 // NewHostTrafficTracker initializes a tracker bound to the store (nil-safe for tests).
@@ -147,6 +156,7 @@ func (t *HostTrafficTracker) Snapshot(ctx context.Context) HostTrafficSummary {
 	quotaGB := 500
 	billingMode := "bidirectional"
 	resetDay := 1
+	var officialCfg OfficialTrafficConfig
 	if t.store != nil {
 		if cfg, err := t.store.GetV2RouterSettings(ctx); err == nil {
 			quotaGB = cfg.TrafficQuotaGB
@@ -155,6 +165,13 @@ func (t *HostTrafficTracker) Snapshot(ctx context.Context) HostTrafficSummary {
 			}
 			if cfg.TrafficResetDay >= 1 && cfg.TrafficResetDay <= 28 {
 				resetDay = cfg.TrafficResetDay
+			}
+			officialCfg = OfficialTrafficConfig{
+				Provider:   strings.ToLower(strings.TrimSpace(cfg.VPSAPIProvider)),
+				Username:   strings.TrimSpace(cfg.VPSAPIUsername),
+				PublicKey:  strings.TrimSpace(cfg.VPSAPIPublicKey),
+				PrivateKey: strings.TrimSpace(cfg.VPSAPIPrivateKey),
+				ServerID:   strings.TrimSpace(cfg.VPSAPIServerID),
 			}
 		}
 	}
@@ -271,7 +288,127 @@ func (t *HostTrafficTracker) Snapshot(ctx context.Context) HostTrafficSummary {
 			UsedPercent:     usedPct,
 			EstMonthlyBytes: estMonthly,
 		},
+		Official: t.getOfficialSnapshot(officialCfg, now),
 	}
+}
+
+func (t *HostTrafficTracker) fallbackPublicHost(ctx context.Context) string {
+	if t == nil || t.store == nil {
+		return ""
+	}
+	subCfg, ok, err := t.store.GetV2SubscriptionConfig(ctx)
+	if err != nil || !ok {
+		return ""
+	}
+	return strings.TrimSpace(subCfg.PublicHost)
+}
+
+func (t *HostTrafficTracker) getOfficialSnapshot(cfg OfficialTrafficConfig, now time.Time) *OfficialTrafficSummary {
+	if t == nil || cfg.Provider == "" {
+		return nil
+	}
+	t.officialMu.Lock()
+	var cachedCopy *OfficialTrafficSummary
+	if t.officialCache != nil && t.officialCache.Provider == cfg.Provider {
+		cp := *t.officialCache
+		cachedCopy = &cp
+	}
+	ttl := officialTrafficTTL
+	if cachedCopy != nil && !cachedCopy.Available {
+		ttl = officialTrafficErrTTL
+	}
+	needFetch := !t.officialFetching && (cachedCopy == nil || now.Sub(t.officialFetchedAt) >= ttl)
+	if needFetch {
+		t.officialFetching = true
+	}
+	t.officialMu.Unlock()
+
+	if needFetch {
+		go func(c OfficialTrafficConfig) {
+			fetchCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			res := t.fetchOfficial(fetchCtx, c)
+			t.officialMu.Lock()
+			t.officialCache = &res
+			t.officialFetchedAt = t.nowFunc().UTC()
+			t.officialFetching = false
+			t.officialMu.Unlock()
+		}(cfg)
+	}
+	if cachedCopy != nil {
+		return cachedCopy
+	}
+	return &OfficialTrafficSummary{
+		Configured:    true,
+		Available:     false,
+		Provider:      cfg.Provider,
+		ProviderLabel: vpsProviderLabel(cfg.Provider),
+	}
+}
+
+func (t *HostTrafficTracker) fetchOfficial(ctx context.Context, cfg OfficialTrafficConfig) OfficialTrafficSummary {
+	now := t.nowFunc().UTC()
+	switch strings.ToLower(strings.TrimSpace(cfg.Provider)) {
+	case "evoxt":
+		return fetchEvoxtOfficialTraffic(ctx, t.httpClient, t.evoxtBaseURL, cfg, t.fallbackPublicHost(ctx), now)
+	default:
+		return OfficialTrafficSummary{
+			Configured:    cfg.Provider != "",
+			Provider:      cfg.Provider,
+			ProviderLabel: vpsProviderLabel(cfg.Provider),
+			Error:         "暂不支持该 VPS 官方流量统计接口",
+		}
+	}
+}
+
+// InvalidateOfficialCache drops cached provider telemetry after settings change.
+func (t *HostTrafficTracker) InvalidateOfficialCache() {
+	if t == nil {
+		return
+	}
+	t.officialMu.Lock()
+	t.officialCache = nil
+	t.officialFetchedAt = time.Time{}
+	t.officialMu.Unlock()
+}
+
+// TestOfficialTraffic queries the provider API synchronously and updates cache when cacheResult is true.
+func (t *HostTrafficTracker) TestOfficialTraffic(ctx context.Context, cfg OfficialTrafficConfig, cacheResult bool) OfficialTrafficSummary {
+	if t == nil {
+		return OfficialTrafficSummary{Error: "流量统计模块未初始化"}
+	}
+	res := t.fetchOfficial(ctx, cfg)
+	if cacheResult && cfg.Provider != "" {
+		t.officialMu.Lock()
+		cp := res
+		t.officialCache = &cp
+		t.officialFetchedAt = t.nowFunc().UTC()
+		t.officialMu.Unlock()
+	}
+	return res
+}
+
+// RefreshOfficialFromStore reloads saved VPS API credentials and updates the official traffic cache synchronously.
+func (t *HostTrafficTracker) RefreshOfficialFromStore(ctx context.Context) {
+	if t == nil || t.store == nil {
+		return
+	}
+	cfg, err := t.store.GetV2RouterSettings(ctx)
+	if err != nil {
+		return
+	}
+	prov := strings.ToLower(strings.TrimSpace(cfg.VPSAPIProvider))
+	if prov == "" {
+		t.InvalidateOfficialCache()
+		return
+	}
+	_ = t.TestOfficialTraffic(ctx, OfficialTrafficConfig{
+		Provider:   prov,
+		Username:   strings.TrimSpace(cfg.VPSAPIUsername),
+		PublicKey:  strings.TrimSpace(cfg.VPSAPIPublicKey),
+		PrivateKey: strings.TrimSpace(cfg.VPSAPIPrivateKey),
+		ServerID:   strings.TrimSpace(cfg.VPSAPIServerID),
+	}, true)
 }
 
 func computeCycleStartDate(now time.Time, resetDay int) time.Time {

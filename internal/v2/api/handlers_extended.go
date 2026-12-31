@@ -838,29 +838,41 @@ func (s *Server) handleRecoveryGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"max_session_age_min":   cfg.MaxSessionAgeMin,
-		"healthy_interval_sec":  cfg.HealthyIntervalSec,
-		"degraded_interval_sec": cfg.DegradedIntervalSec,
-		"fail_threshold":        cfg.FailThreshold,
-		"cooldown_base_min":     cfg.CooldownBaseMin,
-		"max_idle_noise_kbps":   cfg.MaxIdleNoiseKBps,
-		"traffic_quota_gb":      cfg.TrafficQuotaGB,
-		"traffic_billing_mode":  cfg.TrafficBillingMode,
-		"traffic_reset_day":     cfg.TrafficResetDay,
+		"max_session_age_min":            cfg.MaxSessionAgeMin,
+		"healthy_interval_sec":           cfg.HealthyIntervalSec,
+		"degraded_interval_sec":          cfg.DegradedIntervalSec,
+		"fail_threshold":                 cfg.FailThreshold,
+		"cooldown_base_min":              cfg.CooldownBaseMin,
+		"max_idle_noise_kbps":            cfg.MaxIdleNoiseKBps,
+		"traffic_quota_gb":               cfg.TrafficQuotaGB,
+		"traffic_billing_mode":           cfg.TrafficBillingMode,
+		"traffic_reset_day":              cfg.TrafficResetDay,
+		"vps_api_provider":               cfg.VPSAPIProvider,
+		"vps_api_username":               cfg.VPSAPIUsername,
+		"vps_api_public_key":             cfg.VPSAPIPublicKey,
+		"vps_api_private_key_configured": strings.TrimSpace(cfg.VPSAPIPrivateKey) != "",
+		"vps_api_private_key_masked":     maskSecretKey(cfg.VPSAPIPrivateKey),
+		"vps_api_server_id":              cfg.VPSAPIServerID,
 	})
 }
 
 func (s *Server) handleRecoveryPut(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		MaxSessionAgeMin    int     `json:"max_session_age_min"`
-		HealthyIntervalSec  int     `json:"healthy_interval_sec"`
-		DegradedIntervalSec int     `json:"degraded_interval_sec"`
-		FailThreshold       int     `json:"fail_threshold"`
-		CooldownBaseMin     int     `json:"cooldown_base_min"`
-		MaxIdleNoiseKBps    *int    `json:"max_idle_noise_kbps"`
-		TrafficQuotaGB      *int    `json:"traffic_quota_gb"`
-		TrafficBillingMode  *string `json:"traffic_billing_mode"`
-		TrafficResetDay     *int    `json:"traffic_reset_day"`
+		MaxSessionAgeMin      int     `json:"max_session_age_min"`
+		HealthyIntervalSec    int     `json:"healthy_interval_sec"`
+		DegradedIntervalSec   int     `json:"degraded_interval_sec"`
+		FailThreshold         int     `json:"fail_threshold"`
+		CooldownBaseMin       int     `json:"cooldown_base_min"`
+		MaxIdleNoiseKBps      *int    `json:"max_idle_noise_kbps"`
+		TrafficQuotaGB        *int    `json:"traffic_quota_gb"`
+		TrafficBillingMode    *string `json:"traffic_billing_mode"`
+		TrafficResetDay       *int    `json:"traffic_reset_day"`
+		VPSAPIProvider        *string `json:"vps_api_provider"`
+		VPSAPIUsername        *string `json:"vps_api_username"`
+		VPSAPIPublicKey       *string `json:"vps_api_public_key"`
+		VPSAPIPrivateKey      *string `json:"vps_api_private_key"`
+		VPSAPIPrivateKeyClear bool    `json:"vps_api_clear_private_key"`
+		VPSAPIServerID        *string `json:"vps_api_server_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式无效")
@@ -906,6 +918,14 @@ func (s *Server) handleRecoveryPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "每月流量重置日需在 1～28 号之间")
 		return
 	}
+	if req.VPSAPIProvider != nil {
+		p := strings.ToLower(strings.TrimSpace(*req.VPSAPIProvider))
+		if p != "" && p != "evoxt" {
+			writeErr(w, http.StatusBadRequest, "官方流量统计接口目前仅支持留空（不启用）或 evoxt")
+			return
+		}
+		*req.VPSAPIProvider = p
+	}
 
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -931,34 +951,129 @@ func (s *Server) handleRecoveryPut(w http.ResponseWriter, r *http.Request) {
 	if req.TrafficResetDay != nil {
 		cur.TrafficResetDay = *req.TrafficResetDay
 	}
+	vpsAPIChanged := false
+	if req.VPSAPIProvider != nil {
+		cur.VPSAPIProvider = *req.VPSAPIProvider
+		vpsAPIChanged = true
+	}
+	if req.VPSAPIUsername != nil {
+		cur.VPSAPIUsername = strings.TrimSpace(*req.VPSAPIUsername)
+		vpsAPIChanged = true
+	}
+	if req.VPSAPIPublicKey != nil {
+		cur.VPSAPIPublicKey = strings.TrimSpace(*req.VPSAPIPublicKey)
+		vpsAPIChanged = true
+	}
+	if req.VPSAPIPrivateKeyClear {
+		cur.VPSAPIPrivateKey = ""
+		vpsAPIChanged = true
+	} else if req.VPSAPIPrivateKey != nil && strings.TrimSpace(*req.VPSAPIPrivateKey) != "" {
+		cur.VPSAPIPrivateKey = strings.TrimSpace(*req.VPSAPIPrivateKey)
+		vpsAPIChanged = true
+	}
+	if req.VPSAPIServerID != nil {
+		cur.VPSAPIServerID = strings.TrimSpace(*req.VPSAPIServerID)
+		vpsAPIChanged = true
+	}
 	cur.UpdatedAt = time.Now().UTC()
 	if err := s.cfg.Store.SaveV2RouterSettings(r.Context(), cur); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if vpsAPIChanged && s.hostTraffic != nil {
+		s.hostTraffic.InvalidateOfficialCache()
+		if cur.VPSAPIProvider != "" {
+			go s.hostTraffic.RefreshOfficialFromStore(context.Background())
+		}
+	}
 	if s.cfg.Router != nil {
+		preferOVPN := cur.TrafficBillingMode == "bidirectional"
 		s.cfg.Router.UpdateRecoveryPolicy(router.RecoveryPolicy{
 			MaxSessionAgeMin:    cur.MaxSessionAgeMin,
 			HealthyIntervalSec:  cur.HealthyIntervalSec,
 			DegradedIntervalSec: cur.DegradedIntervalSec,
 			FailThreshold:       cur.FailThreshold,
 			MaxIdleNoiseKBps:    cur.MaxIdleNoiseKBps,
+			PreferOpenVPN:       &preferOVPN,
 		})
 	}
 	if s.cfg.Pool != nil {
 		s.cfg.Pool.SetCooldownBaseMin(cur.CooldownBaseMin)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"max_session_age_min":   cur.MaxSessionAgeMin,
-		"healthy_interval_sec":  cur.HealthyIntervalSec,
-		"degraded_interval_sec": cur.DegradedIntervalSec,
-		"fail_threshold":        cur.FailThreshold,
-		"cooldown_base_min":     cur.CooldownBaseMin,
-		"max_idle_noise_kbps":   cur.MaxIdleNoiseKBps,
-		"traffic_quota_gb":      cur.TrafficQuotaGB,
-		"traffic_billing_mode":  cur.TrafficBillingMode,
-		"traffic_reset_day":     cur.TrafficResetDay,
+		"max_session_age_min":            cur.MaxSessionAgeMin,
+		"healthy_interval_sec":           cur.HealthyIntervalSec,
+		"degraded_interval_sec":          cur.DegradedIntervalSec,
+		"fail_threshold":                 cur.FailThreshold,
+		"cooldown_base_min":              cur.CooldownBaseMin,
+		"max_idle_noise_kbps":            cur.MaxIdleNoiseKBps,
+		"traffic_quota_gb":               cur.TrafficQuotaGB,
+		"traffic_billing_mode":           cur.TrafficBillingMode,
+		"traffic_reset_day":              cur.TrafficResetDay,
+		"vps_api_provider":               cur.VPSAPIProvider,
+		"vps_api_username":               cur.VPSAPIUsername,
+		"vps_api_public_key":             cur.VPSAPIPublicKey,
+		"vps_api_private_key_configured": strings.TrimSpace(cur.VPSAPIPrivateKey) != "",
+		"vps_api_private_key_masked":     maskSecretKey(cur.VPSAPIPrivateKey),
+		"vps_api_server_id":              cur.VPSAPIServerID,
 	})
+}
+
+func (s *Server) handleOfficialTrafficTest(w http.ResponseWriter, r *http.Request) {
+	if s.hostTraffic == nil {
+		writeErr(w, http.StatusServiceUnavailable, "流量统计模块未初始化")
+		return
+	}
+	var req struct {
+		VPSAPIProvider   string `json:"vps_api_provider"`
+		VPSAPIUsername   string `json:"vps_api_username"`
+		VPSAPIPublicKey  string `json:"vps_api_public_key"`
+		VPSAPIPrivateKey string `json:"vps_api_private_key"`
+		VPSAPIServerID   string `json:"vps_api_server_id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	saved, _ := s.cfg.Store.GetV2RouterSettings(r.Context())
+	provider := strings.ToLower(strings.TrimSpace(req.VPSAPIProvider))
+	if provider == "" {
+		provider = strings.ToLower(strings.TrimSpace(saved.VPSAPIProvider))
+	}
+	if provider == "" {
+		writeErr(w, http.StatusBadRequest, "请先选择 VPS 官方流量接口类型（如 Evoxt）")
+		return
+	}
+	username := strings.TrimSpace(req.VPSAPIUsername)
+	if username == "" {
+		username = strings.TrimSpace(saved.VPSAPIUsername)
+	}
+	pubKey := strings.TrimSpace(req.VPSAPIPublicKey)
+	if pubKey == "" {
+		pubKey = strings.TrimSpace(saved.VPSAPIPublicKey)
+	}
+	privKey := strings.TrimSpace(req.VPSAPIPrivateKey)
+	if privKey == "" {
+		privKey = strings.TrimSpace(saved.VPSAPIPrivateKey)
+	}
+	serverID := strings.TrimSpace(req.VPSAPIServerID)
+	if serverID == "" {
+		serverID = strings.TrimSpace(saved.VPSAPIServerID)
+	}
+
+	// Update live cache when testing against the currently configured provider.
+	cacheResult := provider == strings.ToLower(strings.TrimSpace(saved.VPSAPIProvider)) &&
+		username == strings.TrimSpace(saved.VPSAPIUsername) &&
+		pubKey == strings.TrimSpace(saved.VPSAPIPublicKey)
+
+	testCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	res := s.hostTraffic.TestOfficialTraffic(testCtx, OfficialTrafficConfig{
+		Provider:   provider,
+		Username:   username,
+		PublicKey:  pubKey,
+		PrivateKey: privKey,
+		ServerID:   serverID,
+	}, cacheResult)
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleUpdatesStatus(w http.ResponseWriter, r *http.Request) {

@@ -86,6 +86,11 @@ type V2RouterSettings struct {
 	TrafficQuotaGB      int
 	TrafficBillingMode  string
 	TrafficResetDay     int
+	VPSAPIProvider      string
+	VPSAPIUsername      string
+	VPSAPIPublicKey     string
+	VPSAPIPrivateKey    string
+	VPSAPIServerID      string
 	UpdatedAt           time.Time
 }
 
@@ -379,11 +384,14 @@ func (s *Store) GetV2RouterSettings(ctx context.Context) (V2RouterSettings, erro
 		SELECT slot_count, standby_mode, shared_standby_size, pool_capacity,
 		       max_session_age_min, healthy_interval_sec, degraded_interval_sec, fail_threshold, cooldown_base_min,
 		       max_idle_noise_kbps, traffic_quota_gb, traffic_billing_mode, traffic_reset_day,
+		       vps_api_provider, vps_api_username, vps_api_public_key, vps_api_private_key, vps_api_server_id,
 		       updated_at
 		FROM v2_router_settings WHERE id = 1
 	`).Scan(&r.SlotCount, &r.StandbyMode, &r.SharedStandbySize, &r.PoolCapacity,
 		&r.MaxSessionAgeMin, &r.HealthyIntervalSec, &r.DegradedIntervalSec, &r.FailThreshold, &r.CooldownBaseMin,
-		&r.MaxIdleNoiseKBps, &r.TrafficQuotaGB, &r.TrafficBillingMode, &r.TrafficResetDay, &ts)
+		&r.MaxIdleNoiseKBps, &r.TrafficQuotaGB, &r.TrafficBillingMode, &r.TrafficResetDay,
+		&r.VPSAPIProvider, &r.VPSAPIUsername, &r.VPSAPIPublicKey, &r.VPSAPIPrivateKey, &r.VPSAPIServerID,
+		&ts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return V2RouterSettings{
 			SlotCount:           4,
@@ -471,8 +479,9 @@ func (s *Store) SaveV2RouterSettings(ctx context.Context, cfg V2RouterSettings) 
 			id, slot_count, standby_mode, shared_standby_size, pool_capacity,
 			max_session_age_min, healthy_interval_sec, degraded_interval_sec, fail_threshold, cooldown_base_min,
 			max_idle_noise_kbps, traffic_quota_gb, traffic_billing_mode, traffic_reset_day,
+			vps_api_provider, vps_api_username, vps_api_public_key, vps_api_private_key, vps_api_server_id,
 			updated_at
-		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			slot_count = excluded.slot_count,
 			standby_mode = excluded.standby_mode,
@@ -487,10 +496,16 @@ func (s *Store) SaveV2RouterSettings(ctx context.Context, cfg V2RouterSettings) 
 			traffic_quota_gb = excluded.traffic_quota_gb,
 			traffic_billing_mode = excluded.traffic_billing_mode,
 			traffic_reset_day = excluded.traffic_reset_day,
+			vps_api_provider = excluded.vps_api_provider,
+			vps_api_username = excluded.vps_api_username,
+			vps_api_public_key = excluded.vps_api_public_key,
+			vps_api_private_key = excluded.vps_api_private_key,
+			vps_api_server_id = excluded.vps_api_server_id,
 			updated_at = excluded.updated_at
 	`, cfg.SlotCount, cfg.StandbyMode, cfg.SharedStandbySize, cfg.PoolCapacity,
 		cfg.MaxSessionAgeMin, cfg.HealthyIntervalSec, cfg.DegradedIntervalSec, cfg.FailThreshold, cfg.CooldownBaseMin,
 		cfg.MaxIdleNoiseKBps, cfg.TrafficQuotaGB, cfg.TrafficBillingMode, cfg.TrafficResetDay,
+		cfg.VPSAPIProvider, cfg.VPSAPIUsername, cfg.VPSAPIPublicKey, cfg.VPSAPIPrivateKey, cfg.VPSAPIServerID,
 		cfg.UpdatedAt.UTC().Format(time.RFC3339))
 	return err
 }

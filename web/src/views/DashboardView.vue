@@ -17,6 +17,7 @@ import {
   countryLabel,
   countryNameOnly,
   formatDecimalGB,
+  formatGBValue,
   formatKBps,
   formatMbps,
   formatMs,
@@ -41,6 +42,7 @@ const {
 const vueRouter = useRouter()
 const switchingStandby = ref(false)
 const trafficTab = ref<'day1' | 'day7' | 'cycle'>('day7')
+const refreshingOfficialTraffic = ref(false)
 const batchTesting = ref(false)
 const modalBusy = ref(false)
 const swapBusy = ref(false)
@@ -81,7 +83,8 @@ onMounted(() => {
 const slots = computed(() => state.overview?.router?.slots ?? [])
 const slotGridClass = computed(() => {
   const n = slots.value.length
-  if (n <= 2) return 'grid auto-rows-fr grid-cols-1 gap-3 md:grid-cols-2'
+  if (n <= 1) return 'grid auto-rows-fr grid-cols-1 gap-3'
+  if (n === 2) return 'grid auto-rows-fr grid-cols-1 gap-3 md:grid-cols-2'
   if (n === 3) return 'grid auto-rows-fr grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3'
   return 'grid auto-rows-fr grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4'
 })
@@ -118,11 +121,33 @@ const selectedTrafficWindow = computed(() => {
     ratio: ht.day7?.ratio ?? 0,
   }
 })
+const officialTraffic = computed(() => hostTraffic.value?.official ?? null)
+const officialTrafficReady = computed(() => Boolean(officialTraffic.value?.available))
 const quotaProgressPct = computed(() => {
-  const pct = hostTraffic.value?.cycle?.used_percent ?? 0
+  const pct = officialTrafficReady.value
+    ? (officialTraffic.value?.used_percent ?? 0)
+    : (hostTraffic.value?.cycle?.used_percent ?? 0)
   if (!Number.isFinite(pct) || pct <= 0) return 0
   return Math.min(100, pct)
 })
+
+async function handleRefreshOfficialTraffic() {
+  if (refreshingOfficialTraffic.value) return
+  refreshingOfficialTraffic.value = true
+  try {
+    const res = await v2Api.testOfficialTraffic()
+    await syncOverview()
+    if (res.available) {
+      pushNotice('success', `已同步 ${res.provider_label} 流量：已用 ${formatGBValue(res.used_gb)} / 剩余 ${formatGBValue(res.remaining_gb)}`)
+    } else if (res.error) {
+      pushNotice('error', res.error)
+    }
+  } catch (err) {
+    pushNotice('error', err instanceof Error ? err.message : '同步官方流量失败')
+  } finally {
+    refreshingOfficialTraffic.value = false
+  }
+}
 const slotIds = computed(() => slots.value.map((s) => s.slot_id))
 const standbyMode = computed<'shared' | 'dedicated'>(() => state.overview?.router?.standby_mode ?? 'shared')
 const sharedStandbys = computed(() => state.overview?.router?.shared_standbys ?? [])
@@ -641,37 +666,87 @@ async function handleCandidateSpeedtest(nodeId: string) {
             </span>
           </div>
 
-          <!-- 月流量配额已用与剩余 -->
-          <div class="flex min-w-[260px] flex-1 items-center gap-2.5 rounded-lg border border-[#00F0FF]/16 bg-[#040814]/70 px-3 py-1.5 xl:flex-initial">
+          <!-- 月流量配额已用与剩余（已接入官方 VPS API 时优先展示官方精确计费统计） -->
+          <div class="flex min-w-[270px] flex-1 items-center gap-2.5 rounded-lg border border-[#00F0FF]/16 bg-[#040814]/70 px-3 py-1.5 xl:flex-initial">
             <div class="flex min-w-0 flex-1 flex-col gap-1">
               <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <span class="tabular-nums text-[#EAF6FF]">
-                  已用 <strong class="text-[#00F0FF]">{{ formatDecimalGB(hostTraffic.cycle.used_bytes) }}</strong>
+                <span v-if="officialTrafficReady && officialTraffic" class="tabular-nums flex flex-wrap items-center gap-1 text-[#EAF6FF]">
+                  <span
+                    class="inline-flex h-4.5 items-center rounded border border-[#00FF9D]/40 bg-[#00FF9D]/12 px-1.5 text-[10px] font-semibold text-[#00FF9D]"
+                    :title="
+                      [
+                        officialTraffic.server_name,
+                        officialTraffic.next_reset_date ? `重置日 ${officialTraffic.next_reset_date}` : '',
+                        officialTraffic.fetched_at ? `同步于 ${officialTraffic.fetched_at}` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    "
+                  >
+                    {{ officialTraffic.provider_label || '官方流量' }}
+                  </span>
+                  <span>
+                    已用 <strong class="text-[#00F0FF]">{{ formatGBValue(officialTraffic.used_gb) }}</strong>
+                  </span>
+                  <template v-if="officialTraffic.quota_gb > 0">
+                    <span class="text-[#5B7699]">/</span>
+                    <span>
+                      剩余
+                      <strong :class="quotaProgressPct >= 85 ? 'text-[#FF85A5]' : 'text-[#00FF9D]'">
+                        {{ formatGBValue(officialTraffic.remaining_gb) }}
+                      </strong>
+                    </span>
+                    <span class="text-[10px] text-[#5B7699]">
+                      ({{ formatGBValue(officialTraffic.quota_gb) }}<template v-if="officialTraffic.next_reset_date"> · {{ officialTraffic.next_reset_date }} 重置</template>)
+                    </span>
+                  </template>
+                </span>
+                <span v-else class="tabular-nums flex flex-wrap items-center gap-1 text-[#EAF6FF]">
+                  <span>
+                    已用 <strong class="text-[#00F0FF]">{{ formatDecimalGB(hostTraffic.cycle.used_bytes) }}</strong>
+                  </span>
                   <template v-if="hostTraffic.cycle.quota_gb > 0">
-                    <span class="mx-1 text-[#5B7699]">/</span>
-                    剩余
-                    <strong :class="quotaProgressPct >= 85 ? 'text-[#FF85A5]' : 'text-[#00FF9D]'">
-                      {{ formatDecimalGB(hostTraffic.cycle.remaining_bytes) }}
-                    </strong>
-                    <span class="ml-1 text-[10px] text-[#5B7699]">
+                    <span class="text-[#5B7699]">/</span>
+                    <span>
+                      剩余
+                      <strong :class="quotaProgressPct >= 85 ? 'text-[#FF85A5]' : 'text-[#00FF9D]'">
+                        {{ formatDecimalGB(hostTraffic.cycle.remaining_bytes) }}
+                      </strong>
+                    </span>
+                    <span class="text-[10px] text-[#5B7699]">
                       ({{ hostTraffic.cycle.quota_gb }} GB · {{ hostTraffic.cycle.billing_mode === 'outbound' ? '单向出站' : '双向' }})
                     </span>
                   </template>
                   <template v-else>
-                    <span class="ml-1 text-[10px] text-[#5B7699]">
+                    <span class="text-[10px] text-[#5B7699]">
                       (不限配额 · {{ hostTraffic.cycle.billing_mode === 'outbound' ? '单向出站' : '双向' }})
                     </span>
                   </template>
+                  <span
+                    v-if="officialTraffic && officialTraffic.configured && !officialTraffic.available"
+                    class="inline-flex h-4.5 items-center rounded border border-[#FFB84D]/40 bg-[#FFB84D]/12 px-1.5 text-[10px] font-medium text-[#FFB84D]"
+                    :title="officialTraffic.error || '正在同步官方 VPS 流量数据'"
+                  >
+                    {{ officialTraffic.error ? `${officialTraffic.provider_label || '官方'} 同步异常` : '官方同步中…' }}
+                  </span>
                 </span>
-                <span
-                  v-if="hostTraffic.cycle.est_monthly_bytes > 0"
-                  class="tabular-nums text-[10px] text-[#8EA9C9]"
-                  title="按近 7 天实际日均速率折算 30 天预计消耗"
-                >
-                  月预估 ~{{ formatDecimalGB(hostTraffic.cycle.est_monthly_bytes) }}
+
+                <span class="tabular-nums flex items-center gap-2 text-[10px] text-[#8EA9C9]">
+                  <span v-if="officialTrafficReady" title="本机 Linux 网卡在当前账期累计计费字节（供交叉核对）">
+                    网卡实测 {{ formatDecimalGB(hostTraffic.cycle.used_bytes) }}
+                  </span>
+                  <span
+                    v-if="hostTraffic.cycle.est_monthly_bytes > 0"
+                    title="按近 7 天实际日均速率折算 30 天预计消耗"
+                  >
+                    月预估 ~{{ formatDecimalGB(hostTraffic.cycle.est_monthly_bytes) }}
+                  </span>
                 </span>
               </div>
-              <div v-if="hostTraffic.cycle.quota_gb > 0" class="h-1.5 w-full overflow-hidden rounded-full bg-[#132342]">
+              <div
+                v-if="(officialTrafficReady && (officialTraffic?.quota_gb ?? 0) > 0) || (!officialTrafficReady && hostTraffic.cycle.quota_gb > 0)"
+                class="h-1.5 w-full overflow-hidden rounded-full bg-[#132342]"
+              >
                 <div
                   class="h-full rounded-full transition-all duration-500"
                   :class="quotaProgressPct >= 85 ? 'bg-[#FF4D7D]' : quotaProgressPct >= 65 ? 'bg-[#FFB84D]' : 'bg-gradient-to-r from-[#00F0FF] to-[#00FF9D]'"
@@ -680,8 +755,18 @@ async function handleCandidateSpeedtest(nodeId: string) {
               </div>
             </div>
             <button
+              v-if="officialTraffic && officialTraffic.configured"
               type="button"
-              title="前往系统设置调整月流量配额、计费口径与空载降噪阈值"
+              :disabled="refreshingOfficialTraffic"
+              title="立即同步 VPS 官方 API 流量统计"
+              class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded border border-[#00FF9D]/30 bg-[#071124] text-[#00FF9D] transition hover:border-[#00FF9D]/65 hover:bg-[#00FF9D]/12 disabled:opacity-50"
+              @click="handleRefreshOfficialTraffic"
+            >
+              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': refreshingOfficialTraffic }" />
+            </button>
+            <button
+              type="button"
+              title="前往系统设置调整月流量配额、官方流量 API 与空载降噪阈值"
               class="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-[#00F0FF]/25 bg-[#071124] px-2 text-[10px] text-[#8EA9C9] transition hover:border-[#00F0FF]/60 hover:text-[#00F0FF]"
               @click="vueRouter.push({ path: '/settings', query: { section: 'quota' } })"
             >

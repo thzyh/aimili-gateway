@@ -2,7 +2,11 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,5 +65,91 @@ func TestHostTrafficTrackerDailyAndQuotaAccounting(t *testing.T) {
 	snap2 := tr.Snapshot(ctx)
 	if snap2.Cycle.BillingMode != "outbound" || snap2.Cycle.UsedBytes != 21_000_000_000 || snap2.Cycle.RemainingBytes != 479_000_000_000 {
 		t.Fatalf("unexpected outbound cycle quota: %+v", snap2.Cycle)
+	}
+}
+
+func TestEvoxtOfficialTrafficFetchAndCache(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "evoxt.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_, _ = EnsureSubscriptionConfig(ctx, st, "", "198.51.100.77")
+
+	var gotAuth, gotUser, gotServerIP, gotServiceID string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/listserver" {
+			http.NotFound(w, r)
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		gotUser = r.URL.Query().Get("username")
+		gotServerIP = r.URL.Query().Get("serverip")
+		gotServiceID = r.URL.Query().Get("serviceid")
+		if gotAuth != "Basic "+base64.StdEncoding.EncodeToString([]byte("pub_demo:priv_demo")) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"Unauthorized"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id": 1012638,
+			"name": "VM-0.5 | Hong Kong",
+			"bandwidth": "250",
+			"used_bandwidth": "12.45",
+			"nextduedate": "2027-01-31",
+			"status": "Active"
+		}`))
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 31, 9, 0, 0, 0, time.UTC)
+	tr := &HostTrafficTracker{
+		store:        st,
+		nowFunc:      func() time.Time { return now },
+		readFn:       func() (string, int64, int64, bool) { return "eth0", 100, 100, true },
+		httpClient:   srv.Client(),
+		evoxtBaseURL: srv.URL,
+	}
+
+	// 1. Blank ServerID should auto-fallback to gateway public_host as serverip.
+	res := tr.TestOfficialTraffic(ctx, OfficialTrafficConfig{
+		Provider:   "evoxt",
+		Username:   "demo@example.com",
+		PublicKey:  "pub_demo",
+		PrivateKey: "priv_demo",
+	}, true)
+	if !res.Available || res.Provider != "evoxt" {
+		t.Fatalf("expected available evoxt result, got %+v", res)
+	}
+	if gotUser != "demo@example.com" || gotServerIP != "198.51.100.77" || gotServiceID != "" {
+		t.Fatalf("unexpected query params: user=%q ip=%q sid=%q", gotUser, gotServerIP, gotServiceID)
+	}
+	if res.QuotaGB != 250 || res.UsedGB != 12.45 || res.RemainingGB != 237.55 || res.UsedPercent != 5.0 || res.NextResetDate != "2027-01-31" {
+		t.Fatalf("unexpected parsed evoxt numbers: %+v", res)
+	}
+
+	// 2. Numeric ServerID should use serviceid query param.
+	_ = tr.TestOfficialTraffic(ctx, OfficialTrafficConfig{
+		Provider:   "evoxt",
+		Username:   "demo@example.com",
+		PublicKey:  "pub_demo",
+		PrivateKey: "priv_demo",
+		ServerID:   "1012638",
+	}, false)
+	if gotServiceID != "1012638" || gotServerIP != "" {
+		t.Fatalf("expected serviceid=1012638, got sid=%q ip=%q", gotServiceID, gotServerIP)
+	}
+
+	// 3. Wrong secret should return localized Chinese 401 message.
+	bad := tr.TestOfficialTraffic(ctx, OfficialTrafficConfig{
+		Provider:   "evoxt",
+		Username:   "demo@example.com",
+		PublicKey:  "pub_demo",
+		PrivateKey: "wrong_secret",
+	}, false)
+	if bad.Available || !strings.Contains(bad.Error, "401") {
+		t.Fatalf("expected Chinese 401 error, got %+v", bad)
 	}
 }

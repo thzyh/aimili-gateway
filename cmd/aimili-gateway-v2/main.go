@@ -118,6 +118,7 @@ func main() {
 	memGuard := tunnel.NewMemoryGuard(96)
 	provider := tunnel.NewGovpnProvider(tunnel.GovpnOptions{
 		PreferSoftEther: true,
+		PreferOpenVPN:   routerCfg.TrafficBillingMode == "bidirectional",
 		AllowOpenVPN:    true,
 		Limiter:         limiter,
 	})

@@ -175,6 +175,7 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("GET /api/v2/recovery", s.requireAuth(s.handleRecoveryGet))
 	s.mux.HandleFunc("PUT /api/v2/recovery", s.requireAuth(s.handleRecoveryPut))
+	s.mux.HandleFunc("POST /api/v2/host-traffic/official/test", s.requireAuth(s.handleOfficialTrafficTest))
 
 	s.mux.HandleFunc("GET /api/v2/updates", s.requireAuth(s.handleUpdatesStatus))
 	s.mux.HandleFunc("POST /api/v2/updates/check", s.requireAuth(s.handleUpdatesCheck))

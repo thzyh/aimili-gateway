@@ -344,4 +344,39 @@ describe('Aimili 网关中文控制台验收测试', () => {
     expect(wrapper.find('[role="dialog"]').text()).toContain('测速')
     expect(wrapper.find('button[aria-label="关闭弹窗"]').exists()).toBe(true)
   })
+
+  it('当 VPS 已接入 Evoxt 官方 API 流量统计时，优先显示官方已用/剩余并保留网卡实测对照', async () => {
+    const { recordOverview } = useGateway()
+    const withOfficial: OverviewPayload = JSON.parse(JSON.stringify(mockOverview))
+    withOfficial.host_traffic!.official = {
+      configured: true,
+      available: true,
+      provider: 'evoxt',
+      provider_label: 'Evoxt 官方',
+      server_name: 'VM-0.5 | Hong Kong',
+      quota_gb: 250,
+      used_gb: 12.45,
+      remaining_gb: 237.55,
+      used_percent: 5.0,
+      next_reset_date: '2027-01-31',
+      fetched_at: '2026-12-31T09:00:00Z',
+    }
+    recordOverview(withOfficial)
+
+    await router.push('/')
+    await router.isReady()
+    const wrapper = mount(DashboardView, {
+      global: { plugins: [router] },
+    })
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('Evoxt 官方')
+    expect(text).toContain('12.45 GB')
+    expect(text).toContain('237.6 GB')
+    expect(text).toContain('250 GB')
+    expect(text).toContain('2027-01-31 重置')
+    expect(text).toContain('网卡实测 58.0 GB')
+    expect(text).not.toMatch(/\b(null|undefined|NaN)\b/)
+  })
 })

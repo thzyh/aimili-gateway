@@ -37,11 +37,12 @@ type CandidateLookup interface {
 
 // RecoveryPolicy holds dynamically tunable anti-aging, failover, and idle noise thresholds.
 type RecoveryPolicy struct {
-	MaxSessionAgeMin    int `json:"max_session_age_min"`
-	HealthyIntervalSec  int `json:"healthy_interval_sec"`
-	DegradedIntervalSec int `json:"degraded_interval_sec"`
-	FailThreshold       int `json:"fail_threshold"`
-	MaxIdleNoiseKBps    int `json:"max_idle_noise_kbps"`
+	MaxSessionAgeMin    int   `json:"max_session_age_min"`
+	HealthyIntervalSec  int   `json:"healthy_interval_sec"`
+	DegradedIntervalSec int   `json:"degraded_interval_sec"`
+	FailThreshold       int   `json:"fail_threshold"`
+	MaxIdleNoiseKBps    int   `json:"max_idle_noise_kbps"`
+	PreferOpenVPN       *bool `json:"prefer_openvpn,omitempty"`
 }
 
 // Options configures SlotRouter behavior and timers.
