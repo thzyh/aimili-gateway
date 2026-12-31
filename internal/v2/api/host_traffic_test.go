@@ -153,3 +153,39 @@ func TestEvoxtOfficialTrafficFetchAndCache(t *testing.T) {
 		t.Fatalf("expected Chinese 401 error, got %+v", bad)
 	}
 }
+
+func TestFormatSubscriptionUserinfoOfficialAndLocal(t *testing.T) {
+	now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+
+	// 1. Official Evoxt API figures take priority and preserve exact GiB quota + reset date.
+	officialHdr := FormatSubscriptionUserinfo(HostTrafficSummary{
+		Available: true,
+		Cycle:     TrafficCycleSummary{RXBytes: 150_000_000, TXBytes: 50_000_000, ResetDay: 1},
+		Official: &OfficialTrafficSummary{
+			Configured:    true,
+			Available:     true,
+			Provider:      "evoxt",
+			QuotaGB:       250,
+			UsedGB:        0.5,
+			NextResetDate: "2027-01-31",
+		},
+	}, now)
+	if !strings.Contains(officialHdr, "total=268435456000") || !strings.Contains(officialHdr, "expire=") {
+		t.Fatalf("unexpected official Subscription-Userinfo: %q", officialHdr)
+	}
+
+	// 2. Local NIC outbound-only mode puts TX into upload and download=0 so upload+download == billable outbound.
+	localOut := FormatSubscriptionUserinfo(HostTrafficSummary{
+		Available: true,
+		Cycle: TrafficCycleSummary{
+			BillingMode: "outbound",
+			QuotaGB:     500,
+			ResetDay:    1,
+			RXBytes:     150_000_000_000,
+			TXBytes:     60_000_000_000,
+		},
+	}, now)
+	if !strings.Contains(localOut, "upload=60000000000; download=0; total=500000000000; expire=") {
+		t.Fatalf("unexpected local outbound Subscription-Userinfo: %q", localOut)
+	}
+}

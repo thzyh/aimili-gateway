@@ -11,18 +11,37 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/thzyh/aimili-gateway/internal/v2/tunnel"
 )
 
-// DefaultSources lists official VPN Gate CSV endpoints (HTTPS first, HTTP fallback) followed by
-// verified hourly GitHub/jsDelivr CSV snapshot mirrors.
+// DefaultSources lists all built-in VPN Gate CSV endpoints (official + verified community remote snapshots).
 var DefaultSources = []string{
 	"https://www.vpngate.net/api/iphone/",
 	"http://www.vpngate.net/api/iphone/",
-	"https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
+	"https://openmili.github.io/aimili-vpngate/vpngate.csv",
 	"https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/data/vpngate.csv",
+	"https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
+}
+
+// DefaultSourceGroups organizes DefaultSources into independent remote vantages.
+// Each group tries its primary URL first and falls back to its mirror URL only on failure,
+// while distinct groups run concurrently and merge deduplicated IPs to break past VPN Gate's
+// ~98-node per-IP sampling cap.
+var DefaultSourceGroups = [][]string{
+	{
+		"https://www.vpngate.net/api/iphone/",
+		"http://www.vpngate.net/api/iphone/",
+	},
+	{
+		"https://openmili.github.io/aimili-vpngate/vpngate.csv",
+	},
+	{
+		"https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/data/vpngate.csv",
+		"https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
+	},
 }
 
 // RawVPNGateRow represents a parsed row from VPN Gate's CSV feed.
@@ -44,41 +63,163 @@ type RawVPNGateRow struct {
 	IsPublicVPN  bool   `json:"is_public_vpn"`
 }
 
-// Collector fetches VPN Gate CSV feeds with multi-source fallback, partial-stream salvage,
-// and optional fallback dialing through an already-active residential tunnel.
+// Collector fetches VPN Gate CSV feeds with concurrent multi-vantage merging, optional bonus
+// sampling via an already-active residential tunnel, partial-stream salvage, and disaster fallback.
 type Collector struct {
-	Sources             []string
-	Client              *http.Client
-	PerSourceTimeout    time.Duration
-	FallbackDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	Sources              []string
+	SourceGroups         [][]string
+	Client               *http.Client
+	PerSourceTimeout     time.Duration
+	MirrorTimeout        time.Duration
+	TunnelBonusTimeout   time.Duration
+	EnableTunnelSampling bool
+	FallbackDialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
-// NewCollector creates a multi-source VPN Gate collector.
-// Note: official www.vpngate.net throttles uncompressed 1.3 MB CSV responses to ~50 KB/s (~25-27s),
-// so default client/per-source timeout must comfortably exceed 20s.
+// NewCollector creates a multi-vantage VPN Gate collector.
+// Note: official www.vpngate.net may throttle uncompressed 1.3 MB CSV responses (~25-27s on some links),
+// so default client/per-source timeout comfortably exceeds 20s while mirror/bonus fetches stay bounded.
 func NewCollector(sources []string, client *http.Client) *Collector {
+	var groups [][]string
 	if len(sources) == 0 {
 		sources = append([]string(nil), DefaultSources...)
+		groups = make([][]string, len(DefaultSourceGroups))
+		for i, g := range DefaultSourceGroups {
+			groups[i] = append([]string(nil), g...)
+		}
+	} else {
+		groups = make([][]string, 0, len(sources))
+		for _, s := range sources {
+			if strings.TrimSpace(s) != "" {
+				groups = append(groups, []string{s})
+			}
+		}
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 45 * time.Second}
 	}
 	return &Collector{
-		Sources:          sources,
-		Client:           client,
-		PerSourceTimeout: 38 * time.Second,
+		Sources:              sources,
+		SourceGroups:         groups,
+		Client:               client,
+		PerSourceTimeout:     38 * time.Second,
+		MirrorTimeout:        12 * time.Second,
+		TunnelBonusTimeout:   18 * time.Second,
+		EnableTunnelSampling: true,
 	}
 }
 
-// Fetch tries each configured source directly, salvaging partial CSV rows if later sources also fail,
-// and falls back to fetching through an active residential exit tunnel when direct datacenter access fails.
+func (c *Collector) effectiveGroups() [][]string {
+	if len(c.SourceGroups) > 0 {
+		return c.SourceGroups
+	}
+	if len(c.Sources) == 0 {
+		return DefaultSourceGroups
+	}
+	groups := make([][]string, 0, len(c.Sources))
+	for _, s := range c.Sources {
+		if strings.TrimSpace(s) != "" {
+			groups = append(groups, []string{s})
+		}
+	}
+	return groups
+}
+
+type groupFetchResult struct {
+	rows       []RawVPNGateRow
+	src        string
+	salvaged   []RawVPNGateRow
+	salvageSrc string
+	errs       []string
+}
+
+// Fetch runs all configured vantage groups concurrently (plus an optional bonus official fetch
+// through an active residential exit tunnel) and merges deduplicated IPs in priority order
+// (Official Direct -> Tunnel Vantage -> Remote Snapshots) so fresher official metadata always wins.
 func (c *Collector) Fetch(ctx context.Context) ([]RawVPNGateRow, string, error) {
-	rows, src, salvaged, salvageSrc, errs := c.trySources(ctx, c.Client)
-	if len(rows) > 0 {
-		return rows, src, nil
+	groups := c.effectiveGroups()
+	if len(groups) == 0 {
+		return nil, "", fmt.Errorf("no vpngate sources configured")
 	}
 
-	// If direct datacenter access failed or was blocked, retry via an active residential exit tunnel.
+	// Slot layout: [0] = group 0 (official direct), [1] = optional tunnel bonus, [2..] = remaining groups.
+	wantTunnelBonus := c.EnableTunnelSampling && c.FallbackDialContext != nil && len(groups[0]) > 0
+	totalSlots := len(groups)
+	if wantTunnelBonus {
+		totalSlots++
+	}
+	results := make([]groupFetchResult, totalSlots)
+
+	var wg sync.WaitGroup
+	for gi, g := range groups {
+		slotIdx := gi
+		if wantTunnelBonus && gi > 0 {
+			slotIdx = gi + 1
+		}
+		timeout := c.PerSourceTimeout
+		if gi > 0 && c.MirrorTimeout > 0 {
+			timeout = c.MirrorTimeout
+		}
+		wg.Add(1)
+		go func(idx int, urls []string, perTO time.Duration) {
+			defer wg.Done()
+			rows, src, salvaged, salvageSrc, errs := c.trySourcesWithTimeout(ctx, c.Client, urls, perTO)
+			results[idx] = groupFetchResult{
+				rows:       rows,
+				src:        src,
+				salvaged:   salvaged,
+				salvageSrc: salvageSrc,
+				errs:       errs,
+			}
+		}(slotIdx, g, timeout)
+	}
+
+	if wantTunnelBonus {
+		wg.Add(1)
+		go func(urls []string) {
+			defer wg.Done()
+			bonusTO := c.TunnelBonusTimeout
+			if bonusTO <= 0 {
+				bonusTO = 18 * time.Second
+			}
+			bctx, cancel := context.WithTimeout(ctx, bonusTO)
+			defer cancel()
+			tr := &http.Transport{
+				DialContext:       c.FallbackDialContext,
+				DisableKeepAlives: true,
+			}
+			defer tr.CloseIdleConnections()
+			tunClient := &http.Client{
+				Transport: tr,
+				Timeout:   bonusTO,
+			}
+			// Only try the primary official URL over the bonus tunnel to stay fast and low-overhead.
+			rows, src, salvaged, salvageSrc, errs := c.trySourcesWithTimeout(bctx, tunClient, urls[:1], bonusTO)
+			if src != "" {
+				src = "tunnel:" + src
+			}
+			if salvageSrc != "" {
+				salvageSrc = "tunnel:" + salvageSrc
+			}
+			results[1] = groupFetchResult{
+				rows:       rows,
+				src:        src,
+				salvaged:   salvaged,
+				salvageSrc: salvageSrc,
+				errs:       errs,
+			}
+		}(groups[0])
+	}
+
+	wg.Wait()
+
+	merged, srcs, bestSalvaged, salvageSrc, errs := mergeGroupResults(results)
+	if len(merged) > 0 {
+		return merged, formatMergedSourceLabel(srcs), nil
+	}
+
+	// Disaster recovery: if all direct groups failed and tunnel bonus wasn't active (or failed on primary only),
+	// retry all configured URLs sequentially through an active residential exit tunnel.
 	if c.FallbackDialContext != nil && ctx.Err() == nil {
 		tr := &http.Transport{
 			DialContext:       c.FallbackDialContext,
@@ -89,7 +230,43 @@ func (c *Collector) Fetch(ctx context.Context) ([]RawVPNGateRow, string, error) 
 			Transport: tr,
 			Timeout:   35 * time.Second,
 		}
-		tRows, tSrc, tSalvaged, tSalvageSrc, tErrs := c.trySources(ctx, tunClient)
+		allURLs := flattenGroups(groups)
+		tRows, tSrc, tSalvaged, tSalvageSrc, tErrs := c.trySourcesWithTimeout(ctx, tunClient, allURLs, 30*time.Second)
+		if len(tRows) > 0 {
+			return tRows, "tunnel:" + tSrc, nil
+		}
+		if len(tSalvaged) > len(bestSalvaged) {
+			bestSalvaged = tSalvaged
+			salvageSrc = "tunnel:" + tSalvageSrc
+		}
+		errs = append(errs, tErrs...)
+	}
+
+	if len(bestSalvaged) >= 10 {
+		return bestSalvaged, salvageSrc + "#partial", nil
+	}
+	return nil, "", fmt.Errorf("all vpngate sources failed: %s", strings.Join(errs, "; "))
+}
+
+// FetchPrimary performs a lightweight single-source fetch (stopping on the first healthy source),
+// used by high-frequency 5-minute session-count refreshes to avoid unnecessary bandwidth overhead.
+func (c *Collector) FetchPrimary(ctx context.Context) ([]RawVPNGateRow, string, error) {
+	allURLs := flattenGroups(c.effectiveGroups())
+	rows, src, salvaged, salvageSrc, errs := c.trySourcesWithTimeout(ctx, c.Client, allURLs, c.PerSourceTimeout)
+	if len(rows) > 0 {
+		return rows, src, nil
+	}
+	if c.FallbackDialContext != nil && ctx.Err() == nil {
+		tr := &http.Transport{
+			DialContext:       c.FallbackDialContext,
+			DisableKeepAlives: true,
+		}
+		defer tr.CloseIdleConnections()
+		tunClient := &http.Client{
+			Transport: tr,
+			Timeout:   35 * time.Second,
+		}
+		tRows, tSrc, tSalvaged, tSalvageSrc, tErrs := c.trySourcesWithTimeout(ctx, tunClient, allURLs, 30*time.Second)
 		if len(tRows) > 0 {
 			return tRows, "tunnel:" + tSrc, nil
 		}
@@ -99,14 +276,59 @@ func (c *Collector) Fetch(ctx context.Context) ([]RawVPNGateRow, string, error) 
 		}
 		errs = append(errs, tErrs...)
 	}
-
 	if len(salvaged) >= 10 {
 		return salvaged, salvageSrc + "#partial", nil
 	}
 	return nil, "", fmt.Errorf("all vpngate sources failed: %s", strings.Join(errs, "; "))
 }
 
-func (c *Collector) trySources(ctx context.Context, client *http.Client) (
+func flattenGroups(groups [][]string) []string {
+	var out []string
+	for _, g := range groups {
+		out = append(out, g...)
+	}
+	return out
+}
+
+func mergeGroupResults(results []groupFetchResult) (
+	merged []RawVPNGateRow, srcs []string,
+	bestSalvaged []RawVPNGateRow, salvageSrc string,
+	errs []string,
+) {
+	seenIP := make(map[string]bool, 384)
+	for _, res := range results {
+		if len(res.rows) > 0 {
+			if res.src != "" {
+				srcs = append(srcs, res.src)
+			}
+			for _, row := range res.rows {
+				if row.IP == "" || seenIP[row.IP] {
+					continue
+				}
+				seenIP[row.IP] = true
+				merged = append(merged, row)
+			}
+		}
+		if len(res.salvaged) > len(bestSalvaged) {
+			bestSalvaged = res.salvaged
+			salvageSrc = res.salvageSrc
+		}
+		errs = append(errs, res.errs...)
+	}
+	return merged, srcs, bestSalvaged, salvageSrc, errs
+}
+
+func formatMergedSourceLabel(srcs []string) string {
+	if len(srcs) == 0 {
+		return ""
+	}
+	if len(srcs) == 1 {
+		return srcs[0]
+	}
+	return strings.Join(srcs, " + ")
+}
+
+func (c *Collector) trySourcesWithTimeout(ctx context.Context, client *http.Client, sources []string, perTimeout time.Duration) (
 	fullRows []RawVPNGateRow, fullSrc string,
 	bestSalvaged []RawVPNGateRow, salvageSrc string,
 	errs []string,
@@ -114,12 +336,11 @@ func (c *Collector) trySources(ctx context.Context, client *http.Client) (
 	if client == nil {
 		client = &http.Client{Timeout: 45 * time.Second}
 	}
-	perTimeout := c.PerSourceTimeout
 	if perTimeout <= 0 {
 		perTimeout = 38 * time.Second
 	}
 
-	for _, src := range c.Sources {
+	for _, src := range sources {
 		if ctx.Err() != nil {
 			errs = append(errs, ctx.Err().Error())
 			break

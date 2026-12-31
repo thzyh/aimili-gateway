@@ -3,6 +3,7 @@ package api
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"math"
 	"net/http"
 	"os"
@@ -421,6 +422,79 @@ func computeCycleStartDate(now time.Time, resetDay int) time.Time {
 	}
 	prev := time.Date(y, m, 1, 0, 0, 0, 0, time.UTC).AddDate(0, -1, 0)
 	return time.Date(prev.Year(), prev.Month(), resetDay, 0, 0, 0, 0, time.UTC)
+}
+
+// ComputeNextResetTime returns the next billing-cycle reset timestamp (UTC midnight) after now.
+func ComputeNextResetTime(now time.Time, resetDay int) time.Time {
+	start := computeCycleStartDate(now, resetDay)
+	next := time.Date(start.Year(), start.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 1, 0)
+	return time.Date(next.Year(), next.Month(), start.Day(), 0, 0, 0, 0, time.UTC)
+}
+
+// FormatSubscriptionUserinfo builds a standard Subscription-Userinfo header value
+// (compatible with Clash Verge / Mihomo / v2rayN / Shadowrocket) showing real VPS used/remaining
+// quota and next reset date. Prefers official VPS API figures (e.g. Evoxt) when available.
+func FormatSubscriptionUserinfo(ht HostTrafficSummary, now time.Time) string {
+	const gib = float64(1 << 30)
+	var upload, download, total, expire int64
+
+	if ht.Official != nil && ht.Official.Available {
+		usedBytes := int64(math.Round(ht.Official.UsedGB * gib))
+		if usedBytes < 0 {
+			usedBytes = 0
+		}
+		if ht.Official.QuotaGB > 0 {
+			total = int64(math.Round(ht.Official.QuotaGB * gib))
+		}
+		// Split upload/download proportionally using local NIC ratio while keeping upload+download == usedBytes.
+		localTotal := ht.Cycle.RXBytes + ht.Cycle.TXBytes
+		if localTotal > 0 && ht.Cycle.TXBytes > 0 {
+			upload = int64(math.Round(float64(usedBytes) * (float64(ht.Cycle.TXBytes) / float64(localTotal))))
+			if upload > usedBytes {
+				upload = usedBytes
+			}
+			download = usedBytes - upload
+		} else {
+			download = usedBytes
+		}
+		if dt, err := time.Parse("2006-01-02", strings.TrimSpace(ht.Official.NextResetDate)); err == nil {
+			expire = time.Date(dt.Year(), dt.Month(), dt.Day(), 23, 59, 59, 0, time.UTC).Unix()
+		} else {
+			expire = ComputeNextResetTime(now, ht.Cycle.ResetDay).Unix()
+		}
+	} else if ht.Available {
+		if ht.Cycle.BillingMode == "outbound" {
+			upload = ht.Cycle.TXBytes
+			download = 0
+		} else {
+			upload = ht.Cycle.TXBytes
+			download = ht.Cycle.RXBytes
+		}
+		if upload < 0 {
+			upload = 0
+		}
+		if download < 0 {
+			download = 0
+		}
+		if ht.Cycle.QuotaGB > 0 {
+			total = int64(ht.Cycle.QuotaGB) * 1_000_000_000
+		}
+		expire = ComputeNextResetTime(now, ht.Cycle.ResetDay).Unix()
+	} else {
+		return ""
+	}
+
+	parts := []string{
+		fmt.Sprintf("upload=%d", upload),
+		fmt.Sprintf("download=%d", download),
+	}
+	if total > 0 {
+		parts = append(parts, fmt.Sprintf("total=%d", total))
+	}
+	if expire > 0 {
+		parts = append(parts, fmt.Sprintf("expire=%d", expire))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func computeTrafficRatio(rx, tx int64) float64 {

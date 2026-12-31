@@ -96,6 +96,24 @@ func TestRealityKeypairAndMultiClientRender(t *testing.T) {
 	}
 }
 
+func TestParseFormatWithUA(t *testing.T) {
+	if got := ParseFormatWithUA("v2ray", "ClashVerge/2.0"); got != FormatV2Ray {
+		t.Fatalf("explicit query format must override UA, got %s", got)
+	}
+	if got := ParseFormatWithUA("", "clash-verge/v2.2.3"); got != FormatClash {
+		t.Fatalf("expected Clash format for clash-verge UA, got %s", got)
+	}
+	if got := ParseFormatWithUA("", "Mihomo/1.19"); got != FormatClash {
+		t.Fatalf("expected Clash format for Mihomo UA, got %s", got)
+	}
+	if got := ParseFormatWithUA("", "Shadowrocket/2200 CFNetwork/1490"); got != FormatShadowrocket {
+		t.Fatalf("expected Shadowrocket format, got %s", got)
+	}
+	if got := ParseFormatWithUA("", "v2rayN/7.10"); got != FormatV2Ray {
+		t.Fatalf("expected v2ray format for v2rayN UA, got %s", got)
+	}
+}
+
 func TestBuildNodeDescriptorsCFPreferredAppendsWithHTTP11ALPN(t *testing.T) {
 	u1, _ := GenerateUUIDv4()
 	u2, _ := GenerateUUIDv4()

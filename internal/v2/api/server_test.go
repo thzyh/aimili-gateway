@@ -217,12 +217,27 @@ func TestV2APILoginOverviewSSESubscriptionAndStandbyMode(t *testing.T) {
 	if err != nil || goodSub.StatusCode != http.StatusOK {
 		t.Fatalf("valid sub failed: %v", err)
 	}
+	if !strings.HasPrefix(goodSub.Header.Get("Profile-Title"), "base64:") {
+		t.Fatalf("expected Profile-Title header, got %q", goodSub.Header.Get("Profile-Title"))
+	}
 	var buf bytes.Buffer
 	_, _ = buf.ReadFrom(goodSub.Body)
 	_ = goodSub.Body.Close()
 	if !strings.Contains(buf.String(), "type: hysteria2") || !strings.Contains(buf.String(), "type: vless") {
 		t.Fatalf("expected switched hysteria2 + vless in clash yaml:\n%s", buf.String())
 	}
+
+	// UA auto-detection when ?format= is omitted (Clash Verge UA -> Clash YAML)
+	uaReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/sub/"+subCfg.Token, nil)
+	uaReq.Header.Set("User-Agent", "clash-verge/v2.2.3")
+	uaRes, err := http.DefaultClient.Do(uaReq)
+	if err != nil || uaRes.StatusCode != http.StatusOK {
+		t.Fatalf("UA auto-detect sub failed: %v", err)
+	}
+	if !strings.HasPrefix(uaRes.Header.Get("Content-Type"), "text/yaml") {
+		t.Fatalf("expected text/yaml for clash-verge UA without ?format=, got %q", uaRes.Header.Get("Content-Type"))
+	}
+	_ = uaRes.Body.Close()
 
 	// 8) Active login devices management: second login from mobile UA, list, revoke single & revoke others
 	login2Req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v2/auth/login", bytes.NewReader(loginBody))

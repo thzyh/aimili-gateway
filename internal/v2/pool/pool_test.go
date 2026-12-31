@@ -19,11 +19,15 @@ import (
 )
 
 func sampleCSVLine(host, ip, country string, port int) string {
+	return sampleCSVLineWithSessions(host, ip, country, port, 10)
+}
+
+func sampleCSVLineWithSessions(host, ip, country string, port, sessions int) string {
 	ovpn := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf(
 		"client\ndev tun\nproto tcp\nremote %s %d\ncipher AES-128-CBC\nauth SHA1\n<ca>\nFAKECERTDATA123456789012345678901234567890\n</ca>\n",
 		ip, port,
 	)))
-	return fmt.Sprintf("%s,%s,1000000,25,50000000,%s,%s,10,3600000,100,1000000,2weeks,op,msg,%s", host, ip, country, country, ovpn)
+	return fmt.Sprintf("%s,%s,1000000,25,50000000,%s,%s,%d,3600000,100,1000000,2weeks,op,msg,%s", host, ip, country, country, sessions, ovpn)
 }
 
 type noopSession struct{ info tunnel.TunnelInfo }
@@ -1002,5 +1006,78 @@ func TestRefreshSessionsOnlyUpdatesActiveCountsWithoutProbing(t *testing.T) {
 	cd2 := mgr.RecordFailure(context.Background(), "126.34.160.86", "high_broadcast_noise: 42.0 kB/s")
 	if cd1.FailCount != 1 || cd2.FailCount != 1 {
 		t.Fatalf("expected noise cooldown FailCount capped at 1, got %d / %d", cd1.FailCount, cd2.FailCount)
+	}
+}
+
+func TestCollectorConcurrentMultiVantageMergeAndTunnelBonus(t *testing.T) {
+	// Source 1 (primary direct): returns JP-1 (sessions=15) and JP-2
+	// When requested via tunnel dialer (differentiated by custom header/dialer), returns JP-1 (sessions=99) + US-1!
+	var directHits, tunnelHits atomic.Int32
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.RemoteAddr != "" && tunnelHits.Load() > 0 && directHits.Load() > 0 {
+			// Still handled cleanly below; differentiate via separate tunnel server address using dialer redirect.
+		}
+		directHits.Add(1)
+		_, _ = w.Write([]byte("*vpn_servers\n" +
+			sampleCSVLineWithSessions("home-jp-1", "126.34.160.1", "JP", 1301, 15) + "\n" +
+			sampleCSVLineWithSessions("home-jp-2", "126.34.160.2", "JP", 1302, 20) + "\n"))
+	}))
+	defer primarySrv.Close()
+
+	tunnelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tunnelHits.Add(1)
+		_, _ = w.Write([]byte("*vpn_servers\n" +
+			sampleCSVLineWithSessions("home-jp-1", "126.34.160.1", "JP", 1301, 99) + "\n" +
+			sampleCSVLineWithSessions("home-us-1", "70.189.147.10", "US", 443, 12) + "\n"))
+	}))
+	defer tunnelSrv.Close()
+
+	mirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("*vpn_servers\n" +
+			sampleCSVLineWithSessions("home-jp-2", "126.34.160.2", "JP", 1302, 88) + "\n" +
+			sampleCSVLineWithSessions("home-vn-1", "113.161.10.20", "VN", 443, 8) + "\n"))
+	}))
+	defer mirrorSrv.Close()
+
+	col := NewCollector([]string{primarySrv.URL, mirrorSrv.URL}, nil)
+	col.FallbackDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", strings.TrimPrefix(tunnelSrv.URL, "http://"))
+	}
+
+	rows, src, err := col.Fetch(context.Background())
+	if err != nil {
+		t.Fatalf("Fetch multi-vantage failed: %v", err)
+	}
+	if len(rows) != 4 {
+		t.Fatalf("expected 4 deduplicated rows across direct+tunnel+mirror, got %d (%+v)", len(rows), rows)
+	}
+	if !strings.Contains(src, " + ") || !strings.Contains(src, "tunnel:") {
+		t.Fatalf("expected merged source label with tunnel vantage, got %q", src)
+	}
+	byIP := make(map[string]RawVPNGateRow, len(rows))
+	for _, r := range rows {
+		byIP[r.IP] = r
+	}
+	// Primary direct metadata must win over tunnel/mirror on overlapping IPs.
+	if byIP["126.34.160.1"].Sessions != 15 || byIP["126.34.160.2"].Sessions != 20 {
+		t.Fatalf("expected primary direct sessions (15, 20) to win deduplication, got %d / %d",
+			byIP["126.34.160.1"].Sessions, byIP["126.34.160.2"].Sessions)
+	}
+	if _, ok := byIP["70.189.147.10"]; !ok {
+		t.Fatalf("expected US node from bonus tunnel vantage")
+	}
+	if _, ok := byIP["113.161.10.20"]; !ok {
+		t.Fatalf("expected VN node from concurrent mirror vantage")
+	}
+
+	// FetchPrimary must stop on the first working source without triggering mirror/tunnel.
+	beforeTunnel := tunnelHits.Load()
+	pRows, pSrc, err := col.FetchPrimary(context.Background())
+	if err != nil || len(pRows) != 2 || pSrc != primarySrv.URL {
+		t.Fatalf("FetchPrimary expected 2 rows from primary only, got len=%d src=%q err=%v", len(pRows), pSrc, err)
+	}
+	if tunnelHits.Load() != beforeTunnel {
+		t.Fatalf("FetchPrimary must not dial tunnel when primary succeeds")
 	}
 }

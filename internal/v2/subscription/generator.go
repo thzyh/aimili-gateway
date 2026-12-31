@@ -34,6 +34,23 @@ func ParseFormat(raw string) ClientFormat {
 	}
 }
 
+// ParseFormatWithUA respects an explicit ?format= query parameter first, and when omitted
+// automatically detects Clash/Mihomo/Stash or Shadowrocket from the HTTP User-Agent header.
+func ParseFormatWithUA(rawQuery, userAgent string) ClientFormat {
+	if strings.TrimSpace(rawQuery) != "" {
+		return ParseFormat(rawQuery)
+	}
+	ua := strings.ToLower(strings.TrimSpace(userAgent))
+	switch {
+	case strings.Contains(ua, "clash") || strings.Contains(ua, "mihomo") || strings.Contains(ua, "stash") || strings.Contains(ua, "flclash"):
+		return FormatClash
+	case strings.Contains(ua, "shadowrocket"):
+		return FormatShadowrocket
+	default:
+		return FormatV2Ray
+	}
+}
+
 // GenerateRealityKeypair produces a standard X25519 REALITY private/public keypair in RawURLEncoding,
 // compatible with sing-box and Xray clients.
 func GenerateRealityKeypair() (privateKey, publicKey string, err error) {

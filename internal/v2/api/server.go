@@ -1044,12 +1044,24 @@ func (s *Server) handleSubscriptionDownload(w http.ResponseWriter, r *http.Reque
 	}
 	hasACME := s.cfg.CertMgr != nil && s.cfg.CertMgr.HasACME()
 	nodes := subscription.BuildNodeDescriptors(slots, subCfg, snap, hasACME)
-	format := subscription.ParseFormat(r.URL.Query().Get("format"))
+	format := subscription.ParseFormatWithUA(r.URL.Query().Get("format"), r.UserAgent())
 	body, ct := subscription.Render(format, nodes)
 
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Profile-Update-Interval", "6")
+	profileTitle := "Aimili 网关"
+	if dom := strings.TrimSpace(subCfg.Domain); dom != "" {
+		if label := strings.Split(dom, ".")[0]; label != "" {
+			profileTitle = "Aimili · " + label
+		}
+	}
+	w.Header().Set("Profile-Title", "base64:"+base64.StdEncoding.EncodeToString([]byte(profileTitle)))
+	if s.hostTraffic != nil {
+		if userinfo := FormatSubscriptionUserinfo(s.hostTraffic.Snapshot(r.Context()), time.Now().UTC()); userinfo != "" {
+			w.Header().Set("Subscription-Userinfo", userinfo)
+		}
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(body))
 }

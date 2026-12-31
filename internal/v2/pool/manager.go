@@ -159,28 +159,39 @@ func (m *Manager) OfficialSessionsByID(nodeID string) int {
 	return 0
 }
 
-// RefreshSessionsOnly executes a lightweight upstream CSV metadata fetch (zero L1/L2 probing)
-// to keep official concurrent session counts fresh every ~5 minutes for active exits, standbys,
-// and candidate pool entries.
+// RefreshSessionsOnly executes a lightweight single-source upstream CSV metadata fetch (zero L1/L2 probing)
+// to keep official concurrent session counts fresh every ~5 minutes without inflating bandwidth or
+// discarding extra multi-vantage rows collected by full Refresh().
 func (m *Manager) RefreshSessionsOnly(ctx context.Context) (int, error) {
 	if !m.refreshMu.TryLock() {
 		return 0, nil
 	}
 	defer m.refreshMu.Unlock()
 
-	now := m.opts.NowFunc()
-	rows, src, err := m.opts.Collector.Fetch(ctx)
+	rows, _, err := m.opts.Collector.FetchPrimary(ctx)
 	if err != nil || len(rows) == 0 {
 		return 0, err
 	}
-	m.persistCatalogCache(ctx, rows, src, now)
 
 	m.mu.Lock()
-	m.lastRawRows = rows
-	m.updateSessionsLocked(rows)
-	if src != "" {
-		m.lastSource = src
+	if len(m.lastRawRows) == 0 {
+		m.lastRawRows = rows
+	} else {
+		// Merge refreshed rows into existing multi-vantage catalog without shrinking it.
+		idxByID := make(map[string]int, len(m.lastRawRows))
+		for i, r := range m.lastRawRows {
+			idxByID[r.NodeID] = i
+		}
+		for _, r := range rows {
+			if idx, ok := idxByID[r.NodeID]; ok {
+				m.lastRawRows[idx] = r
+			} else {
+				idxByID[r.NodeID] = len(m.lastRawRows)
+				m.lastRawRows = append(m.lastRawRows, r)
+			}
+		}
 	}
+	m.updateSessionsLocked(rows)
 	updated := 0
 	for i := range m.candidates {
 		if sess, ok := m.sessionsByID[m.candidates[i].NodeID]; ok {
