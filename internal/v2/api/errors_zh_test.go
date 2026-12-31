@@ -35,6 +35,10 @@ func TestHumanizeTunnelError(t *testing.T) {
 			raw:  "softether: port 443: softether: TLS handshake: remote error: tls: handshake failure; openvpn: read udp 203.0.113.10:41234->50.7.87.164:47024: i/o timeout",
 			want: "端口 443：上游节点 TLS 握手被拒（证书或加密套件不兼容）；目标 50.7.87.164:47024：OpenVPN 回退拨号超时",
 		},
+		{
+			raw:  "high background broadcast noise (246.9 kB/s)",
+			want: "上游节点空载广播噪声过高（已自动规避以节省流量）",
+		},
 	}
 	for _, tc := range cases {
 		got := humanizeTunnelError(errors.New(tc.raw))

@@ -196,7 +196,46 @@ func (e *Enricher) fetchChunk(ctx context.Context, ips []string, now time.Time) 
 	return out, nil
 }
 
-// ClassifyIP combines hostname rules and ip-api hosting/proxy flags into a clear IPClass.
+var commercialVPNOrHostKeywords = []string{
+	"packethub",
+	"nordvpn",
+	"m247",
+	"datacamp",
+	"cdn77",
+	"surfshark",
+	"expressvpn",
+	"mullvad",
+	"proton",
+	"tzulo",
+	"vultr",
+	"choopa",
+	"digitalocean",
+	"linode",
+	"hetzner",
+	"ovh",
+	"leaseweb",
+	"amazon",
+	"google cloud",
+	"microsoft corporation",
+	"oracle cloud",
+	"cloudflare",
+}
+
+func isCommercialVPNOrHostProvider(isp, org string) bool {
+	hay := strings.ToLower(strings.TrimSpace(isp) + " " + strings.TrimSpace(org))
+	if hay == "" {
+		return false
+	}
+	for _, kw := range commercialVPNOrHostKeywords {
+		if strings.Contains(hay, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// ClassifyIP combines hostname rules, ip-api hosting/proxy flags, and commercial VPN/cloud ISP
+// markers into a clear IPClass.
 func ClassifyIP(hostName string, rec *store.V2IPEnrichRecord) IPClass {
 	if IsPublicSharedHost(hostName) {
 		return IPClassPublicShared
@@ -208,6 +247,9 @@ func ClassifyIP(hostName string, rec *store.V2IPEnrichRecord) IPClass {
 		return IPClassDatacenter
 	}
 	if rec.Proxy && !rec.Mobile {
+		return IPClassDatacenter
+	}
+	if isCommercialVPNOrHostProvider(rec.ISP, rec.Org) {
 		return IPClassDatacenter
 	}
 	return IPClassResidential

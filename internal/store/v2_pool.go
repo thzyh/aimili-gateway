@@ -70,7 +70,8 @@ type V2CatalogCacheRecord struct {
 }
 
 // V2RouterSettings persists active slot count, standby mode, candidate pool capacity,
-// and advanced recovery / anti-aging timing parameters.
+// advanced recovery / anti-aging timing parameters, idle noise eviction threshold,
+// and VPS monthly traffic quota accounting preferences.
 type V2RouterSettings struct {
 	SlotCount           int
 	StandbyMode         string
@@ -81,7 +82,19 @@ type V2RouterSettings struct {
 	DegradedIntervalSec int
 	FailThreshold       int
 	CooldownBaseMin     int
+	MaxIdleNoiseKBps    int
+	TrafficQuotaGB      int
+	TrafficBillingMode  string
+	TrafficResetDay     int
 	UpdatedAt           time.Time
+}
+
+// V2HostTrafficDay stores cumulative real NIC RX/TX bytes for a single UTC calendar day.
+type V2HostTrafficDay struct {
+	Day       string
+	RXBytes   int64
+	TXBytes   int64
+	UpdatedAt time.Time
 }
 
 func boolToInt(v bool) int {
@@ -365,10 +378,12 @@ func (s *Store) GetV2RouterSettings(ctx context.Context) (V2RouterSettings, erro
 	err := s.db.QueryRowContext(ctx, `
 		SELECT slot_count, standby_mode, shared_standby_size, pool_capacity,
 		       max_session_age_min, healthy_interval_sec, degraded_interval_sec, fail_threshold, cooldown_base_min,
+		       max_idle_noise_kbps, traffic_quota_gb, traffic_billing_mode, traffic_reset_day,
 		       updated_at
 		FROM v2_router_settings WHERE id = 1
 	`).Scan(&r.SlotCount, &r.StandbyMode, &r.SharedStandbySize, &r.PoolCapacity,
-		&r.MaxSessionAgeMin, &r.HealthyIntervalSec, &r.DegradedIntervalSec, &r.FailThreshold, &r.CooldownBaseMin, &ts)
+		&r.MaxSessionAgeMin, &r.HealthyIntervalSec, &r.DegradedIntervalSec, &r.FailThreshold, &r.CooldownBaseMin,
+		&r.MaxIdleNoiseKBps, &r.TrafficQuotaGB, &r.TrafficBillingMode, &r.TrafficResetDay, &ts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return V2RouterSettings{
 			SlotCount:           4,
@@ -380,6 +395,10 @@ func (s *Store) GetV2RouterSettings(ctx context.Context) (V2RouterSettings, erro
 			DegradedIntervalSec: 20,
 			FailThreshold:       2,
 			CooldownBaseMin:     15,
+			MaxIdleNoiseKBps:    35,
+			TrafficQuotaGB:      500,
+			TrafficBillingMode:  "bidirectional",
+			TrafficResetDay:     1,
 		}, nil
 	}
 	if err != nil {
@@ -399,6 +418,18 @@ func (s *Store) GetV2RouterSettings(ctx context.Context) (V2RouterSettings, erro
 	}
 	if r.CooldownBaseMin <= 0 {
 		r.CooldownBaseMin = 15
+	}
+	if r.MaxIdleNoiseKBps <= 0 {
+		r.MaxIdleNoiseKBps = 35
+	}
+	if r.TrafficQuotaGB < 0 {
+		r.TrafficQuotaGB = 500
+	}
+	if r.TrafficBillingMode != "outbound" && r.TrafficBillingMode != "bidirectional" {
+		r.TrafficBillingMode = "bidirectional"
+	}
+	if r.TrafficResetDay < 1 || r.TrafficResetDay > 28 {
+		r.TrafficResetDay = 1
 	}
 	r.UpdatedAt = parseTimeRFC3339(ts)
 	return r, nil
@@ -423,12 +454,25 @@ func (s *Store) SaveV2RouterSettings(ctx context.Context, cfg V2RouterSettings) 
 	if cfg.CooldownBaseMin <= 0 {
 		cfg.CooldownBaseMin = 15
 	}
+	if cfg.MaxIdleNoiseKBps <= 0 {
+		cfg.MaxIdleNoiseKBps = 35
+	}
+	if cfg.TrafficQuotaGB < 0 {
+		cfg.TrafficQuotaGB = 0
+	}
+	if cfg.TrafficBillingMode != "outbound" && cfg.TrafficBillingMode != "bidirectional" {
+		cfg.TrafficBillingMode = "bidirectional"
+	}
+	if cfg.TrafficResetDay < 1 || cfg.TrafficResetDay > 28 {
+		cfg.TrafficResetDay = 1
+	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO v2_router_settings (
 			id, slot_count, standby_mode, shared_standby_size, pool_capacity,
 			max_session_age_min, healthy_interval_sec, degraded_interval_sec, fail_threshold, cooldown_base_min,
+			max_idle_noise_kbps, traffic_quota_gb, traffic_billing_mode, traffic_reset_day,
 			updated_at
-		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			slot_count = excluded.slot_count,
 			standby_mode = excluded.standby_mode,
@@ -439,9 +483,67 @@ func (s *Store) SaveV2RouterSettings(ctx context.Context, cfg V2RouterSettings) 
 			degraded_interval_sec = excluded.degraded_interval_sec,
 			fail_threshold = excluded.fail_threshold,
 			cooldown_base_min = excluded.cooldown_base_min,
+			max_idle_noise_kbps = excluded.max_idle_noise_kbps,
+			traffic_quota_gb = excluded.traffic_quota_gb,
+			traffic_billing_mode = excluded.traffic_billing_mode,
+			traffic_reset_day = excluded.traffic_reset_day,
 			updated_at = excluded.updated_at
 	`, cfg.SlotCount, cfg.StandbyMode, cfg.SharedStandbySize, cfg.PoolCapacity,
 		cfg.MaxSessionAgeMin, cfg.HealthyIntervalSec, cfg.DegradedIntervalSec, cfg.FailThreshold, cfg.CooldownBaseMin,
+		cfg.MaxIdleNoiseKBps, cfg.TrafficQuotaGB, cfg.TrafficBillingMode, cfg.TrafficResetDay,
 		cfg.UpdatedAt.UTC().Format(time.RFC3339))
+	return err
+}
+
+func (s *Store) AddV2HostTrafficDelta(ctx context.Context, day string, deltaRX, deltaTX int64, now time.Time) error {
+	if day == "" || (deltaRX <= 0 && deltaTX <= 0) {
+		return nil
+	}
+	if deltaRX < 0 {
+		deltaRX = 0
+	}
+	if deltaTX < 0 {
+		deltaTX = 0
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO v2_host_traffic_daily (day, rx_bytes, tx_bytes, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(day) DO UPDATE SET
+			rx_bytes = v2_host_traffic_daily.rx_bytes + excluded.rx_bytes,
+			tx_bytes = v2_host_traffic_daily.tx_bytes + excluded.tx_bytes,
+			updated_at = excluded.updated_at
+	`, day, deltaRX, deltaTX, now.UTC().Format(time.RFC3339))
+	return err
+}
+
+func (s *Store) ListV2HostTrafficSince(ctx context.Context, sinceDay string) ([]V2HostTrafficDay, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT day, rx_bytes, tx_bytes, updated_at
+		FROM v2_host_traffic_daily
+		WHERE day >= ?
+		ORDER BY day ASC
+	`, sinceDay)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []V2HostTrafficDay
+	for rows.Next() {
+		var r V2HostTrafficDay
+		var ts string
+		if err := rows.Scan(&r.Day, &r.RXBytes, &r.TXBytes, &ts); err != nil {
+			return nil, err
+		}
+		r.UpdatedAt = parseTimeRFC3339(ts)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) PruneV2HostTrafficBefore(ctx context.Context, beforeDay string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM v2_host_traffic_daily WHERE day < ?`, beforeDay)
 	return err
 }

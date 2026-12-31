@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { Gauge, Layers, PlusCircle, RefreshCw, ShieldCheck, X } from 'lucide-vue-next'
+import { useRouter } from 'vue-router'
+import { Activity, Gauge, Layers, PlusCircle, RefreshCw, ShieldCheck, SlidersHorizontal, X } from 'lucide-vue-next'
 import CyberShell from '../components/CyberShell.vue'
 import ExitSlotCard from '../components/ExitSlotCard.vue'
 import CandidateTable from '../components/CandidateTable.vue'
@@ -15,6 +16,8 @@ import { enrichSpeedtestWithClientLink, formatSmartSpeedToast } from '../utils/s
 import {
   countryLabel,
   countryNameOnly,
+  formatDecimalGB,
+  formatKBps,
   formatMbps,
   formatMs,
   slotDisplayLabel,
@@ -35,7 +38,9 @@ const {
   isSpeedtestVisible,
 } = useGateway()
 
+const vueRouter = useRouter()
 const switchingStandby = ref(false)
+const trafficTab = ref<'day1' | 'day7' | 'cycle'>('day7')
 const batchTesting = ref(false)
 const modalBusy = ref(false)
 const swapBusy = ref(false)
@@ -74,10 +79,55 @@ onMounted(() => {
 })
 
 const slots = computed(() => state.overview?.router?.slots ?? [])
+const slotGridClass = computed(() => {
+  const n = slots.value.length
+  if (n <= 2) return 'grid auto-rows-fr grid-cols-1 gap-3 md:grid-cols-2'
+  if (n === 3) return 'grid auto-rows-fr grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3'
+  return 'grid auto-rows-fr grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4'
+})
+const hostTraffic = computed(() => state.overview?.host_traffic ?? null)
+const selectedTrafficWindow = computed(() => {
+  const ht = hostTraffic.value
+  if (!ht) return null
+  if (trafficTab.value === 'day1') {
+    return {
+      label: '今日 (1天)',
+      rx: ht.day1?.rx_bytes ?? 0,
+      tx: ht.day1?.tx_bytes ?? 0,
+      total: ht.day1?.total_bytes ?? 0,
+      ratio: ht.day1?.ratio ?? 0,
+    }
+  }
+  if (trafficTab.value === 'cycle') {
+    const rx = ht.cycle?.rx_bytes ?? 0
+    const tx = ht.cycle?.tx_bytes ?? 0
+    const ratio = tx > 0 ? Math.round((rx / tx) * 100) / 100 : 0
+    return {
+      label: `本账期 (${ht.cycle?.cycle_start || '当月'} 起)`,
+      rx,
+      tx,
+      total: rx + tx,
+      ratio,
+    }
+  }
+  return {
+    label: `近 ${Math.max(ht.day7?.days_counted || 1, 1)} 天`,
+    rx: ht.day7?.rx_bytes ?? 0,
+    tx: ht.day7?.tx_bytes ?? 0,
+    total: ht.day7?.total_bytes ?? 0,
+    ratio: ht.day7?.ratio ?? 0,
+  }
+})
+const quotaProgressPct = computed(() => {
+  const pct = hostTraffic.value?.cycle?.used_percent ?? 0
+  if (!Number.isFinite(pct) || pct <= 0) return 0
+  return Math.min(100, pct)
+})
 const slotIds = computed(() => slots.value.map((s) => s.slot_id))
 const standbyMode = computed<'shared' | 'dedicated'>(() => state.overview?.router?.standby_mode ?? 'shared')
 const sharedStandbys = computed(() => state.overview?.router?.shared_standbys ?? [])
 const maxSessionAgeMin = computed(() => state.overview?.router?.max_session_age_min ?? 45)
+const maxIdleNoiseKBps = computed(() => state.overview?.router?.max_idle_noise_kbps ?? 35)
 const swapModalSlot = computed(() => slots.value.find((s) => s.slot_id === swapModalSlotId.value) ?? null)
 
 // 方案 C 双翼状态条左翼：出口链路健康度实时摘要
@@ -488,7 +538,7 @@ async function handleCandidateSpeedtest(nodeId: string) {
           </div>
         </div>
 
-        <div class="grid auto-rows-fr grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+        <div :class="slotGridClass">
           <ExitSlotCard
             v-for="slot in slots"
             :key="slot.slot_id"
@@ -501,6 +551,7 @@ async function handleCandidateSpeedtest(nodeId: string) {
             :show-standby-speedtest="isSpeedtestVisible('standby', slot.slot_id, state.standbySpeedtests[slot.slot_id])"
             :standby-mode="standbyMode"
             :max-session-age-min="maxSessionAgeMin"
+            :max-idle-noise-k-bps="maxIdleNoiseKBps"
             :country-options="availableCountryCodes"
             @swap="handleSwap"
             @open-replace="(id) => openReplaceModal(id, 'active')"
@@ -518,6 +569,126 @@ async function handleCandidateSpeedtest(nodeId: string) {
             @change-protocol="handleSlotProtocol"
             @change-country="handleSlotCountry"
           />
+        </div>
+      </section>
+
+      <!-- 1.5. VPS 真实网卡流量实测（1天 / 7天 / 本账期）与月配额已用/剩余条 -->
+      <section
+        v-if="hostTraffic && hostTraffic.available && selectedTrafficWindow"
+        class="hud-card flex flex-col gap-2.5 px-4 py-3 xl:flex-row xl:items-center xl:justify-between"
+      >
+        <div class="flex flex-wrap items-center gap-2.5">
+          <div class="flex items-center gap-1.5 text-xs font-semibold text-[#EAF6FF]">
+            <Activity class="h-3.5 w-3.5 text-[#00F0FF]" />
+            <span>VPS 真实流量</span>
+            <span v-if="hostTraffic.iface" class="rounded border border-[#00F0FF]/20 bg-[#040814]/80 px-1.5 py-0.5 font-mono text-[10px] font-normal text-[#8EA9C9]">
+              {{ hostTraffic.iface }}
+            </span>
+          </div>
+
+          <div class="inline-flex h-7 items-center rounded-lg border border-[#00F0FF]/22 bg-[#040814]/85 p-0.5 text-[11px]">
+            <button
+              v-for="tab in [
+                { k: 'day1', l: '今日 (1天)' },
+                { k: 'day7', l: '近 7 天' },
+                { k: 'cycle', l: '本账期' },
+              ]"
+              :key="tab.k"
+              type="button"
+              class="inline-flex h-full cursor-pointer items-center rounded-md px-2 leading-none transition"
+              :class="
+                trafficTab === tab.k
+                  ? 'bg-[#00F0FF]/20 font-semibold text-[#00F0FF]'
+                  : 'text-[#8EA9C9] hover:text-[#EAF6FF]'
+              "
+              @click="trafficTab = tab.k as 'day1' | 'day7' | 'cycle'"
+            >
+              {{ tab.l }}
+            </button>
+          </div>
+
+          <span class="tabular-nums text-[11px] text-[#8EA9C9]">
+            实时 ↓ <strong class="text-[#00F0FF]">{{ formatKBps(hostTraffic.rx_kbps) }}</strong>
+            · ↑ <strong class="text-[#00FF9D]">{{ formatKBps(hostTraffic.tx_kbps) }}</strong>
+          </span>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
+          <div class="flex flex-wrap items-center gap-2.5 text-[11px] text-[#8EA9C9]">
+            <span class="tabular-nums">
+              入站 <strong class="text-[#EAF6FF]">{{ formatDecimalGB(selectedTrafficWindow.rx) }}</strong>
+            </span>
+            <span class="tabular-nums">
+              出站 <strong class="text-[#EAF6FF]">{{ formatDecimalGB(selectedTrafficWindow.tx) }}</strong>
+            </span>
+            <span class="tabular-nums">
+              双向 <strong class="text-[#00F0FF]">{{ formatDecimalGB(selectedTrafficWindow.total) }}</strong>
+            </span>
+            <span
+              class="tabular-nums inline-flex h-5 items-center rounded border px-1.5 text-[10px] font-semibold"
+              :class="
+                selectedTrafficWindow.ratio <= 0
+                  ? 'border-[#00F0FF]/20 bg-[#040814]/80 text-[#8EA9C9]'
+                  : selectedTrafficWindow.ratio <= 1.35
+                    ? 'border-[#00FF9D]/35 bg-[#00FF9D]/12 text-[#00FF9D]'
+                    : selectedTrafficWindow.ratio <= 1.8
+                      ? 'border-[#FFB84D]/35 bg-[#FFB84D]/12 text-[#FFB84D]'
+                      : 'border-[#FF4D7D]/45 bg-[#FF4D7D]/14 text-[#FF85A5]'
+              "
+              title="正常中转代理的入站与出站比例应接近 1.0:1～1.2:1"
+            >
+              入出比 {{ selectedTrafficWindow.ratio > 0 ? `${selectedTrafficWindow.ratio.toFixed(2)}:1` : '—' }}
+            </span>
+          </div>
+
+          <!-- 月流量配额已用与剩余 -->
+          <div class="flex min-w-[260px] flex-1 items-center gap-2.5 rounded-lg border border-[#00F0FF]/16 bg-[#040814]/70 px-3 py-1.5 xl:flex-initial">
+            <div class="flex min-w-0 flex-1 flex-col gap-1">
+              <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span class="tabular-nums text-[#EAF6FF]">
+                  已用 <strong class="text-[#00F0FF]">{{ formatDecimalGB(hostTraffic.cycle.used_bytes) }}</strong>
+                  <template v-if="hostTraffic.cycle.quota_gb > 0">
+                    <span class="mx-1 text-[#5B7699]">/</span>
+                    剩余
+                    <strong :class="quotaProgressPct >= 85 ? 'text-[#FF85A5]' : 'text-[#00FF9D]'">
+                      {{ formatDecimalGB(hostTraffic.cycle.remaining_bytes) }}
+                    </strong>
+                    <span class="ml-1 text-[10px] text-[#5B7699]">
+                      ({{ hostTraffic.cycle.quota_gb }} GB · {{ hostTraffic.cycle.billing_mode === 'outbound' ? '单向出站' : '双向' }})
+                    </span>
+                  </template>
+                  <template v-else>
+                    <span class="ml-1 text-[10px] text-[#5B7699]">
+                      (不限配额 · {{ hostTraffic.cycle.billing_mode === 'outbound' ? '单向出站' : '双向' }})
+                    </span>
+                  </template>
+                </span>
+                <span
+                  v-if="hostTraffic.cycle.est_monthly_bytes > 0"
+                  class="tabular-nums text-[10px] text-[#8EA9C9]"
+                  title="按近 7 天实际日均速率折算 30 天预计消耗"
+                >
+                  月预估 ~{{ formatDecimalGB(hostTraffic.cycle.est_monthly_bytes) }}
+                </span>
+              </div>
+              <div v-if="hostTraffic.cycle.quota_gb > 0" class="h-1.5 w-full overflow-hidden rounded-full bg-[#132342]">
+                <div
+                  class="h-full rounded-full transition-all duration-500"
+                  :class="quotaProgressPct >= 85 ? 'bg-[#FF4D7D]' : quotaProgressPct >= 65 ? 'bg-[#FFB84D]' : 'bg-gradient-to-r from-[#00F0FF] to-[#00FF9D]'"
+                  :style="{ width: `${quotaProgressPct}%` }"
+                />
+              </div>
+            </div>
+            <button
+              type="button"
+              title="前往系统设置调整月流量配额、计费口径与空载降噪阈值"
+              class="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-[#00F0FF]/25 bg-[#071124] px-2 text-[10px] text-[#8EA9C9] transition hover:border-[#00F0FF]/60 hover:text-[#00F0FF]"
+              @click="vueRouter.push({ path: '/settings', query: { section: 'quota' } })"
+            >
+              <SlidersHorizontal class="h-2.5 w-2.5" />
+              <span>配额</span>
+            </button>
+          </div>
         </div>
       </section>
 
@@ -650,6 +821,28 @@ async function handleCandidateSpeedtest(nodeId: string) {
                   </span>
                   <span class="tabular-nums truncate text-[11px] text-[#8EA9C9]">{{ st.exit_ip || st.ip }}</span>
                   <span class="tabular-nums shrink-0 text-[11px] text-[#00FF9D]">{{ formatMs(st.ttfb_ms) }}</span>
+                  <span
+                    v-if="st.official_sessions && st.official_sessions > 0"
+                    :title="`VPN Gate 官方当前在线人数：${st.official_sessions} 人（约每 5 分钟同步）`"
+                    class="tabular-nums shrink-0 text-[10px]"
+                    :class="st.official_sessions >= 100 ? 'text-[#FF85A5]' : 'text-[#8EA9C9]'"
+                  >
+                    {{ st.official_sessions }}人
+                  </span>
+                  <span
+                    v-if="typeof st.noise_kbps === 'number'"
+                    :title="`热备空载背景噪声 ${formatKBps(st.noise_kbps)}`"
+                    class="tabular-nums shrink-0 rounded border px-1 py-0.5 text-[10px] leading-none"
+                    :class="
+                      st.noise_kbps >= maxIdleNoiseKBps
+                        ? 'border-[#FF4D7D]/40 bg-[#FF4D7D]/12 text-[#FF85A5]'
+                        : st.noise_kbps >= Math.max(10, Math.round(maxIdleNoiseKBps * 0.45))
+                          ? 'border-[#FFB84D]/35 bg-[#FFB84D]/12 text-[#FFB84D]'
+                          : 'border-[#00FF9D]/30 bg-[#00FF9D]/10 text-[#00FF9D]'
+                    "
+                  >
+                    {{ formatKBps(st.noise_kbps) }}
+                  </span>
                 </div>
 
                 <div class="flex shrink-0 items-center gap-1">

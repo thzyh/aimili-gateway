@@ -137,14 +137,16 @@ func main() {
 	}
 
 	slotRouter := router.NewSlotRouter(provider, router.Options{
-		DefaultSlotCount:  routerCfg.SlotCount,
-		StandbyMode:       router.StandbyMode(routerCfg.StandbyMode),
-		SharedStandbySize: routerCfg.SharedStandbySize,
-		MaxSessionAge:     time.Duration(routerCfg.MaxSessionAgeMin) * time.Minute,
-		HealthyInterval:   time.Duration(routerCfg.HealthyIntervalSec) * time.Second,
-		DegradedInterval:  time.Duration(routerCfg.DegradedIntervalSec) * time.Second,
-		FailThreshold:     routerCfg.FailThreshold,
-		Limiter:           limiter,
+		DefaultSlotCount:        routerCfg.SlotCount,
+		StandbyMode:             router.StandbyMode(routerCfg.StandbyMode),
+		SharedStandbySize:       routerCfg.SharedStandbySize,
+		MaxSessionAge:           time.Duration(routerCfg.MaxSessionAgeMin) * time.Minute,
+		HealthyInterval:         time.Duration(routerCfg.HealthyIntervalSec) * time.Second,
+		DegradedInterval:        time.Duration(routerCfg.DegradedIntervalSec) * time.Second,
+		FailThreshold:           routerCfg.FailThreshold,
+		IdleNoiseCheckDuration:  2 * time.Second,
+		MaxIdleNoiseBytesPerSec: int64(routerCfg.MaxIdleNoiseKBps) * 1024,
+		Limiter:                 limiter,
 		MemoryGuard:       memGuard,
 		Supplier:          poolMgr,
 		OnNodeFailed: func(nodeID, reason string) {
@@ -250,8 +252,10 @@ func main() {
 		}
 
 		replenishTicker := time.NewTicker(60 * time.Second)
+		sessionsTicker := time.NewTicker(5 * time.Minute)
 		refreshTicker := time.NewTicker(20 * time.Minute)
 		defer replenishTicker.Stop()
+		defer sessionsTicker.Stop()
 		defer refreshTicker.Stop()
 
 		lastAutoReplenish := make(map[string]time.Time)
@@ -282,6 +286,10 @@ func main() {
 						}
 					}
 				}
+			case <-sessionsTicker.C:
+				if memGuard.AllowLowPriority() == nil {
+					_, _ = poolMgr.RefreshSessionsOnly(ctx)
+				}
 			case <-refreshTicker.C:
 				now := time.Now().UTC()
 				_, _, _ = st.PruneExpiredV2Caches(ctx, now.Add(-24*time.Hour), now)
@@ -310,6 +318,19 @@ func main() {
 		SecureCook:  true,
 		StartedAt:   time.Now().UTC(),
 	})
+
+	go func() {
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				apiSrv.SampleHostTraffic(ctx)
+			}
+		}
+	}()
 
 	httpsSrv := &http.Server{
 		Addr:              *httpsAddr,
@@ -360,6 +381,7 @@ func main() {
 	log.Printf("[SHUTDOWN] draining Aimili Gateway v2...")
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	apiSrv.SampleHostTraffic(shutCtx)
 	_ = httpsSrv.Shutdown(shutCtx)
 	if httpSrv != nil {
 		_ = httpSrv.Shutdown(shutCtx)

@@ -37,6 +37,11 @@ type liveTunnel struct {
 	ttfb             time.Duration
 	lastCheckedAt    time.Time
 	nextAgingRetryAt time.Time
+	lastWireRX       int64
+	lastAppRX        int64
+	lastNoiseAt      time.Time
+	lastNoiseKBps    float64
+	consecNoiseHits  int
 
 	activeConns atomic.Int64
 	draining    atomic.Bool
@@ -84,6 +89,20 @@ func (lt *liveTunnel) getExitIP() string {
 	ip := lt.exitIP
 	lt.metaMu.RUnlock()
 	return ip
+}
+
+func (lt *liveTunnel) resetNoiseBaseline(appRX int64, now time.Time) {
+	ws, ok := lt.session.(tunnel.WireStatsProvider)
+	if !ok {
+		return
+	}
+	wireRX, _ := ws.WireStats()
+	lt.metaMu.Lock()
+	lt.lastWireRX = wireRX
+	lt.lastAppRX = appRX
+	lt.lastNoiseAt = now
+	lt.consecNoiseHits = 0
+	lt.metaMu.Unlock()
 }
 
 func newLiveTunnel(gen uint64, node tunnel.CandidateNode, sess tunnel.Session, probe tunnel.ProbeResult, now time.Time) *liveTunnel {
@@ -148,7 +167,12 @@ func (lt *liveTunnel) snapshot(now time.Time) TunnelSnapshot {
 	exitIP := lt.exitIP
 	ttfb := lt.ttfb
 	lastChecked := lt.lastCheckedAt
+	noiseKBps := lt.lastNoiseKBps
 	lt.metaMu.RUnlock()
+	var wireRX, wireTX int64
+	if ws, ok := lt.session.(tunnel.WireStatsProvider); ok {
+		wireRX, wireTX = ws.WireStats()
+	}
 	return TunnelSnapshot{
 		Generation:    lt.generation,
 		NodeID:        lt.node.ID,
@@ -162,6 +186,9 @@ func (lt *liveTunnel) snapshot(now time.Time) TunnelSnapshot {
 		ExitIP:        exitIP,
 		TTFBMs:        ttfb.Milliseconds(),
 		ActiveConns:   lt.activeConns.Load(),
+		WireRXBytes:   wireRX,
+		WireTXBytes:   wireTX,
+		NoiseKBps:     float64(int64(noiseKBps*10+0.5)) / 10.0,
 		EstablishedAt: lt.establishedAt,
 		LastCheckedAt: lastChecked,
 		AgeSeconds:    age,
@@ -225,6 +252,8 @@ type SlotRouter struct {
 	provider tunnel.Provider
 	opts     Options
 
+	maintainMu sync.Mutex
+
 	mu                sync.RWMutex
 	standbyMode       StandbyMode
 	sharedStandbySize int
@@ -262,6 +291,9 @@ func NewSlotRouter(provider tunnel.Provider, opts Options) *SlotRouter {
 	}
 	if opts.FailThreshold <= 0 {
 		opts.FailThreshold = 3
+	}
+	if opts.MaxIdleNoiseBytesPerSec <= 0 {
+		opts.MaxIdleNoiseBytesPerSec = 35 * 1024 // 35 KiB/s (~2.9 GiB/day)
 	}
 	if opts.NowFunc == nil {
 		opts.NowFunc = func() time.Time { return time.Now().UTC() }
@@ -372,6 +404,14 @@ func (c *trackedPacketConn) Close() error {
 
 // dialAndVerify dials a candidate and runs a fail-closed live exit probe before returning a liveTunnel.
 func (r *SlotRouter) dialAndVerify(ctx context.Context, node tunnel.CandidateNode) (*liveTunnel, error) {
+	return r.dialAndVerifyWithNoise(ctx, node, false)
+}
+
+type openVPNFallbackDialer interface {
+	DialOpenVPNOnly(ctx context.Context, node tunnel.CandidateNode) (tunnel.Session, error)
+}
+
+func (r *SlotRouter) dialAndVerifyWithNoise(ctx context.Context, node tunnel.CandidateNode, enforceNoise bool) (*liveTunnel, error) {
 	if r.provider == nil {
 		return nil, errors.New("tunnel provider is nil")
 	}
@@ -390,11 +430,147 @@ func (r *SlotRouter) dialAndVerify(ctx context.Context, node tunnel.CandidateNod
 		}
 		return nil, fmt.Errorf("verify exit: %w", err)
 	}
+	initialNoiseKB, err := r.checkAdmissionNoise(ctx, sess, enforceNoise)
+	if err != nil {
+		_ = sess.Close()
+		// Before rejecting a noisy SoftEther L2 hub, attempt same-node OpenVPN L3 (dev tun)
+		// which isolates broadcasts and can preserve a great residential IP at ~0 kB/s idle.
+		var rescued bool
+		if sess.Info().Protocol == tunnel.ProtocolSoftEther && strings.TrimSpace(node.OVPNConfig) != "" && ctx.Err() == nil {
+			if fb, ok := r.provider.(openVPNFallbackDialer); ok {
+				if ovpnSess, oerr := fb.DialOpenVPNOnly(ctx, node); oerr == nil {
+					if ovpnProbe, perr := r.provider.VerifyExit(ctx, ovpnSess); perr == nil {
+						log.Printf("[ROUTER] node=%s SoftEther L2 noisy (%.1f kB/s); switched to same-node OpenVPN L3", node.IP, initialNoiseKB)
+						sess = ovpnSess
+						probe = ovpnProbe
+						initialNoiseKB = 0
+						rescued = true
+					} else {
+						_ = ovpnSess.Close()
+					}
+				}
+			}
+		}
+		if !rescued {
+			if r.opts.OnNodeFailed != nil && node.ID != "" {
+				r.opts.OnNodeFailed(node.ID, err.Error())
+			}
+			return nil, err
+		}
+	}
 	if r.opts.OnNodeSucceeded != nil && node.ID != "" {
 		r.opts.OnNodeSucceeded(node.ID, probe.ExitIP, probe.TTFB)
 	}
 	gen := r.genSeq.Add(1)
-	return newLiveTunnel(gen, node, sess, probe, r.now()), nil
+	now := r.now()
+	lt := newLiveTunnel(gen, node, sess, probe, now)
+	lt.resetNoiseBaseline(0, now)
+	if initialNoiseKB > 0 {
+		lt.metaMu.Lock()
+		lt.lastNoiseKBps = initialNoiseKB
+		lt.metaMu.Unlock()
+	}
+	return lt, nil
+}
+
+// checkAdmissionNoise samples idle wire RX right after VerifyExit to reject SoftEther L2
+// broadcast-storm nodes before they ever occupy an active slot or shared standby.
+// Favorites are no longer exempted so pinned nodes cannot silently burn bandwidth.
+func (r *SlotRouter) checkAdmissionNoise(ctx context.Context, sess tunnel.Session, enforce bool) (float64, error) {
+	r.mu.RLock()
+	dur := r.opts.IdleNoiseCheckDuration
+	maxBps := r.opts.MaxIdleNoiseBytesPerSec
+	r.mu.RUnlock()
+	if !enforce || dur <= 0 || maxBps <= 0 {
+		return 0, nil
+	}
+	ws, ok := sess.(tunnel.WireStatsProvider)
+	if !ok {
+		return 0, nil
+	}
+	rx1, _ := ws.WireStats()
+	timer := time.NewTimer(dur)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return 0, nil
+	case <-timer.C:
+	}
+	rx2, _ := ws.WireStats()
+	delta := rx2 - rx1
+	if delta <= 0 {
+		return 0, nil
+	}
+	rate := float64(delta) / dur.Seconds()
+	rateKB := rate / 1024.0
+	if rate > float64(maxBps) {
+		return rateKB, fmt.Errorf("high background broadcast noise (%.1f kB/s)", rateKB)
+	}
+	return rateKB, nil
+}
+
+// checkRuntimeBackgroundNoise compares raw upstream wire RX against proxied application RX
+// over the elapsed health-check interval to detect persistent L2 broadcast flooding.
+func (r *SlotRouter) checkRuntimeBackgroundNoise(lt *liveTunnel, appRX int64, now time.Time) (bool, float64) {
+	r.mu.RLock()
+	maxBps := r.opts.MaxIdleNoiseBytesPerSec
+	r.mu.RUnlock()
+	if lt == nil || maxBps <= 0 {
+		return false, 0
+	}
+	ws, ok := lt.session.(tunnel.WireStatsProvider)
+	if !ok {
+		return false, 0
+	}
+	wireRX, _ := ws.WireStats()
+
+	lt.metaMu.Lock()
+	defer lt.metaMu.Unlock()
+
+	if lt.lastNoiseAt.IsZero() {
+		lt.lastWireRX = wireRX
+		lt.lastAppRX = appRX
+		lt.lastNoiseAt = now
+		return false, 0
+	}
+	dt := now.Sub(lt.lastNoiseAt)
+	if dt < 25*time.Second {
+		return false, lt.lastNoiseKBps
+	}
+	deltaWire := wireRX - lt.lastWireRX
+	deltaApp := appRX - lt.lastAppRX
+	if deltaApp < 0 {
+		deltaApp = 0
+	}
+	lt.lastWireRX = wireRX
+	lt.lastAppRX = appRX
+	lt.lastNoiseAt = now
+
+	// Allow 20% VPN/TLS framing overhead + 4 KiB keepalive margin before counting background noise.
+	excess := deltaWire - int64(float64(deltaApp)*1.20) - 4096
+	if excess <= 0 {
+		lt.consecNoiseHits = 0
+		lt.lastNoiseKBps = 0
+		return false, 0
+	}
+	rate := float64(excess) / dt.Seconds()
+	rateKB := rate / 1024.0
+	lt.lastNoiseKBps = rateKB
+	limit := float64(maxBps)
+	// Protect actively-used primary exits from unnecessary IP churn on moderate broadcast noise:
+	// double the eviction threshold when live user connections or real payload traffic are flowing.
+	if lt.activeConns.Load() > 0 || deltaApp >= 16*1024 {
+		limit *= 2
+	}
+	if rate > limit {
+		lt.consecNoiseHits++
+		if rate >= limit*2.5 || lt.consecNoiseHits >= 2 {
+			return true, rateKB
+		}
+		return false, rateKB
+	}
+	lt.consecNoiseHits = 0
+	return false, rateKB
 }
 
 // retireTunnel marks a retired tunnel as draining and closes its session once all in-flight
@@ -437,13 +613,15 @@ func (r *SlotRouter) replaceSlotWithReason(ctx context.Context, slotID string, c
 		return TunnelSnapshot{}, fmt.Errorf("%w: %s", ErrSlotNotFound, slotID)
 	}
 
-	newLT, err := r.dialAndVerify(ctx, candidate)
+	enforceNoise := reason != "replace"
+	newLT, err := r.dialAndVerifyWithNoise(ctx, candidate, enforceNoise)
 	if err != nil {
 		return TunnelSnapshot{}, err
 	}
 
 	slot.mu.Lock()
 	oldLT := slot.active.Swap(newLT)
+	newLT.resetNoiseBaseline(slot.rxBytes.Load(), r.now())
 	slot.lastNodeID = newLT.node.ID
 	slot.health = HealthHealthy
 	slot.consecFailures = 0
@@ -484,6 +662,10 @@ func (r *SlotRouter) notifySlotBound(slotID string, oldLT, newLT *liveTunnel, re
 
 // SetDedicatedStandby dials and assigns a 1:1 dedicated standby tunnel to a slot (Make-Before-Break).
 func (r *SlotRouter) SetDedicatedStandby(ctx context.Context, slotID string, candidate tunnel.CandidateNode) (TunnelSnapshot, error) {
+	return r.setDedicatedStandbyWithNoise(ctx, slotID, candidate, false)
+}
+
+func (r *SlotRouter) setDedicatedStandbyWithNoise(ctx context.Context, slotID string, candidate tunnel.CandidateNode, enforceNoise bool) (TunnelSnapshot, error) {
 	r.mu.RLock()
 	slot, ok := r.slots[slotID]
 	r.mu.RUnlock()
@@ -491,7 +673,7 @@ func (r *SlotRouter) SetDedicatedStandby(ctx context.Context, slotID string, can
 		return TunnelSnapshot{}, fmt.Errorf("%w: %s", ErrSlotNotFound, slotID)
 	}
 
-	newLT, err := r.dialAndVerify(ctx, candidate)
+	newLT, err := r.dialAndVerifyWithNoise(ctx, candidate, enforceNoise)
 	if err != nil {
 		return TunnelSnapshot{}, err
 	}
@@ -506,13 +688,29 @@ func (r *SlotRouter) SetDedicatedStandby(ctx context.Context, slotID string, can
 
 // AddSharedStandby dials and appends a pre-warmed standby tunnel to the shared standby pool.
 func (r *SlotRouter) AddSharedStandby(ctx context.Context, candidate tunnel.CandidateNode) (TunnelSnapshot, error) {
-	newLT, err := r.dialAndVerify(ctx, candidate)
+	newLT, err := r.dialAndVerifyWithNoise(ctx, candidate, true)
 	if err != nil {
 		return TunnelSnapshot{}, err
 	}
+	var toRetire *liveTunnel
 	r.mu.Lock()
+	// Avoid duplicating a node already present in the shared standby pool.
+	for _, existing := range r.sharedStandbys {
+		if existing != nil && existing.node.ID == newLT.node.ID {
+			r.mu.Unlock()
+			r.retireTunnel(newLT)
+			return existing.snapshot(r.now()), nil
+		}
+	}
 	r.sharedStandbys = append(r.sharedStandbys, newLT)
+	if r.sharedStandbySize > 0 && len(r.sharedStandbys) > r.sharedStandbySize {
+		toRetire = r.sharedStandbys[0]
+		r.sharedStandbys = r.sharedStandbys[1:]
+	}
 	r.mu.Unlock()
+	if toRetire != nil {
+		r.retireTunnel(toRetire)
+	}
 	return newLT.snapshot(r.now()), nil
 }
 
@@ -544,8 +742,10 @@ func (r *SlotRouter) SwapWithStandbyNode(slotID, targetStandbyNodeID string) (Tu
 	if targetID == "" {
 		if st := slot.standby.Load(); st != nil {
 			oldActive := slot.active.Swap(st)
+			st.resetNoiseBaseline(slot.rxBytes.Load(), r.now())
 			slot.lastNodeID = st.node.ID
 			if mode == StandbyModeDedicated && oldActive != nil && slot.health == HealthHealthy {
+				oldActive.resetNoiseBaseline(0, r.now())
 				slot.standby.Store(oldActive)
 			} else {
 				slot.standby.Store(nil)
@@ -573,6 +773,7 @@ func (r *SlotRouter) SwapWithStandbyNode(slotID, targetStandbyNodeID string) (Tu
 
 	wasHealthy := slot.health == HealthHealthy
 	oldActive := slot.active.Swap(promoted)
+	promoted.resetNoiseBaseline(slot.rxBytes.Load(), r.now())
 	slot.lastNodeID = promoted.node.ID
 	slot.health = HealthHealthy
 	slot.consecFailures = 0
@@ -581,6 +782,7 @@ func (r *SlotRouter) SwapWithStandbyNode(slotID, targetStandbyNodeID string) (Tu
 
 	// True swap: return healthy previous active tunnel into the shared standby pool if space allows.
 	if oldActive != nil && mode == StandbyModeShared && wasHealthy && r.now().Sub(oldActive.establishedAt) < r.opts.MaxSessionAge {
+		oldActive.resetNoiseBaseline(0, r.now())
 		r.mu.Lock()
 		returned := false
 		if len(r.sharedStandbys) < sharedCap {
@@ -653,8 +855,10 @@ func (r *SlotRouter) promoteStrictCountryStandby(slotID, desiredCountry string) 
 	if st := slot.standby.Load(); st != nil {
 		if desiredCountry == "" || strings.EqualFold(st.node.Country, desiredCountry) {
 			oldActive := slot.active.Swap(st)
+			st.resetNoiseBaseline(slot.rxBytes.Load(), r.now())
 			slot.lastNodeID = st.node.ID
 			if mode == StandbyModeDedicated && oldActive != nil && slot.health == HealthHealthy {
+				oldActive.resetNoiseBaseline(0, r.now())
 				slot.standby.Store(oldActive)
 			} else {
 				slot.standby.Store(nil)
@@ -674,6 +878,7 @@ func (r *SlotRouter) promoteStrictCountryStandby(slotID, desiredCountry string) 
 		return TunnelSnapshot{}, ErrNoStandbyAvailable
 	}
 	oldActive := slot.active.Swap(promoted)
+	promoted.resetNoiseBaseline(slot.rxBytes.Load(), r.now())
 	slot.lastNodeID = promoted.node.ID
 	slot.health = HealthHealthy
 	slot.consecFailures = 0
@@ -900,6 +1105,9 @@ func (r *SlotRouter) usedAndReservedNodeIDs(exceptSlotID string) map[string]bool
 // 3) Gentle Make-Before-Break anti-aging refresh once a tunnel reaches MaxSessionAge;
 // 4) Standby replenishment (respecting MemoryGuard).
 func (r *SlotRouter) MaintainOnce(ctx context.Context) {
+	r.maintainMu.Lock()
+	defer r.maintainMu.Unlock()
+
 	now := r.now()
 	r.mu.RLock()
 	order := append([]string(nil), r.slotOrder...)
@@ -958,7 +1166,7 @@ func (r *SlotRouter) restorePersistedSlotIfEmpty(ctx context.Context, slotID str
 	if desired != "" && !strings.EqualFold(cand.Country, desired) {
 		return
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	dialCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	_, err := r.replaceSlotWithReason(dialCtx, slotID, cand, "restore_persisted")
 	cancel()
 	if err != nil {
@@ -1060,9 +1268,11 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 
 	probe, err := r.provider.VerifyExit(ctx, active.session)
 	if err == nil {
-		curTraffic := slot.txBytes.Load() + slot.rxBytes.Load()
+		curAppRX := slot.rxBytes.Load()
+		curTraffic := slot.txBytes.Load() + curAppRX
 		active.updateProbe(probe.ExitIP, probe.TTFB, probe.CheckedAt)
 		slot.mu.Lock()
+		desired := slot.desiredCountry
 		if slot.active.Load() == active {
 			slot.health = HealthHealthy
 			slot.consecFailures = 0
@@ -1071,6 +1281,24 @@ func (r *SlotRouter) maintainSlot(ctx context.Context, slotID string, now time.T
 			slot.lastTrafficBytes = curTraffic
 		}
 		slot.mu.Unlock()
+		if noisy, rateKB := r.checkRuntimeBackgroundNoise(active, curAppRX, now); noisy {
+			log.Printf("[ROUTER] %s high background broadcast noise (%.1f kB/s) on ip=%s; rotating to clean node", slotID, rateKB, active.node.IP)
+			if r.opts.OnNodeFailed != nil && active.node.ID != "" {
+				r.opts.OnNodeFailed(active.node.ID, fmt.Sprintf("high_broadcast_noise: %.1f kB/s", rateKB))
+			}
+			if _, serr := r.promoteStrictCountryStandby(slotID, desired); serr == nil {
+				return
+			}
+			if r.opts.Supplier != nil {
+				if cand, perr := r.opts.Supplier.PickCandidate(ctx, desired, r.usedAndReservedNodeIDs(slotID)); perr == nil {
+					if _, rerr := r.replaceSlotWithReason(ctx, slotID, cand, "noise_evict"); rerr == nil {
+						return
+					}
+				}
+			}
+			_, _ = r.SwapWithStandby(slotID)
+			return
+		}
 		if r.opts.OnNodeSucceeded != nil && active.node.ID != "" {
 			r.opts.OnNodeSucceeded(active.node.ID, probe.ExitIP, probe.TTFB)
 		}
@@ -1184,6 +1412,14 @@ func (r *SlotRouter) maintainSharedStandbys(ctx context.Context, target int, now
 				continue
 			}
 			st.updateProbe(probe.ExitIP, probe.TTFB, now)
+			if noisy, rateKB := r.checkRuntimeBackgroundNoise(st, 0, now); noisy {
+				log.Printf("[ROUTER] shared standby high background broadcast noise (%.1f kB/s) on ip=%s; evicting", rateKB, st.node.IP)
+				expired = append(expired, st)
+				if r.opts.OnNodeFailed != nil && st.node.ID != "" {
+					r.opts.OnNodeFailed(st.node.ID, fmt.Sprintf("high_broadcast_noise: %.1f kB/s", rateKB))
+				}
+				continue
+			}
 		}
 	}
 	if len(expired) > 0 {
@@ -1212,7 +1448,9 @@ func (r *SlotRouter) maintainSharedStandbys(ctx context.Context, target int, now
 		return
 	}
 	desiredList := r.DesiredCountries()
-	for {
+	attempts := 0
+	maxAttempts := target + 3
+	for attempts < maxAttempts {
 		if ctx.Err() != nil {
 			return
 		}
@@ -1226,6 +1464,7 @@ func (r *SlotRouter) maintainSharedStandbys(ctx context.Context, target int, now
 		if curLen >= target {
 			return
 		}
+		attempts++
 		// Prefer pre-warming a country that at least one active slot is locked to (e.g. JP).
 		wantCountry := ""
 		for _, cc := range desiredList {
@@ -1239,7 +1478,7 @@ func (r *SlotRouter) maintainSharedStandbys(ctx context.Context, target int, now
 			return
 		}
 		if _, err := r.AddSharedStandby(ctx, cand); err != nil {
-			return
+			continue
 		}
 	}
 }
@@ -1263,7 +1502,7 @@ func (r *SlotRouter) refillDedicatedStandbys(ctx context.Context, order []string
 		st := slot.standby.Load()
 		if st != nil && now.Sub(st.establishedAt) >= maxAge {
 			// Refresh aged standby Make-Before-Break.
-			if _, err := r.SetDedicatedStandby(ctx, id, st.node); err == nil {
+			if _, err := r.setDedicatedStandbyWithNoise(ctx, id, st.node, true); err == nil {
 				continue
 			}
 		}
@@ -1275,16 +1514,29 @@ func (r *SlotRouter) refillDedicatedStandbys(ctx context.Context, order []string
 				cancel()
 				if perr == nil {
 					st.updateProbe(probe.ExitIP, probe.TTFB, now)
-					continue
-				}
-				// Retire dead dedicated standby and refill cleanly below.
-				deadID := st.node.ID
-				if slot.standby.CompareAndSwap(st, nil) {
-					r.retireTunnel(st)
-					st = nil
-				}
-				if r.opts.OnNodeFailed != nil && deadID != "" {
-					r.opts.OnNodeFailed(deadID, "standby_healthcheck: "+perr.Error())
+					if noisy, rateKB := r.checkRuntimeBackgroundNoise(st, 0, now); noisy {
+						log.Printf("[ROUTER] %s dedicated standby high background noise (%.1f kB/s) on ip=%s; evicting", id, rateKB, st.node.IP)
+						noisyID := st.node.ID
+						if slot.standby.CompareAndSwap(st, nil) {
+							r.retireTunnel(st)
+							st = nil
+						}
+						if r.opts.OnNodeFailed != nil && noisyID != "" {
+							r.opts.OnNodeFailed(noisyID, fmt.Sprintf("high_broadcast_noise: %.1f kB/s", rateKB))
+						}
+					} else {
+						continue
+					}
+				} else {
+					// Retire dead dedicated standby and refill cleanly below.
+					deadID := st.node.ID
+					if slot.standby.CompareAndSwap(st, nil) {
+						r.retireTunnel(st)
+						st = nil
+					}
+					if r.opts.OnNodeFailed != nil && deadID != "" {
+						r.opts.OnNodeFailed(deadID, "standby_healthcheck: "+perr.Error())
+					}
 				}
 			}
 		}
@@ -1298,7 +1550,7 @@ func (r *SlotRouter) refillDedicatedStandbys(ctx context.Context, order []string
 		if err != nil {
 			continue
 		}
-		_, _ = r.SetDedicatedStandby(ctx, id, cand)
+		_, _ = r.setDedicatedStandbyWithNoise(ctx, id, cand, true)
 	}
 }
 
@@ -1308,11 +1560,16 @@ func (r *SlotRouter) Snapshot() RouterSnapshot {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
+	noiseKB := int(r.opts.MaxIdleNoiseBytesPerSec / 1024)
+	if noiseKB <= 0 {
+		noiseKB = 35
+	}
 	snap := RouterSnapshot{
 		StandbyMode:       r.standbyMode,
 		SharedStandbySize: r.sharedStandbySize,
 		ActiveSlotCount:   len(r.slotOrder),
 		MaxSessionAgeMin:  int(r.opts.MaxSessionAge.Minutes()),
+		MaxIdleNoiseKBps:  noiseKB,
 		Slots:             make([]SlotSnapshot, 0, len(r.slotOrder)),
 		SharedStandbys:    make([]TunnelSnapshot, 0, len(r.sharedStandbys)),
 		DrainingCount:     r.drainingCount.Load(),
@@ -1422,6 +1679,7 @@ func (r *SlotRouter) SpeedtestSlot(ctx context.Context, slotID string) (tunnel.S
 		return tunnel.SpeedtestResult{}, fmt.Errorf("%w: %s", ErrSlotUnavailable, slotID)
 	}
 	res, err := r.provider.Speedtest(ctx, active.session, 2500000)
+	active.resetNoiseBaseline(slot.rxBytes.Load(), r.now())
 	if err != nil {
 		return tunnel.SpeedtestResult{}, err
 	}
@@ -1452,6 +1710,7 @@ func (r *SlotRouter) SpeedtestSharedStandby(ctx context.Context, nodeID string) 
 		return tunnel.SpeedtestResult{}, ErrNoStandbyAvailable
 	}
 	res, err := r.provider.Speedtest(ctx, target.session, 1500000)
+	target.resetNoiseBaseline(0, r.now())
 	if err != nil {
 		return tunnel.SpeedtestResult{}, err
 	}
@@ -1535,6 +1794,7 @@ func (r *SlotRouter) SpeedtestDedicatedStandby(ctx context.Context, slotID strin
 		return tunnel.SpeedtestResult{}, ErrNoStandbyAvailable
 	}
 	res, err := r.provider.Speedtest(ctx, st.session, 1500000)
+	st.resetNoiseBaseline(0, r.now())
 	if err != nil {
 		return tunnel.SpeedtestResult{}, err
 	}
@@ -1578,6 +1838,9 @@ func (r *SlotRouter) UpdateRecoveryPolicy(p RecoveryPolicy) {
 	if p.FailThreshold >= 1 && p.FailThreshold <= 10 {
 		r.opts.FailThreshold = p.FailThreshold
 	}
+	if p.MaxIdleNoiseKBps >= 5 && p.MaxIdleNoiseKBps <= 80 {
+		r.opts.MaxIdleNoiseBytesPerSec = int64(p.MaxIdleNoiseKBps) * 1024
+	}
 	r.mu.Unlock()
 }
 
@@ -1585,10 +1848,15 @@ func (r *SlotRouter) UpdateRecoveryPolicy(p RecoveryPolicy) {
 func (r *SlotRouter) RecoveryPolicy() RecoveryPolicy {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	noiseKB := int(r.opts.MaxIdleNoiseBytesPerSec / 1024)
+	if noiseKB <= 0 {
+		noiseKB = 35
+	}
 	return RecoveryPolicy{
 		MaxSessionAgeMin:    int(r.opts.MaxSessionAge.Minutes()),
 		HealthyIntervalSec:  int(r.opts.HealthyInterval.Seconds()),
 		DegradedIntervalSec: int(r.opts.DegradedInterval.Seconds()),
 		FailThreshold:       r.opts.FailThreshold,
+		MaxIdleNoiseKBps:    noiseKB,
 	}
 }

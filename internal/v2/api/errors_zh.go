@@ -64,6 +64,8 @@ func humanizeErrorSegment(seg string) string {
 
 	// Non-protocol high-level messages don't need port/target prefixes.
 	switch {
+	case strings.Contains(low, "high background broadcast noise") || strings.Contains(low, "high_broadcast_noise"):
+		return "上游节点空载广播噪声过高（已自动规避以节省流量）"
 	case strings.Contains(low, "speedtest http 403") || strings.Contains(low, "speedtest http 429"):
 		return "测速目标站临时触发风控拦截，隧道本身仍在线，请稍后重试"
 	case strings.Contains(low, "speedtest http") || strings.Contains(low, "speedtest short body"):

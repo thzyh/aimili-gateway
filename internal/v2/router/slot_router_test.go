@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -516,4 +517,152 @@ func TestPersistedSlotRestorePreventsSlidingAndGentleAgingKeepsHealthyIP(t *test
 	if snap.Slots[1].Active == nil || snap.Slots[1].Active.NodeID != "jp-old" {
 		t.Fatalf("expected gentle aging guard to KEEP healthy jp-old IP when redial fails, got %+v", snap.Slots[1].Active)
 	}
+}
+
+type meteredFakeSession struct {
+	*fakeSession
+	wireRX atomic.Int64
+	wireTX atomic.Int64
+}
+
+func (m *meteredFakeSession) WireStats() (int64, int64) {
+	return m.wireRX.Load(), m.wireTX.Load()
+}
+
+type meteredFakeProvider struct {
+	mu       sync.Mutex
+	sessions map[string]*meteredFakeSession
+	noiseBps map[string]int64 // simulated bytes added during admission check
+}
+
+func (p *meteredFakeProvider) Dial(ctx context.Context, node tunnel.CandidateNode) (tunnel.Session, error) {
+	s := &meteredFakeSession{
+		fakeSession: &fakeSession{info: tunnel.TunnelInfo{NodeID: node.ID, IP: node.IP, Country: node.Country, Protocol: tunnel.ProtocolSoftEther}},
+	}
+	p.mu.Lock()
+	if p.sessions == nil {
+		p.sessions = make(map[string]*meteredFakeSession)
+	}
+	p.sessions[node.ID] = s
+	bps := p.noiseBps[node.ID]
+	p.mu.Unlock()
+	if bps > 0 {
+		go func() {
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for i := 0; i < 15; i++ {
+				<-ticker.C
+				s.wireRX.Add(bps / 100)
+			}
+		}()
+	}
+	return s, nil
+}
+
+func (p *meteredFakeProvider) VerifyExit(ctx context.Context, session tunnel.Session) (tunnel.ProbeResult, error) {
+	return tunnel.ProbeResult{ExitIP: session.Info().IP, TTFB: 30 * time.Millisecond, CheckedAt: time.Now().UTC()}, nil
+}
+
+func (p *meteredFakeProvider) Speedtest(ctx context.Context, session tunnel.Session, bytes int) (tunnel.SpeedtestResult, error) {
+	return tunnel.SpeedtestResult{ExitIP: session.Info().IP, DownloadMbps: 20}, nil
+}
+
+func TestBroadcastNoiseAdmissionRejectionAndRuntimeEviction(t *testing.T) {
+	prov := &meteredFakeProvider{
+		noiseBps: map[string]int64{
+			"noisy-1": 200 * 1024, // 200 KiB/s L2 broadcast flood
+			"clean-1": 512,        // 0.5 KiB/s clean node
+			"clean-2": 256,        // 0.25 KiB/s clean standby
+		},
+	}
+	failedIDs := make(map[string]string)
+	sup := &fakeSupplier{nodes: []tunnel.CandidateNode{
+		{ID: "noisy-1", IP: "10.0.0.1", Country: "JP"},
+		{ID: "clean-1", IP: "10.0.0.2", Country: "JP"},
+		{ID: "clean-2", IP: "10.0.0.3", Country: "JP"},
+	}}
+	// Supplier skips nodes already recorded as failed.
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 31, 6, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	r := NewSlotRouter(prov, Options{
+		DefaultSlotCount:        1,
+		StandbyMode:             StandbyModeShared,
+		SharedStandbySize:       1,
+		HealthyInterval:         60 * time.Second,
+		IdleNoiseCheckDuration:  60 * time.Millisecond,
+		MaxIdleNoiseBytesPerSec: 16 * 1024,
+		Supplier:                sup,
+		NowFunc:                 nowFn,
+		OnNodeFailed: func(nodeID, reason string) {
+			failedIDs[nodeID] = reason
+		},
+	})
+	defer r.Close()
+
+	// 1. Admission check must reject noisy-1 during AddSharedStandby and record failure.
+	if _, err := r.AddSharedStandby(context.Background(), sup.nodes[0]); err == nil {
+		t.Fatal("expected noisy-1 to be rejected by admission idle-noise check")
+	}
+	if _, ok := failedIDs["noisy-1"]; !ok {
+		t.Fatalf("expected OnNodeFailed called for noisy-1, got %+v", failedIDs)
+	}
+
+	// 2. Clean nodes are admitted normally.
+	if _, err := r.ReplaceSlot(context.Background(), "slot-1", sup.nodes[1]); err != nil {
+		t.Fatalf("expected clean-1 accepted, got %v", err)
+	}
+	if _, err := r.AddSharedStandby(context.Background(), sup.nodes[2]); err != nil {
+		t.Fatalf("expected clean-2 accepted as standby, got %v", err)
+	}
+
+	// 3. Legitimate user download traffic (high wireRX matched by high appRX) must NOT trigger eviction!
+	prov.mu.Lock()
+	clean1Sess := prov.sessions["clean-1"]
+	prov.mu.Unlock()
+	clean1Sess.wireRX.Add(5 * 1024 * 1024) // 5 MiB wire RX
+	r.slots["slot-1"].rxBytes.Add(5 * 1024 * 1024) // 5 MiB legitimate app RX
+	clockMu.Lock()
+	curTime = curTime.Add(65 * time.Second)
+	clockMu.Unlock()
+	r.MaintainOnce(context.Background())
+	if got := r.Snapshot().Slots[0].Active.NodeID; got != "clean-1" {
+		t.Fatalf("legitimate high appRX download must not trigger noise eviction, got %s", got)
+	}
+
+	// 4. Sudden massive L2 broadcast flood with 0 appRX (>= 3x limit = 48 KiB/s) evicts clean-1 -> promotes clean-2!
+	clean1Sess.wireRX.Add(10 * 1024 * 1024) // +10 MiB pure broadcast flood over 65s (~157 KiB/s)
+	clockMu.Lock()
+	curTime = curTime.Add(65 * time.Second)
+	clockMu.Unlock()
+	r.MaintainOnce(context.Background())
+	if got := r.Snapshot().Slots[0].Active.NodeID; got != "clean-2" {
+		t.Fatalf("expected runtime noise flood to rotate slot-1 to clean-2, got %s", got)
+	}
+	if reason := failedIDs["clean-1"]; !strings.Contains(reason, "high_broadcast_noise") {
+		t.Fatalf("expected clean-1 marked high_broadcast_noise, got %q", reason)
+	}
+
+	// 5. Actively-used exit (activeConns > 0) gets 2x tolerance: 24 KiB/s (< 2*16 = 32 KiB/s) must NOT evict!
+	prov.mu.Lock()
+	clean2Sess := prov.sessions["clean-2"]
+	prov.mu.Unlock()
+	activeLT := r.slots["slot-1"].active.Load()
+	activeLT.activeConns.Store(2)
+	for i := 0; i < 2; i++ {
+		clean2Sess.wireRX.Add(65 * 24 * 1024) // 24 KiB/s excess (> 16 KiB/s idle limit, < 32 KiB/s active limit)
+		clockMu.Lock()
+		curTime = curTime.Add(65 * time.Second)
+		clockMu.Unlock()
+		r.MaintainOnce(context.Background())
+	}
+	if got := r.Snapshot().Slots[0].Active.NodeID; got != "clean-2" {
+		t.Fatalf("expected actively-used clean-2 to survive 24 KiB/s (< 2x limit), got %s", got)
+	}
+	activeLT.activeConns.Store(0)
 }

@@ -13,6 +13,37 @@ export interface HostTelemetry {
   uptime_seconds: number
 }
 
+export interface TrafficWindow {
+  rx_bytes: number
+  tx_bytes: number
+  total_bytes: number
+  ratio: number
+  days_counted: number
+}
+
+export interface TrafficCycleSummary {
+  billing_mode: 'bidirectional' | 'outbound' | string
+  quota_gb: number
+  reset_day: number
+  cycle_start: string
+  rx_bytes: number
+  tx_bytes: number
+  used_bytes: number
+  remaining_bytes: number
+  used_percent: number
+  est_monthly_bytes: number
+}
+
+export interface HostTrafficSummary {
+  available: boolean
+  iface?: string
+  rx_kbps: number
+  tx_kbps: number
+  day1: TrafficWindow
+  day7: TrafficWindow
+  cycle: TrafficCycleSummary
+}
+
 export interface TunnelSnapshot {
   generation: number
   node_id: string
@@ -26,6 +57,10 @@ export interface TunnelSnapshot {
   exit_ip: string
   ttfb_ms: number
   active_conns: number
+  official_sessions?: number
+  wire_rx_bytes?: number
+  wire_tx_bytes?: number
+  noise_kbps?: number
   established_at: string
   last_checked_at: string
   age_seconds: number
@@ -48,6 +83,7 @@ export interface RouterSnapshot {
   shared_standby_size: number
   active_slot_count: number
   max_session_age_min?: number
+  max_idle_noise_kbps?: number
   slots: SlotSnapshot[]
   shared_standbys: TunnelSnapshot[]
   draining_count: number
@@ -96,6 +132,7 @@ export interface SpeedtestResult {
 
 export interface OverviewPayload {
   host: HostTelemetry
+  host_traffic?: HostTrafficSummary
   router: RouterSnapshot
   inbound_by_slot: Record<string, InboundPublic>
   candidate_stats: CandidateStats
@@ -122,6 +159,7 @@ export interface CandidateEntry {
   ovpn_proto?: string
   ovpn_port?: number
   se_port?: number
+  official_sessions?: number
   l1_rtt_ms?: number
   l2_ttfb_ms?: number
   l2_verified: boolean
@@ -366,6 +404,10 @@ export interface RecoveryPolicyPayload {
   degraded_interval_sec: number
   fail_threshold: number
   cooldown_base_min: number
+  max_idle_noise_kbps?: number
+  traffic_quota_gb?: number
+  traffic_billing_mode?: 'bidirectional' | 'outbound'
+  traffic_reset_day?: number
 }
 
 export interface UpdateStatusPayload {
@@ -820,6 +862,23 @@ export function formatBytes(bytes: number | null | undefined): string {
     idx++
   }
   return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`
+}
+
+export function formatDecimalGB(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '—'
+  if (bytes === 0) return '0 GB'
+  const gb = bytes / 1_000_000_000
+  if (gb < 0.01) return `${(bytes / 1_000_000).toFixed(1)} MB`
+  if (gb < 10) return `${gb.toFixed(2)} GB`
+  if (gb < 100) return `${gb.toFixed(1)} GB`
+  return `${gb.toFixed(0)} GB`
+}
+
+export function formatKBps(kbps: number | null | undefined): string {
+  if (typeof kbps !== 'number' || !Number.isFinite(kbps) || kbps < 0) return '0 kB/s'
+  if (kbps >= 1024) return `${(kbps / 1024).toFixed(2)} MB/s`
+  if (kbps >= 100) return `${kbps.toFixed(0)} kB/s`
+  return `${kbps.toFixed(1)} kB/s`
 }
 
 export function formatDurationCN(seconds: number | null | undefined): string {

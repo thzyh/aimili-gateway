@@ -72,9 +72,10 @@ type CandidateEntry struct {
 	OVPNProto      string     `json:"ovpn_proto,omitempty"`
 	OVPNPort       int        `json:"ovpn_port,omitempty"`
 	SEPort         int        `json:"se_port,omitempty"`
-	OfficialScore  int64      `json:"official_score,omitempty"`
-	OfficialPingMs int        `json:"official_ping_ms,omitempty"`
-	L1RTTMs        int64      `json:"l1_rtt_ms,omitempty"`
+	OfficialScore    int64      `json:"official_score,omitempty"`
+	OfficialPingMs   int        `json:"official_ping_ms,omitempty"`
+	OfficialSessions int        `json:"official_sessions,omitempty"`
+	L1RTTMs          int64      `json:"l1_rtt_ms,omitempty"`
 	L2TTFBMs       int64      `json:"l2_ttfb_ms,omitempty"`
 	L2Verified     bool       `json:"l2_verified"`
 	L2VerifiedAt   time.Time  `json:"l2_verified_at,omitempty"`
@@ -194,6 +195,19 @@ func computeQualityScore(c CandidateEntry, includeCooldown bool) int {
 			score -= 8
 		default:
 			score -= 15
+		}
+	}
+
+	// Crowded volunteer hubs (high concurrent sessions) amplify SoftEther L2 broadcast
+	// noise and latency; prefer quiet nodes while penalizing heavily crowded relays.
+	if c.OfficialSessions > 0 {
+		switch {
+		case c.OfficialSessions >= 120:
+			score -= 20
+		case c.OfficialSessions >= 80:
+			score -= 10
+		case c.OfficialSessions <= 35:
+			score += 5
 		}
 	}
 

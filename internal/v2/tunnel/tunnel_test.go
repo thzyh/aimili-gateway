@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -239,5 +240,54 @@ func TestSpeedtestRotatesPastHTTP403ChallengeToHealthyMirror(t *testing.T) {
 	}
 	if res.ExitIP != "203.0.113.88" || res.BytesRead != int64(len(payload)) || res.DownloadMbps <= 0 || res.UploadMbps <= 0 {
 		t.Fatalf("unexpected speedtest result: %+v", res)
+	}
+}
+
+func TestWireMeterCountsUpstreamRXAndTXBytes(t *testing.T) {
+	// Echo upstream server that sends a 4096-byte burst after receiving client bytes.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	upstreamReply := make([]byte, 4096)
+	for i := range upstreamReply {
+		upstreamReply[i] = byte(i % 251)
+	}
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 128)
+		_, _ = conn.Read(buf)
+		_, _ = conn.Write(upstreamReply)
+	}()
+
+	meter, localPort, err := startWireMeter(ln.Addr().String(), 3*time.Second)
+	if err != nil {
+		t.Fatalf("startWireMeter failed: %v", err)
+	}
+	defer meter.Close()
+
+	cli, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(localPort)), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial meter failed: %v", err)
+	}
+	defer cli.Close()
+
+	clientReq := []byte("hello-softether-meter")
+	if _, err := cli.Write(clientReq); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(upstreamReply))
+	if _, err := io.ReadFull(cli, got); err != nil {
+		t.Fatal(err)
+	}
+	rx, tx := meter.WireStats()
+	if rx != int64(len(upstreamReply)) || tx != int64(len(clientReq)) {
+		t.Fatalf("expected wireMeter rx=%d tx=%d, got rx=%d tx=%d", len(upstreamReply), len(clientReq), rx, tx)
 	}
 }

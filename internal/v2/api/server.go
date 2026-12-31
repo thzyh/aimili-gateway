@@ -76,6 +76,7 @@ type Server struct {
 	cfState        *cfPreferredState
 	ipInspectState *ipInspectState
 	loginGuard     *loginGuard
+	hostTraffic    *HostTrafficTracker
 }
 
 // NewServer constructs the v2 HTTP + SSE control-plane router.
@@ -97,6 +98,7 @@ func NewServer(cfg ServerConfig) *Server {
 		cfState:                 newCFPreferredState(),
 		ipInspectState:          newIPInspectState(),
 		loginGuard:              newLoginGuard(),
+		hostTraffic:             NewHostTrafficTracker(cfg.Store),
 	}
 	if cfg.Store != nil {
 		s.ipInspectState.loadFromStore(cfg.Store)
@@ -366,6 +368,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 // OverviewPayload is the unified telemetry & slot snapshot returned by GET /api/v2/overview and SSE.
 type OverviewPayload struct {
 	Host                    HostTelemetry              `json:"host"`
+	HostTraffic             HostTrafficSummary         `json:"host_traffic"`
 	Router                  router.RouterSnapshot      `json:"router"`
 	InboundBySlot           map[string]InboundPublic   `json:"inbound_by_slot"`
 	CandidateStats          CandidateStats             `json:"candidate_stats"`
@@ -403,6 +406,19 @@ func (s *Server) buildOverview(ctx context.Context) OverviewPayload {
 	var rSnap router.RouterSnapshot
 	if s.cfg.Router != nil {
 		rSnap = s.cfg.Router.Snapshot()
+		if s.cfg.Pool != nil {
+			for i := range rSnap.Slots {
+				if rSnap.Slots[i].Active != nil {
+					rSnap.Slots[i].Active.OfficialSessions = s.cfg.Pool.OfficialSessionsByID(rSnap.Slots[i].Active.NodeID)
+				}
+				if rSnap.Slots[i].DedicatedStandby != nil {
+					rSnap.Slots[i].DedicatedStandby.OfficialSessions = s.cfg.Pool.OfficialSessionsByID(rSnap.Slots[i].DedicatedStandby.NodeID)
+				}
+			}
+			for i := range rSnap.SharedStandbys {
+				rSnap.SharedStandbys[i].OfficialSessions = s.cfg.Pool.OfficialSessionsByID(rSnap.SharedStandbys[i].NodeID)
+			}
+		}
 	}
 
 	inMap := make(map[string]InboundPublic)
@@ -475,8 +491,14 @@ func (s *Server) buildOverview(ctx context.Context) OverviewPayload {
 	}
 	s.speedMu.RUnlock()
 
+	var hostTraffic HostTrafficSummary
+	if s.hostTraffic != nil {
+		hostTraffic = s.hostTraffic.Snapshot(ctx)
+	}
+
 	return OverviewPayload{
 		Host:                    ReadHostTelemetry(s.started),
+		HostTraffic:             hostTraffic,
 		Router:                  rSnap,
 		InboundBySlot:           inMap,
 		CandidateStats:          stats,

@@ -71,6 +71,12 @@ type Session interface {
 	Close() error
 }
 
+// WireStatsProvider is optionally implemented by sessions that track raw upstream
+// wire-level RX/TX bytes (including SoftEther L2 broadcasts and framing overhead).
+type WireStatsProvider interface {
+	WireStats() (rxBytes, txBytes int64)
+}
+
 // Provider dials VPN nodes and performs live verification/speedtest over established sessions.
 type Provider interface {
 	Dial(ctx context.Context, node CandidateNode) (Session, error)

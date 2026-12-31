@@ -35,12 +35,13 @@ type CandidateLookup interface {
 	GetCandidateByID(nodeID string) (tunnel.CandidateNode, bool)
 }
 
-// RecoveryPolicy holds dynamically tunable anti-aging & failover thresholds.
+// RecoveryPolicy holds dynamically tunable anti-aging, failover, and idle noise thresholds.
 type RecoveryPolicy struct {
 	MaxSessionAgeMin    int `json:"max_session_age_min"`
 	HealthyIntervalSec  int `json:"healthy_interval_sec"`
 	DegradedIntervalSec int `json:"degraded_interval_sec"`
 	FailThreshold       int `json:"fail_threshold"`
+	MaxIdleNoiseKBps    int `json:"max_idle_noise_kbps"`
 }
 
 // Options configures SlotRouter behavior and timers.
@@ -49,11 +50,13 @@ type Options struct {
 	StandbyMode       StandbyMode
 	SharedStandbySize int
 	DrainTimeout      time.Duration
-	MaxSessionAge     time.Duration // Proactive Make-Before-Break refresh threshold (default 45m).
-	HealthyInterval   time.Duration // Adaptive check interval when healthy (default 90s).
-	DegradedInterval  time.Duration // Adaptive check interval when degraded (default 20s).
-	FailThreshold     int           // Consecutive failures before failover (default 3).
-	Limiter           *tunnel.ConcurrencyLimiter
+	MaxSessionAge           time.Duration // Proactive Make-Before-Break refresh threshold (default 45m).
+	HealthyInterval         time.Duration // Adaptive check interval when healthy (default 90s).
+	DegradedInterval        time.Duration // Adaptive check interval when degraded (default 20s).
+	FailThreshold           int           // Consecutive failures before failover (default 3).
+	IdleNoiseCheckDuration  time.Duration // Post-VerifyExit idle wire-RX sampling window for auto-dial admission (0 disables).
+	MaxIdleNoiseBytesPerSec int64         // Max tolerated background broadcast RX rate in bytes/sec (default 16 KiB/s).
+	Limiter                 *tunnel.ConcurrencyLimiter
 	MemoryGuard       *tunnel.MemoryGuard
 	Supplier          CandidateSupplier
 	OnNodeFailed      func(nodeID string, reason string)
@@ -75,7 +78,11 @@ type TunnelSnapshot struct {
 	RemotePort    int                 `json:"remote_port"`
 	ExitIP        string              `json:"exit_ip"`
 	TTFBMs        int64               `json:"ttfb_ms"`
-	ActiveConns   int64               `json:"active_conns"`
+	ActiveConns      int64               `json:"active_conns"`
+	OfficialSessions int                 `json:"official_sessions,omitempty"`
+	WireRXBytes      int64               `json:"wire_rx_bytes,omitempty"`
+	WireTXBytes   int64               `json:"wire_tx_bytes,omitempty"`
+	NoiseKBps     float64             `json:"noise_kbps"`
 	EstablishedAt time.Time           `json:"established_at"`
 	LastCheckedAt time.Time           `json:"last_checked_at"`
 	AgeSeconds    int64               `json:"age_seconds"`
@@ -100,6 +107,7 @@ type RouterSnapshot struct {
 	SharedStandbySize int              `json:"shared_standby_size"`
 	ActiveSlotCount   int              `json:"active_slot_count"`
 	MaxSessionAgeMin  int              `json:"max_session_age_min"`
+	MaxIdleNoiseKBps  int              `json:"max_idle_noise_kbps"`
 	Slots             []SlotSnapshot   `json:"slots"`
 	SharedStandbys    []TunnelSnapshot `json:"shared_standbys"`
 	DrainingCount     int64            `json:"draining_count"`

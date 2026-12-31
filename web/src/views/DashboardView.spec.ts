@@ -20,6 +20,26 @@ const mockOverview: OverviewPayload = {
     load1: 0.12,
     uptime_seconds: 7200,
   },
+  host_traffic: {
+    available: true,
+    iface: 'eth0',
+    rx_kbps: 14.2,
+    tx_kbps: 12.8,
+    day1: { rx_bytes: 5_000_000_000, tx_bytes: 4_800_000_000, total_bytes: 9_800_000_000, ratio: 1.04, days_counted: 1 },
+    day7: { rx_bytes: 62_000_000_000, tx_bytes: 58_000_000_000, total_bytes: 120_000_000_000, ratio: 1.07, days_counted: 7 },
+    cycle: {
+      billing_mode: 'outbound',
+      quota_gb: 500,
+      reset_day: 1,
+      cycle_start: '2026-12-01',
+      rx_bytes: 62_000_000_000,
+      tx_bytes: 58_000_000_000,
+      used_bytes: 58_000_000_000,
+      remaining_bytes: 442_000_000_000,
+      used_percent: 11.6,
+      est_monthly_bytes: 248_000_000_000,
+    },
+  },
   router: {
     standby_mode: 'shared',
     shared_standby_size: 2,
@@ -46,6 +66,9 @@ const mockOverview: OverviewPayload = {
           exit_ip: '114.163.101.144',
           ttfb_ms: 42,
           active_conns: 3,
+          official_sessions: 28,
+          wire_rx_bytes: 5500000,
+          noise_kbps: 1.8,
           established_at: '2026-12-24T06:00:00Z',
           last_checked_at: '2026-12-24T06:10:00Z',
           age_seconds: 600,
@@ -86,6 +109,7 @@ const mockOverview: OverviewPayload = {
         exit_ip: '58.152.117.236',
         ttfb_ms: 36,
         active_conns: 0,
+        official_sessions: 19,
         established_at: '2026-12-24T06:00:00Z',
         last_checked_at: '2026-12-24T06:10:00Z',
         age_seconds: 120,
@@ -128,6 +152,7 @@ const mockCandidates: CandidateEntry[] = [
     isp: 'SoftBank BB',
     ip_class: 'residential',
     se_port: 1376,
+    official_sessions: 28,
     l2_ttfb_ms: 42,
     l2_verified: true,
     recalled_home: true,
@@ -242,6 +267,14 @@ describe('Aimili 网关中文控制台验收测试', () => {
 
     const text = wrapper.text()
     expect(text).toContain('活跃出口')
+    expect(text).toContain('VPS 真实流量')
+    expect(text).toContain('已用')
+    expect(text).toContain('剩余')
+    expect(text).toContain('442 GB')
+    expect(text).toContain('低噪 1.8 kB/s')
+    expect(text).toContain('28人在线')
+    expect(text).toContain('19人')
+    expect(text).toContain('入出比 1.07:1')
     expect(text).toContain('一键订阅 / 扫码')
     expect(text).toContain('出口链路健康度')
     expect(text).toContain('出口 1')
@@ -260,6 +293,7 @@ describe('Aimili 网关中文控制台验收测试', () => {
     expect(tableHtml).toContain('114.163.101.144')
     expect(tableHtml).toContain('入口 126.34.160.86')
     expect(tableHtml).toContain('爱知县 名古屋市')
+    expect(tableHtml).toContain('28人')
     expect(tableHtml).toContain('香港')
     expect(tableHtml).toContain('热备 1')
     expect(tableHtml).toContain('48h稳态召回')

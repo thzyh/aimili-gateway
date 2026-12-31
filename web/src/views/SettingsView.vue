@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import {
   Check,
   ChevronDown,
@@ -40,6 +41,7 @@ import {
   type UpdateStatusPayload,
 } from '../api/v2'
 
+const route = useRoute()
 const { state, loadAll, pushNotice, recordOverview } = useGateway()
 
 const slotCount = ref(4)
@@ -252,14 +254,18 @@ const testingSavedKeyId = ref('')
 const addingProvider = ref('')
 const deletingKeyId = ref('')
 
-// 高级恢复与防老化策略（默认折叠）
-const showAdvanced = ref(false)
+// 高级恢复、防老化与流量配额策略（默认折叠；由主面板「配额」入口跳转时自动展开）
+const showAdvanced = ref(route.query.section === 'quota')
 const recovery = ref<RecoveryPolicyPayload>({
   max_session_age_min: 45,
   healthy_interval_sec: 90,
   degraded_interval_sec: 20,
   fail_threshold: 2,
   cooldown_base_min: 15,
+  max_idle_noise_kbps: 35,
+  traffic_quota_gb: 500,
+  traffic_billing_mode: 'bidirectional',
+  traffic_reset_day: 1,
 })
 const savingRecovery = ref(false)
 
@@ -305,7 +311,16 @@ onMounted(async () => {
     v2Api.me().catch(() => null),
     v2Api.sessions().catch(() => null),
   ])
-  if (rec) recovery.value = rec
+  if (rec) {
+    recovery.value = {
+      ...recovery.value,
+      ...rec,
+      max_idle_noise_kbps: rec.max_idle_noise_kbps ?? 35,
+      traffic_quota_gb: rec.traffic_quota_gb ?? 500,
+      traffic_billing_mode: rec.traffic_billing_mode ?? 'bidirectional',
+      traffic_reset_day: rec.traffic_reset_day ?? 1,
+    }
+  }
   if (upd) {
     updStatus.value = upd
   }
@@ -1470,8 +1485,8 @@ async function saveRecoveryPolicy() {
         >
           <div class="flex items-center gap-2">
             <SlidersHorizontal class="h-4 w-4 text-[#00F0FF]" />
-            <h2 class="text-sm font-semibold text-[#EAF6FF]">高级恢复与防老化策略</h2>
-            <span class="text-xs text-[#5B7699]">（默认参数已针对 512 MiB VPS 优化）</span>
+            <h2 class="text-sm font-semibold text-[#EAF6FF]">高级恢复、降噪阈值与 VPS 流量配额</h2>
+            <span class="text-xs text-[#5B7699]">（支持调节空载降噪门槛与月流量统计口径）</span>
           </div>
           <ChevronDown v-if="showAdvanced" class="h-4 w-4 text-[#8EA9C9]" />
           <ChevronRight v-else class="h-4 w-4 text-[#8EA9C9]" />
@@ -1522,13 +1537,53 @@ async function saveRecoveryPolicy() {
               class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
             />
           </label>
-          <label class="flex flex-col gap-1.5 text-xs sm:col-span-2">
-            <span class="text-[#8EA9C9]">节点失败基础冷却时长（分钟，5～120，按 1x / 6x / 36x 递增，封顶 24 小时）</span>
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">节点失败基础冷却时长（分钟，5～120，封顶 24 小时）</span>
             <input
               v-model.number="recovery.cooldown_base_min"
               type="number"
               min="5"
               max="120"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">空载背景噪声驱逐阈值（kB/s，5～80，默认 35，在用出口自动放宽至 2 倍）</span>
+            <input
+              v-model.number="recovery.max_idle_noise_kbps"
+              type="number"
+              min="5"
+              max="80"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">VPS 月流量总配额（GB，0 表示不限，默认 500）</span>
+            <input
+              v-model.number="recovery.traffic_quota_gb"
+              type="number"
+              min="0"
+              max="100000"
+              class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+            />
+          </label>
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="text-[#8EA9C9]">VPS 流量计费口径</span>
+            <select
+              v-model="recovery.traffic_billing_mode"
+              class="h-10 cursor-pointer rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
+            >
+              <option value="bidirectional">双向计费（入站 + 出站，如 Evoxt）</option>
+              <option value="outbound">单向出站计费（仅出站，如 DigitalOcean）</option>
+            </select>
+          </label>
+          <label class="flex flex-col gap-1.5 text-xs sm:col-span-2">
+            <span class="text-[#8EA9C9]">每月流量账期重置日（1～28 号，默认每月 1 号）</span>
+            <input
+              v-model.number="recovery.traffic_reset_day"
+              type="number"
+              min="1"
+              max="28"
               class="tabular-nums h-10 rounded-lg border border-[#00F0FF]/25 bg-[#040814]/85 px-3 text-sm text-[#EAF6FF] outline-none focus:border-[#00F0FF]"
             />
           </label>

@@ -1,0 +1,387 @@
+package api
+
+import (
+	"bufio"
+	"context"
+	"math"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/thzyh/aimili-gateway/internal/store"
+)
+
+// TrafficWindow summarizes host NIC RX/TX bytes over a rolling day window (1d or 7d).
+type TrafficWindow struct {
+	RXBytes     int64   `json:"rx_bytes"`
+	TXBytes     int64   `json:"tx_bytes"`
+	TotalBytes  int64   `json:"total_bytes"`
+	Ratio       float64 `json:"ratio"`
+	DaysCounted int     `json:"days_counted"`
+}
+
+// TrafficCycleSummary tracks current billing-cycle usage against the configured VPS monthly quota.
+type TrafficCycleSummary struct {
+	BillingMode     string  `json:"billing_mode"` // "bidirectional" | "outbound"
+	QuotaGB         int     `json:"quota_gb"`     // 0 = unlimited
+	ResetDay        int     `json:"reset_day"`    // 1..28
+	CycleStart      string  `json:"cycle_start"`  // YYYY-MM-DD (UTC)
+	RXBytes         int64   `json:"rx_bytes"`
+	TXBytes         int64   `json:"tx_bytes"`
+	UsedBytes       int64   `json:"used_bytes"`
+	RemainingBytes  int64   `json:"remaining_bytes"` // -1 when QuotaGB == 0
+	UsedPercent     float64 `json:"used_percent"`
+	EstMonthlyBytes int64   `json:"est_monthly_bytes"`
+}
+
+// HostTrafficSummary exposes live NIC throughput, 1d/7d real traffic, and billing-cycle quota state.
+type HostTrafficSummary struct {
+	Available bool                `json:"available"`
+	Iface     string              `json:"iface,omitempty"`
+	RXKBps    float64             `json:"rx_kbps"`
+	TXKBps    float64             `json:"tx_kbps"`
+	Day1      TrafficWindow       `json:"day1"`
+	Day7      TrafficWindow       `json:"day7"`
+	Cycle     TrafficCycleSummary `json:"cycle"`
+}
+
+// HostTrafficTracker samples Linux /proc/net/dev deltas and persists daily totals in SQLite
+// so 1-day, 7-day, and monthly quota usage survive gateway restarts and VPS reboots.
+type HostTrafficTracker struct {
+	store   *store.Store
+	nowFunc func() time.Time
+	readFn  func() (iface string, rx, tx int64, ok bool)
+
+	mu            sync.Mutex
+	iface         string
+	hasBaseline   bool
+	lastRX        int64
+	lastTX        int64
+	lastSampleAt  time.Time
+	rxKBps        float64
+	txKBps        float64
+	lastPrunedDay string
+}
+
+// NewHostTrafficTracker initializes a tracker bound to the store (nil-safe for tests).
+func NewHostTrafficTracker(st *store.Store) *HostTrafficTracker {
+	t := &HostTrafficTracker{
+		store:   st,
+		nowFunc: func() time.Time { return time.Now().UTC() },
+		readFn:  readLinuxPrimaryNIC,
+	}
+	t.Sample(context.Background())
+	return t
+}
+
+// Sample reads the primary public NIC counter, updates live kB/s rate, and persists any delta.
+func (t *HostTrafficTracker) Sample(ctx context.Context) {
+	if t == nil || t.readFn == nil {
+		return
+	}
+	iface, rx, tx, ok := t.readFn()
+	if !ok {
+		return
+	}
+	now := t.nowFunc().UTC()
+
+	var deltaRX, deltaTX int64
+	t.mu.Lock()
+	t.iface = iface
+	if t.hasBaseline {
+		dt := now.Sub(t.lastSampleAt).Seconds()
+		if rx >= t.lastRX {
+			deltaRX = rx - t.lastRX
+		}
+		if tx >= t.lastTX {
+			deltaTX = tx - t.lastTX
+		}
+		if dt >= 1.0 {
+			t.rxKBps = round1(float64(deltaRX) / dt / 1024.0)
+			t.txKBps = round1(float64(deltaTX) / dt / 1024.0)
+		}
+	}
+	t.hasBaseline = true
+	t.lastRX = rx
+	t.lastTX = tx
+	t.lastSampleAt = now
+	needPrune := t.lastPrunedDay != now.Format("2006-01-02")
+	if needPrune {
+		t.lastPrunedDay = now.Format("2006-01-02")
+	}
+	t.mu.Unlock()
+
+	if t.store != nil {
+		if deltaRX > 0 || deltaTX > 0 {
+			_ = t.store.AddV2HostTrafficDelta(ctx, now.Format("2006-01-02"), deltaRX, deltaTX, now)
+		}
+		if needPrune {
+			_ = t.store.PruneV2HostTrafficBefore(ctx, now.AddDate(0, 0, -90).Format("2006-01-02"))
+		}
+	}
+}
+
+// Snapshot aggregates 1-day, 7-day, and billing-cycle usage + remaining quota.
+func (t *HostTrafficTracker) Snapshot(ctx context.Context) HostTrafficSummary {
+	if t == nil {
+		return HostTrafficSummary{}
+	}
+	now := t.nowFunc().UTC()
+	t.mu.Lock()
+	stale := !t.hasBaseline || now.Sub(t.lastSampleAt) >= 15*time.Second
+	t.mu.Unlock()
+	if stale {
+		t.Sample(ctx)
+	}
+
+	t.mu.Lock()
+	avail := t.hasBaseline
+	iface := t.iface
+	rxKBps := t.rxKBps
+	txKBps := t.txKBps
+	t.mu.Unlock()
+
+	quotaGB := 500
+	billingMode := "bidirectional"
+	resetDay := 1
+	if t.store != nil {
+		if cfg, err := t.store.GetV2RouterSettings(ctx); err == nil {
+			quotaGB = cfg.TrafficQuotaGB
+			if cfg.TrafficBillingMode == "outbound" || cfg.TrafficBillingMode == "bidirectional" {
+				billingMode = cfg.TrafficBillingMode
+			}
+			if cfg.TrafficResetDay >= 1 && cfg.TrafficResetDay <= 28 {
+				resetDay = cfg.TrafficResetDay
+			}
+		}
+	}
+
+	todayStr := now.Format("2006-01-02")
+	day7Start := now.AddDate(0, 0, -6).Format("2006-01-02")
+	cycleStartDt := computeCycleStartDate(now, resetDay)
+	cycleStartStr := cycleStartDt.Format("2006-01-02")
+
+	earliest := day7Start
+	if cycleStartStr < earliest {
+		earliest = cycleStartStr
+	}
+
+	var rows []store.V2HostTrafficDay
+	if t.store != nil {
+		if list, err := t.store.ListV2HostTrafficSince(ctx, earliest); err == nil {
+			rows = list
+			if len(rows) > 0 {
+				avail = true
+			}
+		}
+	}
+
+	var d1RX, d1TX int64
+	var d7RX, d7TX int64
+	d7Days := 0
+	var cycRX, cycTX int64
+
+	for _, r := range rows {
+		if r.Day == todayStr {
+			d1RX += r.RXBytes
+			d1TX += r.TXBytes
+		}
+		if r.Day >= day7Start {
+			d7RX += r.RXBytes
+			d7TX += r.TXBytes
+			if r.RXBytes > 0 || r.TXBytes > 0 {
+				d7Days++
+			}
+		}
+		if r.Day >= cycleStartStr {
+			cycRX += r.RXBytes
+			cycTX += r.TXBytes
+		}
+	}
+
+	usedBytes := cycRX + cycTX
+	if billingMode == "outbound" {
+		usedBytes = cycTX
+	}
+	var remainingBytes int64 = -1
+	var usedPct float64
+	if quotaGB > 0 {
+		quotaBytes := int64(quotaGB) * 1000 * 1000 * 1000 // VPS vendors bill decimal GB (10^9)
+		if quotaBytes > usedBytes {
+			remainingBytes = quotaBytes - usedBytes
+		} else {
+			remainingBytes = 0
+		}
+		usedPct = round1(float64(usedBytes) / float64(quotaBytes) * 100.0)
+	}
+
+	// Estimate 30-day usage using the 7-day rolling window (or elapsed hours today if only 1 day recorded).
+	var estMonthly int64
+	d7Billable := d7RX + d7TX
+	if billingMode == "outbound" {
+		d7Billable = d7TX
+	}
+	if d7Days >= 2 {
+		// Partial today counts as elapsed fraction of current day so estimate stays accurate.
+		elapsedToday := now.Sub(time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)).Hours() / 24.0
+		if elapsedToday < 0.05 {
+			elapsedToday = 0.05
+		}
+		effectiveDays := float64(d7Days-1) + elapsedToday
+		estMonthly = int64(float64(d7Billable) / effectiveDays * 30.0)
+	} else if d7Billable > 0 {
+		elapsedToday := now.Sub(time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)).Hours() / 24.0
+		if elapsedToday < 0.1 {
+			elapsedToday = 0.1
+		}
+		estMonthly = int64(float64(d7Billable) / elapsedToday * 30.0)
+	}
+
+	return HostTrafficSummary{
+		Available: avail,
+		Iface:     iface,
+		RXKBps:    rxKBps,
+		TXKBps:    txKBps,
+		Day1: TrafficWindow{
+			RXBytes:     d1RX,
+			TXBytes:     d1TX,
+			TotalBytes:  d1RX + d1TX,
+			Ratio:       computeTrafficRatio(d1RX, d1TX),
+			DaysCounted: 1,
+		},
+		Day7: TrafficWindow{
+			RXBytes:     d7RX,
+			TXBytes:     d7TX,
+			TotalBytes:  d7RX + d7TX,
+			Ratio:       computeTrafficRatio(d7RX, d7TX),
+			DaysCounted: d7Days,
+		},
+		Cycle: TrafficCycleSummary{
+			BillingMode:     billingMode,
+			QuotaGB:         quotaGB,
+			ResetDay:        resetDay,
+			CycleStart:      cycleStartStr,
+			RXBytes:         cycRX,
+			TXBytes:         cycTX,
+			UsedBytes:       usedBytes,
+			RemainingBytes:  remainingBytes,
+			UsedPercent:     usedPct,
+			EstMonthlyBytes: estMonthly,
+		},
+	}
+}
+
+func computeCycleStartDate(now time.Time, resetDay int) time.Time {
+	if resetDay < 1 || resetDay > 28 {
+		resetDay = 1
+	}
+	y, m, d := now.UTC().Date()
+	if d >= resetDay {
+		return time.Date(y, m, resetDay, 0, 0, 0, 0, time.UTC)
+	}
+	prev := time.Date(y, m, 1, 0, 0, 0, 0, time.UTC).AddDate(0, -1, 0)
+	return time.Date(prev.Year(), prev.Month(), resetDay, 0, 0, 0, 0, time.UTC)
+}
+
+func computeTrafficRatio(rx, tx int64) float64 {
+	if tx <= 0 {
+		return 0
+	}
+	r := float64(rx) / float64(tx)
+	return math.Round(r*100) / 100
+}
+
+func round1(v float64) float64 {
+	return math.Round(v*10) / 10
+}
+
+func readLinuxPrimaryNIC() (string, int64, int64, bool) {
+	if runtime.GOOS != "linux" {
+		return "", 0, 0, false
+	}
+	primary := detectDefaultRouteIface()
+	f, err := os.Open("/proc/net/dev")
+	if err != nil {
+		return "", 0, 0, false
+	}
+	defer f.Close()
+
+	var fallbackIface string
+	var fallbackRX, fallbackTX int64
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			continue
+		}
+		iface := strings.TrimSpace(line[:colon])
+		if isVirtualOrLoopbackIface(iface) {
+			continue
+		}
+		fields := strings.Fields(line[colon+1:])
+		if len(fields) < 9 {
+			continue
+		}
+		rx, err1 := strconv.ParseInt(fields[0], 10, 64)
+		tx, err2 := strconv.ParseInt(fields[8], 10, 64)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		if primary != "" && iface == primary {
+			return iface, rx, tx, true
+		}
+		if fallbackIface == "" {
+			fallbackIface = iface
+			fallbackRX = rx
+			fallbackTX = tx
+		}
+	}
+	if fallbackIface != "" {
+		return fallbackIface, fallbackRX, fallbackTX, true
+	}
+	return "", 0, 0, false
+}
+
+func detectDefaultRouteIface() string {
+	f, err := os.Open("/proc/net/route")
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	first := true
+	for sc.Scan() {
+		if first {
+			first = false
+			continue
+		}
+		fields := strings.Fields(sc.Text())
+		if len(fields) >= 2 && fields[1] == "00000000" {
+			return fields[0]
+		}
+	}
+	return ""
+}
+
+// SampleHostTraffic triggers a host NIC delta sample and SQLite persistence flush.
+func (s *Server) SampleHostTraffic(ctx context.Context) {
+	if s != nil && s.hostTraffic != nil {
+		s.hostTraffic.Sample(ctx)
+	}
+}
+
+func isVirtualOrLoopbackIface(name string) bool {
+	if name == "" || name == "lo" {
+		return true
+	}
+	for _, p := range []string{"docker", "veth", "br-", "virbr", "wg", "tun", "tap"} {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}

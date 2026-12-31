@@ -72,6 +72,7 @@ type Manager struct {
 	candidates   []CandidateEntry
 	countryStats []CountryAvailability
 	lastRawRows  []RawVPNGateRow
+	sessionsByID map[string]int
 	favorites    map[string]store.V2Favorite
 	cooldowns    map[string]store.V2CooldownRecord
 	history      map[string]store.V2HomeHistoryRecord
@@ -116,12 +117,84 @@ func NewManager(opts ManagerOptions) *Manager {
 		opts.Enricher = NewEnricher("", nil, opts.Store)
 	}
 	return &Manager{
-		opts:      opts,
-		favorites: make(map[string]store.V2Favorite),
-		cooldowns: make(map[string]store.V2CooldownRecord),
-		history:   make(map[string]store.V2HomeHistoryRecord),
-		revision:  1,
+		opts:         opts,
+		sessionsByID: make(map[string]int),
+		favorites:    make(map[string]store.V2Favorite),
+		cooldowns:    make(map[string]store.V2CooldownRecord),
+		history:      make(map[string]store.V2HomeHistoryRecord),
+		revision:     1,
 	}
+}
+
+func (m *Manager) updateSessionsLocked(rows []RawVPNGateRow) {
+	if len(rows) == 0 {
+		return
+	}
+	next := make(map[string]int, len(rows))
+	for _, r := range rows {
+		if r.NodeID != "" && r.Sessions > 0 {
+			next[r.NodeID] = r.Sessions
+		}
+	}
+	m.sessionsByID = next
+}
+
+// OfficialSessionsByID returns the latest known official VPN Gate concurrent session count
+// for a given node ID (0 if the node is not listed in the latest upstream CSV snapshot).
+func (m *Manager) OfficialSessionsByID(nodeID string) int {
+	id := strings.TrimSpace(nodeID)
+	if id == "" {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if n := m.sessionsByID[id]; n > 0 {
+		return n
+	}
+	for i := range m.candidates {
+		if m.candidates[i].NodeID == id {
+			return m.candidates[i].OfficialSessions
+		}
+	}
+	return 0
+}
+
+// RefreshSessionsOnly executes a lightweight upstream CSV metadata fetch (zero L1/L2 probing)
+// to keep official concurrent session counts fresh every ~5 minutes for active exits, standbys,
+// and candidate pool entries.
+func (m *Manager) RefreshSessionsOnly(ctx context.Context) (int, error) {
+	if !m.refreshMu.TryLock() {
+		return 0, nil
+	}
+	defer m.refreshMu.Unlock()
+
+	now := m.opts.NowFunc()
+	rows, src, err := m.opts.Collector.Fetch(ctx)
+	if err != nil || len(rows) == 0 {
+		return 0, err
+	}
+	m.persistCatalogCache(ctx, rows, src, now)
+
+	m.mu.Lock()
+	m.lastRawRows = rows
+	m.updateSessionsLocked(rows)
+	if src != "" {
+		m.lastSource = src
+	}
+	updated := 0
+	for i := range m.candidates {
+		if sess, ok := m.sessionsByID[m.candidates[i].NodeID]; ok {
+			if m.candidates[i].OfficialSessions != sess {
+				m.candidates[i].OfficialSessions = sess
+				m.candidates[i].QualityScore = ComputeQualityScore(m.candidates[i])
+			}
+			updated++
+		}
+	}
+	m.countryStats = computeCountryStats(m.lastRawRows, m.candidates)
+	m.bumpRevisionLocked()
+	m.mu.Unlock()
+	return updated, nil
 }
 
 func (m *Manager) bumpRevisionLocked() {
@@ -230,6 +303,7 @@ func (m *Manager) LoadState(ctx context.Context) error {
 	}
 	if len(cachedRows) > 0 {
 		m.lastRawRows = cachedRows
+		m.updateSessionsLocked(cachedRows)
 		m.lastSource = cachedSrc
 	}
 
@@ -358,16 +432,17 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 			inLiveCSV[row.NodeID] = true
 		}
 		rawByID[row.NodeID] = CandidateEntry{
-			NodeID:         row.NodeID,
-			HostName:       row.HostName,
-			IP:             row.IP,
-			Country:        row.CountryShort,
-			OVPNConfig:     row.OVPNConfig,
-			OVPNProto:      row.OVPNProto,
-			OVPNPort:       row.OVPNPort,
-			OfficialScore:  row.Score,
-			OfficialPingMs: row.PingMs,
-			LastSeenAt:     seenAt,
+			NodeID:           row.NodeID,
+			HostName:         row.HostName,
+			IP:               row.IP,
+			Country:          row.CountryShort,
+			OVPNConfig:       row.OVPNConfig,
+			OVPNProto:        row.OVPNProto,
+			OVPNPort:         row.OVPNPort,
+			OfficialScore:    row.Score,
+			OfficialPingMs:   row.PingMs,
+			OfficialSessions: row.Sessions,
+			LastSeenAt:       seenAt,
 		}
 		addIP(row.IP)
 	}
@@ -451,6 +526,9 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 			if entry.ISP == "" && prev.ISP != "" {
 				entry.ISP = prev.ISP
 			}
+			if entry.OfficialSessions == 0 && prev.OfficialSessions > 0 {
+				entry.OfficialSessions = prev.OfficialSessions
+			}
 			if entry.Region == "" && prev.Region != "" {
 				entry.Region = prev.Region
 			}
@@ -485,6 +563,13 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 				}
 				if exitEr.City != "" {
 					entry.City = exitEr.City
+				}
+				// Downgrade pseudo-residential multi-hop relays whose real exit IP belongs to
+				// a commercial VPN/datacenter provider (e.g. PacketHub/NordVPN) or drifts across countries.
+				exitClass := ClassifyIP("", &exitEr)
+				crossCountry := entry.Country != "" && exitEr.CountryCode != "" && !strings.EqualFold(exitEr.CountryCode, entry.Country)
+				if exitClass == IPClassDatacenter || crossCountry {
+					entry.IPClass = IPClassDatacenter
 				}
 			}
 		}
@@ -545,6 +630,7 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 	m.mu.Lock()
 	if fetchErr == nil && len(rows) > 0 {
 		m.lastRawRows = rows
+		m.updateSessionsLocked(rows)
 	}
 	m.candidates = finalList
 	m.countryStats = computeCountryStats(m.lastRawRows, finalList)
@@ -604,16 +690,17 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 			continue
 		}
 		matched = append(matched, CandidateEntry{
-			NodeID:         row.NodeID,
-			HostName:       row.HostName,
-			IP:             row.IP,
-			Country:        want,
-			OVPNConfig:     row.OVPNConfig,
-			OVPNProto:      row.OVPNProto,
-			OVPNPort:       row.OVPNPort,
-			OfficialScore:  row.Score,
-			OfficialPingMs: row.PingMs,
-			LastSeenAt:     now,
+			NodeID:           row.NodeID,
+			HostName:         row.HostName,
+			IP:               row.IP,
+			Country:          want,
+			OVPNConfig:       row.OVPNConfig,
+			OVPNProto:        row.OVPNProto,
+			OVPNPort:         row.OVPNPort,
+			OfficialScore:    row.Score,
+			OfficialPingMs:   row.PingMs,
+			OfficialSessions: row.Sessions,
+			LastSeenAt:       now,
 		})
 		ips = append(ips, row.IP)
 	}
@@ -684,6 +771,7 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 	m.mu.Lock()
 	if err == nil && len(rows) > 0 {
 		m.lastRawRows = rows
+		m.updateSessionsLocked(rows)
 	}
 	if src != "" {
 		m.lastSource = src
@@ -1153,13 +1241,22 @@ func (m *Manager) expireCooldownsIfNeeded(now time.Time) {
 }
 
 // RecordFailure applies cross-slot tiered cooldown (10m -> 1h -> 6h -> 24h) and persists it.
+// Broadcast-noise evictions use a lightweight, non-escalating single base-tier cooldown and
+// preserve historical reachability counters so healthy nodes aren't harshly locked out for hours.
 func (m *Manager) RecordFailure(ctx context.Context, nodeID, reason string) store.V2CooldownRecord {
 	now := m.opts.NowFunc()
+	lowReason := strings.ToLower(reason)
+	isNoiseOnly := strings.Contains(lowReason, "high background broadcast noise") || strings.Contains(lowReason, "high_broadcast_noise")
+
 	var updatedHist *store.V2HomeHistoryRecord
 	m.mu.Lock()
 	rec := m.cooldowns[nodeID]
 	rec.NodeID = nodeID
-	rec.FailCount++
+	if isNoiseOnly {
+		rec.FailCount = 1
+	} else {
+		rec.FailCount++
+	}
 	baseMin := m.opts.CooldownBaseMin
 	if baseMin <= 0 {
 		baseMin = 10
@@ -1168,20 +1265,24 @@ func (m *Manager) RecordFailure(ctx context.Context, nodeID, reason string) stor
 	rec.LastReason = reason
 	rec.UpdatedAt = now
 	m.cooldowns[nodeID] = rec
-	if h, ok := m.history[nodeID]; ok {
-		h.RecentChecks++
-		h.ConsecOK = 0
-		h.LastTwoOK = false
-		h.LastSeenAt = now
-		m.history[nodeID] = h
-		hCopy := h
-		updatedHist = &hCopy
+	if !isNoiseOnly {
+		if h, ok := m.history[nodeID]; ok {
+			h.RecentChecks++
+			h.ConsecOK = 0
+			h.LastTwoOK = false
+			h.LastSeenAt = now
+			m.history[nodeID] = h
+			hCopy := h
+			updatedHist = &hCopy
+		}
 	}
 	for i := range m.candidates {
 		if m.candidates[i].NodeID == nodeID {
 			m.candidates[i].InCooldown = true
-			m.candidates[i].L2Verified = false
-			m.candidates[i].LastTwoOK = false
+			if !isNoiseOnly {
+				m.candidates[i].L2Verified = false
+				m.candidates[i].LastTwoOK = false
+			}
 			if updatedHist != nil {
 				m.candidates[i].RecentChecks = updatedHist.RecentChecks
 			}
@@ -1327,10 +1428,71 @@ func (m *Manager) RecordSuccess(ctx context.Context, nodeID string, exitIP strin
 	}
 	m.mu.RUnlock()
 	if found != nil {
-		if strings.TrimSpace(exitIP) != "" {
-			found.ExitIP = strings.TrimSpace(exitIP)
+		cleanExit := strings.TrimSpace(exitIP)
+		if cleanExit != "" {
+			found.ExitIP = cleanExit
 		}
 		m.recordProbeOutcome(ctx, *found, true, ttfb, "", now, false)
+		// When a multi-hop/NAT tunnel exposes a distinct exit IP, asynchronously verify its true
+		// IP purity so commercial VPN exits (e.g. PacketHub) cannot masquerade as residential.
+		if cleanExit != "" && found.IP != "" && cleanExit != found.IP && m.opts.Enricher != nil {
+			nodeCopy := *found
+			go m.verifyDistinctExitIPClass(nodeCopy, cleanExit)
+		}
+	}
+}
+
+func (m *Manager) verifyDistinctExitIPClass(entry CandidateEntry, exitIP string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	res, err := m.opts.Enricher.EnrichBatch(ctx, []string{exitIP})
+	if err != nil {
+		return
+	}
+	exitEr, ok := res[exitIP]
+	if !ok {
+		return
+	}
+	exitClass := ClassifyIP("", &exitEr)
+	crossCountry := entry.Country != "" && exitEr.CountryCode != "" && !strings.EqualFold(exitEr.CountryCode, entry.Country)
+	downgrade := exitClass == IPClassDatacenter || crossCountry
+
+	var updatedHist *store.V2HomeHistoryRecord
+	m.mu.Lock()
+	changed := false
+	for i := range m.candidates {
+		if m.candidates[i].NodeID != entry.NodeID {
+			continue
+		}
+		if exitEr.Region != "" {
+			m.candidates[i].Region = exitEr.Region
+		}
+		if exitEr.City != "" {
+			m.candidates[i].City = exitEr.City
+		}
+		if downgrade && m.candidates[i].IPClass != IPClassDatacenter {
+			m.candidates[i].IPClass = IPClassDatacenter
+			m.candidates[i].QualityScore = ComputeQualityScore(m.candidates[i])
+			changed = true
+		}
+	}
+	if downgrade {
+		if h, exists := m.history[entry.NodeID]; exists && h.IsHome {
+			h.IsHome = false
+			m.history[entry.NodeID] = h
+			hCopy := h
+			updatedHist = &hCopy
+		}
+	}
+	if changed {
+		m.candidates = TrimAndRankCandidates(m.candidates, len(m.candidates))
+		m.countryStats = computeCountryStats(m.lastRawRows, m.candidates)
+		m.bumpRevisionLocked()
+	}
+	m.mu.Unlock()
+
+	if updatedHist != nil && m.opts.Store != nil {
+		_ = m.opts.Store.UpsertV2HomeHistory(ctx, *updatedHist)
 	}
 }
 

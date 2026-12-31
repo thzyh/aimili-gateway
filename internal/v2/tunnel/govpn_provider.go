@@ -145,8 +145,16 @@ func NewGovpnProvider(opts GovpnOptions) *GovpnProvider {
 
 type govpnSession struct {
 	session *govpn.Session
+	meter   *wireMeter
 	info    TunnelInfo
 	once    sync.Once
+}
+
+func (s *govpnSession) WireStats() (rxBytes, txBytes int64) {
+	if s.meter == nil {
+		return 0, 0
+	}
+	return s.meter.WireStats()
 }
 
 func (s *govpnSession) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -172,6 +180,9 @@ func (s *govpnSession) Close() error {
 	s.once.Do(func() {
 		if s.session != nil {
 			err = s.session.Close()
+		}
+		if s.meter != nil {
+			_ = s.meter.Close()
 		}
 	})
 	return err
@@ -220,6 +231,25 @@ func (p *GovpnProvider) Dial(ctx context.Context, node CandidateNode) (Session, 
 		return nil, errors.New("no enabled protocol available for candidate node")
 	}
 	return nil, errors.New(strings.Join(errs, "; "))
+}
+
+// DialOpenVPNOnly dials a candidate strictly over OpenVPN (L3 dev tun), bypassing SoftEther L2.
+// Used as a zero-broadcast fallback when a node's SoftEther Virtual Hub exhibits high L2 noise.
+func (p *GovpnProvider) DialOpenVPNOnly(ctx context.Context, node CandidateNode) (Session, error) {
+	if !p.opts.AllowOpenVPN || strings.TrimSpace(node.OVPNConfig) == "" {
+		return nil, errors.New("openvpn config unavailable")
+	}
+	release, err := p.opts.Limiter.AcquireDial(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	ovpnFn := p.opts.dialOpenVPNFn
+	if ovpnFn == nil {
+		ovpnFn = p.dialOpenVPN
+	}
+	return ovpnFn(ctx, node)
 }
 
 // ExtractOVPNRemote extracts the primary remote protocol and port from an .ovpn payload.
@@ -345,9 +375,17 @@ func (p *GovpnProvider) dialSoftEther(ctx context.Context, node CandidateNode) (
 	if err != nil {
 		return nil, err
 	}
+	targetHost := node.IP
+	targetPort := port
+	var meter *wireMeter
+	if m, localPort, merr := startWireMeter(net.JoinHostPort(node.IP, strconv.Itoa(port)), p.opts.ConnectTimeout); merr == nil {
+		meter = m
+		targetHost = "127.0.0.1"
+		targetPort = localPort
+	}
 	cfg := govpnSE.Config{
-		Server:         node.IP,
-		Port:           port,
+		Server:         targetHost,
+		Port:           targetPort,
 		Hub:            defaultSoftEtherHub,
 		Username:       defaultVPNGateUser,
 		AuthType:       govpnSE.AuthAnonymous,
@@ -361,10 +399,14 @@ func (p *GovpnProvider) dialSoftEther(ctx context.Context, node CandidateNode) (
 	client := govpnSE.NewClient(cfg)
 	sess, err := client.Start(ctx)
 	if err != nil {
+		if meter != nil {
+			_ = meter.Close()
+		}
 		return nil, fmt.Errorf("port %d: %w", port, err)
 	}
 	return &govpnSession{
 		session: sess,
+		meter:   meter,
 		info: TunnelInfo{
 			NodeID:        node.ID,
 			HostName:      node.HostName,
@@ -386,15 +428,36 @@ func (p *GovpnProvider) dialOpenVPN(ctx context.Context, node CandidateNode) (Se
 	if cfg.TLSVersionMin == 0 {
 		cfg.TLSVersionMin = tls.VersionTLS10
 	}
-	if cfg.Username == "" {
-		cfg.Username = defaultVPNGateUser
-		cfg.Password = defaultVPNGatePass
-	}
 	if len(cfg.DataCiphers) == 0 {
 		cfg.DataCiphers = []string{"AES-128-CBC", "AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305"}
 	}
-	client := govpnOvpn.NewClient(*cfg)
-	sess, err := client.Start(ctx)
+
+	// Official VPN Gate .ovpn profiles carry embedded client certificates (<cert>/<key>) and
+	// comment out auth-user-pass. Sending vpn/vpn up front causes AUTH_FAILED on cert-only nodes;
+	// try certificate-only auth first, falling back to vpn/vpn if auth is rejected.
+	hasCert := len(cfg.Cert) > 0 && len(cfg.Key) > 0
+	var sess *govpn.Session
+	if hasCert && cfg.Username == "" {
+		certCfg := *cfg
+		certCfg.Username = ""
+		certCfg.Password = ""
+		sess, err = govpnOvpn.NewClient(certCfg).Start(ctx)
+		if err != nil && ctx.Err() == nil {
+			low := strings.ToLower(err.Error())
+			if strings.Contains(low, "auth_failed") || strings.Contains(low, "authentication failed") {
+				userCfg := *cfg
+				userCfg.Username = defaultVPNGateUser
+				userCfg.Password = defaultVPNGatePass
+				sess, err = govpnOvpn.NewClient(userCfg).Start(ctx)
+			}
+		}
+	} else {
+		if cfg.Username == "" {
+			cfg.Username = defaultVPNGateUser
+			cfg.Password = defaultVPNGatePass
+		}
+		sess, err = govpnOvpn.NewClient(*cfg).Start(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}

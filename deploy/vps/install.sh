@@ -179,16 +179,42 @@ setup_os_slim() {
     fi
   done
 
-  # 限制 systemd-journald 内存与磁盘占用，防止日志吃满小机内存与根分区
+  # 限制 systemd-journald 内存、磁盘上限与 14 天保留周期，防止日志吃满小机内存与根分区
   mkdir -p /etc/systemd/journald.conf.d
   cat >/etc/systemd/journald.conf.d/99-aimili-slim.conf <<'EOF'
 [Journal]
-Storage=volatile
+Storage=auto
+SystemMaxUse=50M
 RuntimeMaxUse=16M
 RuntimeMaxFileSize=4M
+MaxRetentionSec=14day
 EOF
   systemctl restart systemd-journald >/dev/null 2>&1 || true
-  journalctl --vacuum-size=16M >/dev/null 2>&1 || true
+  journalctl --vacuum-time=14d --vacuum-size=50M >/dev/null 2>&1 || true
+
+  # 每周一次轻量级系统日志与缓存定期清理（零常驻内存）
+  cat >/etc/systemd/system/aimili-maintenance.service <<'EOF'
+[Unit]
+Description=Aimili Gateway Weekly Log & Cache Cleanup
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'journalctl --vacuum-time=14d --vacuum-size=50M >/dev/null 2>&1 || true; if command -v apt-get >/dev/null 2>&1; then apt-get -qq clean >/dev/null 2>&1 || true; apt-get -qq autoremove -y >/dev/null 2>&1 || true; fi'
+EOF
+  cat >/etc/systemd/system/aimili-maintenance.timer <<'EOF'
+[Unit]
+Description=Run Aimili Gateway Weekly Log & Cache Cleanup
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable --now aimili-maintenance.timer >/dev/null 2>&1 || true
 
   # 持久化重启后继续生效的 zswap 启动项（通过 systemd tmpfiles 或 rc）
   if [[ -w /sys/module/zswap/parameters/enabled ]]; then

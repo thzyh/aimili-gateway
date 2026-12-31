@@ -871,3 +871,136 @@ func TestRegionCityEnrichmentAndZombieOfflineCooldownEviction(t *testing.T) {
 		t.Fatalf("expected LoadState/GetCandidateByID to preserve region/city, got ok=%v cand=%+v", ok, cand)
 	}
 }
+
+func TestSessionCrowdScoringAndPseudoResidentialExitDowngrade(t *testing.T) {
+	// 1. Commercial VPN provider with hosting=false in ip-api must still be classified as datacenter.
+	packetHub := store.V2IPEnrichRecord{
+		IP:          "186.247.39.72",
+		CountryCode: "JP",
+		ISP:         "PacketHub S.A.",
+		Hosting:     false,
+		Proxy:       false,
+	}
+	if cls := ClassifyIP("laud", &packetHub); cls != IPClassDatacenter {
+		t.Fatalf("expected PacketHub S.A. to classify as datacenter, got %s", cls)
+	}
+
+	// 2. Session crowd scoring: quiet hub (<=35) scores significantly higher than crowded hub (>=120).
+	quiet := CandidateEntry{IPClass: IPClassResidential, SEPort: 1443, OfficialSessions: 20}
+	crowded := CandidateEntry{IPClass: IPClassResidential, SEPort: 1443, OfficialSessions: 175}
+	qScore := ComputeQualityScore(quiet)
+	cScore := ComputeQualityScore(crowded)
+	if qScore-cScore < 20 {
+		t.Fatalf("expected quiet hub score (%d) to beat crowded hub score (%d) by >=20", qScore, cScore)
+	}
+
+	// 3. Multi-hop node with residential entry IP but commercial VPN exit IP must be downgraded,
+	// while genuine same-country CGNAT residential entry->exit stays residential.
+	now := time.Date(2026, 12, 31, 6, 0, 0, 0, time.UTC)
+	csvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("*vpn_servers\n" +
+			sampleCSVLine("laud", "115.179.206.241", "JP", 443) + "\n" +
+			sampleCSVLine("home-cgnat", "126.34.160.86", "JP", 1376) + "\n"))
+	}))
+	defer csvSrv.Close()
+
+	ipSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ips []string
+		_ = json.NewDecoder(r.Body).Decode(&ips)
+		var out []ipAPIBatchResponse
+		for _, ip := range ips {
+			switch ip {
+			case "186.247.39.72":
+				out = append(out, ipAPIBatchResponse{Status: "success", Query: ip, CountryCode: "JP", RegionName: "东京都", City: "东京", ISP: "PacketHub S.A.", Hosting: false})
+			case "114.163.101.144":
+				out = append(out, ipAPIBatchResponse{Status: "success", Query: ip, CountryCode: "JP", RegionName: "大阪府", City: "大阪市", ISP: "SoftBank BB", Hosting: false})
+			default:
+				out = append(out, ipAPIBatchResponse{Status: "success", Query: ip, CountryCode: "JP", RegionName: "东京都", City: "Minato", ISP: "ARTERIA Networks", Hosting: false})
+			}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer ipSrv.Close()
+
+	mgr := NewManager(ManagerOptions{
+		Capacity:    32,
+		Collector:   NewCollector([]string{csvSrv.URL}, nil),
+		Enricher:    NewEnricher(ipSrv.URL, nil, nil),
+		NowFunc:     func() time.Time { return now },
+		l1ProbeFn: func(ctx context.Context, node tunnel.CandidateNode) (int, time.Duration, bool) {
+			return node.OVPNPort, 40 * time.Millisecond, true
+		},
+	})
+	mgr.mu.Lock()
+	mgr.candidates = []CandidateEntry{
+		{NodeID: "115.179.206.241", HostName: "laud", IP: "115.179.206.241", ExitIP: "186.247.39.72", Country: "JP", IPClass: IPClassResidential, LastSeenAt: now},
+		{NodeID: "126.34.160.86", HostName: "home-cgnat", IP: "126.34.160.86", ExitIP: "114.163.101.144", Country: "JP", IPClass: IPClassResidential, LastSeenAt: now},
+	}
+	mgr.mu.Unlock()
+
+	list, err := mgr.Refresh(context.Background())
+	if err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+	byID := make(map[string]CandidateEntry, len(list))
+	for _, c := range list {
+		byID[c.NodeID] = c
+	}
+	if byID["115.179.206.241"].IPClass != IPClassDatacenter {
+		t.Fatalf("expected pseudo-residential PacketHub exit node downgraded to datacenter, got %+v", byID["115.179.206.241"])
+	}
+	if byID["126.34.160.86"].IPClass != IPClassResidential {
+		t.Fatalf("expected genuine CGNAT residential node to stay residential, got %+v", byID["126.34.160.86"])
+	}
+}
+
+func TestRefreshSessionsOnlyUpdatesActiveCountsWithoutProbing(t *testing.T) {
+	var curSessions atomic.Int32
+	curSessions.Store(22)
+
+	csvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ovpn := base64.StdEncoding.EncodeToString([]byte("client\ndev tun\nproto tcp\nremote 126.34.160.86 1376\ncipher AES-128-CBC\nauth SHA1\n<ca>\nFAKECERTDATA123456789012345678901234567890\n</ca>\n"))
+		line := fmt.Sprintf("home-jp,126.34.160.86,1000000,25,50000000,Japan,JP,%d,3600000,100,1000000,2weeks,op,msg,%s", curSessions.Load(), ovpn)
+		_, _ = w.Write([]byte("*vpn_servers\n" + line + "\n"))
+	}))
+	defer csvSrv.Close()
+
+	var l1Calls atomic.Int32
+	mgr := NewManager(ManagerOptions{
+		Capacity:  32,
+		Collector: NewCollector([]string{csvSrv.URL}, nil),
+		Enricher:  NewEnricher("http://127.0.0.1:1", &http.Client{Timeout: 50 * time.Millisecond}, nil),
+		l1ProbeFn: func(ctx context.Context, node tunnel.CandidateNode) (int, time.Duration, bool) {
+			l1Calls.Add(1)
+			return 1376, 30 * time.Millisecond, true
+		},
+	})
+	if _, err := mgr.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.OfficialSessionsByID("126.34.160.86"); got != 22 {
+		t.Fatalf("expected initial sessions=22, got %d", got)
+	}
+	beforeProbes := l1Calls.Load()
+
+	// Upstream session count changes to 145 -> RefreshSessionsOnly updates count & score with ZERO L1 probes.
+	curSessions.Store(145)
+	updated, err := mgr.RefreshSessionsOnly(context.Background())
+	if err != nil || updated != 1 {
+		t.Fatalf("RefreshSessionsOnly expected updated=1 err=nil, got updated=%d err=%v", updated, err)
+	}
+	if l1Calls.Load() != beforeProbes {
+		t.Fatalf("RefreshSessionsOnly must not run L1 probes, calls went from %d to %d", beforeProbes, l1Calls.Load())
+	}
+	if got := mgr.OfficialSessionsByID("126.34.160.86"); got != 145 {
+		t.Fatalf("expected refreshed sessions=145, got %d", got)
+	}
+
+	// Repeated broadcast-noise evictions stay capped at a single gentle base-tier cooldown (FailCount=1).
+	mgr.SetCooldownBaseMin(15)
+	cd1 := mgr.RecordFailure(context.Background(), "126.34.160.86", "high background broadcast noise (40.0 kB/s)")
+	cd2 := mgr.RecordFailure(context.Background(), "126.34.160.86", "high_broadcast_noise: 42.0 kB/s")
+	if cd1.FailCount != 1 || cd2.FailCount != 1 {
+		t.Fatalf("expected noise cooldown FailCount capped at 1, got %d / %d", cd1.FailCount, cd2.FailCount)
+	}
+}

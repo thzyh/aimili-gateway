@@ -837,22 +837,30 @@ func (s *Server) handleRecoveryGet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]int{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"max_session_age_min":   cfg.MaxSessionAgeMin,
 		"healthy_interval_sec":  cfg.HealthyIntervalSec,
 		"degraded_interval_sec": cfg.DegradedIntervalSec,
 		"fail_threshold":        cfg.FailThreshold,
 		"cooldown_base_min":     cfg.CooldownBaseMin,
+		"max_idle_noise_kbps":   cfg.MaxIdleNoiseKBps,
+		"traffic_quota_gb":      cfg.TrafficQuotaGB,
+		"traffic_billing_mode":  cfg.TrafficBillingMode,
+		"traffic_reset_day":     cfg.TrafficResetDay,
 	})
 }
 
 func (s *Server) handleRecoveryPut(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		MaxSessionAgeMin    int `json:"max_session_age_min"`
-		HealthyIntervalSec  int `json:"healthy_interval_sec"`
-		DegradedIntervalSec int `json:"degraded_interval_sec"`
-		FailThreshold       int `json:"fail_threshold"`
-		CooldownBaseMin     int `json:"cooldown_base_min"`
+		MaxSessionAgeMin    int     `json:"max_session_age_min"`
+		HealthyIntervalSec  int     `json:"healthy_interval_sec"`
+		DegradedIntervalSec int     `json:"degraded_interval_sec"`
+		FailThreshold       int     `json:"fail_threshold"`
+		CooldownBaseMin     int     `json:"cooldown_base_min"`
+		MaxIdleNoiseKBps    *int    `json:"max_idle_noise_kbps"`
+		TrafficQuotaGB      *int    `json:"traffic_quota_gb"`
+		TrafficBillingMode  *string `json:"traffic_billing_mode"`
+		TrafficResetDay     *int    `json:"traffic_reset_day"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式无效")
@@ -878,6 +886,26 @@ func (s *Server) handleRecoveryPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "节点失败基础冷却时长需在 5～120 分钟之间")
 		return
 	}
+	if req.MaxIdleNoiseKBps != nil && (*req.MaxIdleNoiseKBps < 5 || *req.MaxIdleNoiseKBps > 80) {
+		writeErr(w, http.StatusBadRequest, "空载背景噪声驱逐阈值需在 5～80 kB/s 之间")
+		return
+	}
+	if req.TrafficQuotaGB != nil && (*req.TrafficQuotaGB < 0 || *req.TrafficQuotaGB > 100000) {
+		writeErr(w, http.StatusBadRequest, "月流量配额需在 0～100000 GB 之间（0 表示不限）")
+		return
+	}
+	if req.TrafficBillingMode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*req.TrafficBillingMode))
+		if mode != "bidirectional" && mode != "outbound" {
+			writeErr(w, http.StatusBadRequest, "流量计费口径仅支持 bidirectional（双向）或 outbound（单向出站）")
+			return
+		}
+		*req.TrafficBillingMode = mode
+	}
+	if req.TrafficResetDay != nil && (*req.TrafficResetDay < 1 || *req.TrafficResetDay > 28) {
+		writeErr(w, http.StatusBadRequest, "每月流量重置日需在 1～28 号之间")
+		return
+	}
 
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -891,6 +919,18 @@ func (s *Server) handleRecoveryPut(w http.ResponseWriter, r *http.Request) {
 	cur.DegradedIntervalSec = req.DegradedIntervalSec
 	cur.FailThreshold = req.FailThreshold
 	cur.CooldownBaseMin = req.CooldownBaseMin
+	if req.MaxIdleNoiseKBps != nil {
+		cur.MaxIdleNoiseKBps = *req.MaxIdleNoiseKBps
+	}
+	if req.TrafficQuotaGB != nil {
+		cur.TrafficQuotaGB = *req.TrafficQuotaGB
+	}
+	if req.TrafficBillingMode != nil {
+		cur.TrafficBillingMode = *req.TrafficBillingMode
+	}
+	if req.TrafficResetDay != nil {
+		cur.TrafficResetDay = *req.TrafficResetDay
+	}
 	cur.UpdatedAt = time.Now().UTC()
 	if err := s.cfg.Store.SaveV2RouterSettings(r.Context(), cur); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -902,17 +942,22 @@ func (s *Server) handleRecoveryPut(w http.ResponseWriter, r *http.Request) {
 			HealthyIntervalSec:  cur.HealthyIntervalSec,
 			DegradedIntervalSec: cur.DegradedIntervalSec,
 			FailThreshold:       cur.FailThreshold,
+			MaxIdleNoiseKBps:    cur.MaxIdleNoiseKBps,
 		})
 	}
 	if s.cfg.Pool != nil {
 		s.cfg.Pool.SetCooldownBaseMin(cur.CooldownBaseMin)
 	}
-	writeJSON(w, http.StatusOK, map[string]int{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"max_session_age_min":   cur.MaxSessionAgeMin,
 		"healthy_interval_sec":  cur.HealthyIntervalSec,
 		"degraded_interval_sec": cur.DegradedIntervalSec,
 		"fail_threshold":        cur.FailThreshold,
 		"cooldown_base_min":     cur.CooldownBaseMin,
+		"max_idle_noise_kbps":   cur.MaxIdleNoiseKBps,
+		"traffic_quota_gb":      cur.TrafficQuotaGB,
+		"traffic_billing_mode":  cur.TrafficBillingMode,
+		"traffic_reset_day":     cur.TrafficResetDay,
 	})
 }
 

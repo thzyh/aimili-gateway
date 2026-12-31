@@ -20,6 +20,7 @@ import {
   countryLabel,
   formatBytes,
   formatDurationCN,
+  formatKBps,
   formatLocationCN,
   formatMbps,
   formatMs,
@@ -40,6 +41,7 @@ const props = defineProps<{
   showStandbySpeedtest?: boolean
   standbyMode: 'shared' | 'dedicated'
   maxSessionAgeMin?: number
+  maxIdleNoiseKBps?: number
   countryOptions: string[]
 }>()
 
@@ -82,6 +84,24 @@ const refreshCountdown = computed(() => {
   return formatDurationCN(remain)
 })
 
+const noiseBadge = computed(() => {
+  const active = props.slot.active
+  if (!active) return null
+  const kbps = typeof active.noise_kbps === 'number' && Number.isFinite(active.noise_kbps) ? Math.max(0, active.noise_kbps) : 0
+  const limit = props.maxIdleNoiseKBps && props.maxIdleNoiseKBps >= 5 ? props.maxIdleNoiseKBps : 35
+  const warnThreshold = Math.max(10, Math.round(limit * 0.45))
+  const wireRx = active.wire_rx_bytes ?? 0
+  const appRx = props.slot.rx_bytes ?? 0
+  const tip = `底层总入站 ${formatBytes(wireRx)} / 业务转发入站 ${formatBytes(appRx)} · 当前背景噪声 ${formatKBps(kbps)}（空载驱逐阈值 ${limit} kB/s，在用出口加倍保护至 ${limit * 2} kB/s）`
+  if (kbps >= limit) {
+    return { label: `高噪 ${formatKBps(kbps)}`, cls: 'border-[#FF4D7D]/45 bg-[#FF4D7D]/14 text-[#FF85A5]', tip }
+  }
+  if (kbps >= warnThreshold) {
+    return { label: `背景 ${formatKBps(kbps)}`, cls: 'border-[#FFB84D]/35 bg-[#FFB84D]/12 text-[#FFB84D]', tip }
+  }
+  return { label: `低噪 ${formatKBps(kbps)}`, cls: 'border-[#00FF9D]/30 bg-[#00FF9D]/10 text-[#00FF9D]', tip }
+})
+
 const mergedCountryOptions = computed(() => {
   const set = new Set<string>(['JP', 'KR', 'US', 'SG', 'HK', 'TW', 'VN', 'TH', 'GB', 'DE'])
   for (const c of props.countryOptions) {
@@ -122,10 +142,17 @@ function onCountryChange(evt: Event) {
           </div>
           <div
             v-if="slot.active"
-            class="tabular-nums mt-1 text-[10px] text-[#5B7699]"
+            class="tabular-nums mt-1 flex flex-wrap items-center gap-x-1.5 text-[10px] text-[#5B7699]"
             :title="`当前第 ${slot.active.generation} 代隧道，活跃连接 ${slot.active.active_conns} 条`"
           >
-            第 {{ slot.active.generation }} 代 · {{ slot.active.active_conns }} 连接
+            <span>第 {{ slot.active.generation }} 代 · {{ slot.active.active_conns }} 连接</span>
+            <span
+              v-if="slot.active.official_sessions && slot.active.official_sessions > 0"
+              :title="`VPN Gate 官方该节点当前总在线人数：${slot.active.official_sessions} 人（约每 5 分钟同步）`"
+              :class="slot.active.official_sessions >= 100 ? 'text-[#FF85A5]' : 'text-[#8EA9C9]'"
+            >
+              · {{ slot.active.official_sessions }}人在线
+            </span>
           </div>
         </div>
 
@@ -235,15 +262,25 @@ function onCountryChange(evt: Event) {
         </select>
       </div>
 
-      <!-- 实时流量统计 + 防老化倒计时 -->
-      <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8EA9C9]">
-        <div class="inline-flex items-center gap-1.5">
-          <ArrowDownUp class="h-3 w-3 text-[#00F0FF]" />
-          <span class="tabular-nums">↑ {{ formatBytes(slot.tx_bytes) }}</span>
-          <span class="text-[#5B7699]">/</span>
-          <span class="tabular-nums">↓ {{ formatBytes(slot.rx_bytes) }}</span>
+      <!-- 实时流量统计 + 空载噪声徽标 + 防老化倒计时 -->
+      <div class="mb-2 flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-[#8EA9C9]">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <div class="inline-flex items-center gap-1">
+            <ArrowDownUp class="h-3 w-3 text-[#00F0FF]" />
+            <span class="tabular-nums">↑ {{ formatBytes(slot.tx_bytes) }}</span>
+            <span class="text-[#5B7699]">/</span>
+            <span class="tabular-nums">↓ {{ formatBytes(slot.rx_bytes) }}</span>
+          </div>
+          <span
+            v-if="noiseBadge"
+            :title="noiseBadge.tip"
+            class="tabular-nums inline-flex h-4.5 items-center rounded border px-1.5 text-[10px] font-medium leading-none"
+            :class="noiseBadge.cls"
+          >
+            {{ noiseBadge.label }}
+          </span>
         </div>
-        <div class="flex items-center gap-1.5">
+        <div class="flex items-center gap-1">
           <span class="tabular-nums">防老化 {{ refreshCountdown }}</span>
           <button
             type="button"
@@ -316,6 +353,13 @@ function onCountryChange(evt: Event) {
               <CountryFlag :code="slot.dedicated_standby.country" />
               <span class="truncate text-[#00F0FF]">{{ countryLabel(slot.dedicated_standby.country) }}</span>
               <span class="tabular-nums shrink-0 text-[#EAF6FF]">{{ formatMs(slot.dedicated_standby.ttfb_ms) }}</span>
+              <span
+                v-if="slot.dedicated_standby.official_sessions && slot.dedicated_standby.official_sessions > 0"
+                class="tabular-nums shrink-0 text-[10px]"
+                :class="slot.dedicated_standby.official_sessions >= 100 ? 'text-[#FF85A5]' : 'text-[#8EA9C9]'"
+              >
+                {{ slot.dedicated_standby.official_sessions }}人
+              </span>
             </template>
             <span v-else class="text-[#5B7699]">后台补位中…</span>
           </div>

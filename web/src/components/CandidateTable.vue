@@ -443,6 +443,14 @@ function cooldownRemaining(until?: string | null): string {
                 </span>
                 <span v-if="formatLocationCN(node.region, node.city)" class="text-[#5B7699]">·</span>
                 <span class="max-w-xs truncate">{{ node.isp || node.host_name || '志愿者线路' }}</span>
+                <span
+                  v-if="node.official_sessions && node.official_sessions > 0"
+                  :title="`VPN Gate 官方当前在线人数：${node.official_sessions} 人（人数越少越安静低噪）`"
+                  class="tabular-nums"
+                  :class="node.official_sessions >= 100 ? 'text-[#FF85A5]' : 'text-[#5B7699]'"
+                >
+                  · {{ node.official_sessions }}人
+                </span>
                 <span v-if="node.favorite_note" class="text-[#FFB84D]">· {{ node.favorite_note }}</span>
               </div>
             </td>
