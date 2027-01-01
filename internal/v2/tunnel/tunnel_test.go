@@ -286,9 +286,19 @@ func TestWireMeterCountsUpstreamRXAndTXBytes(t *testing.T) {
 	if _, err := io.ReadFull(cli, got); err != nil {
 		t.Fatal(err)
 	}
-	rx, tx := meter.WireStats()
-	if rx != int64(len(upstreamReply)) || tx != int64(len(clientReq)) {
-		t.Fatalf("expected wireMeter rx=%d tx=%d, got rx=%d tx=%d", len(upstreamReply), len(clientReq), rx, tx)
+	wantRX := int64(len(upstreamReply))
+	wantTX := int64(len(clientReq))
+	deadline := time.Now().Add(2 * time.Second)
+	var rx, tx int64
+	for {
+		rx, tx = meter.WireStats()
+		if rx == wantRX && tx == wantTX {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected wireMeter rx=%d tx=%d, got rx=%d tx=%d", wantRX, wantTX, rx, tx)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

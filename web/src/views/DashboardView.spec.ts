@@ -379,4 +379,67 @@ describe('Aimili 网关中文控制台验收测试', () => {
     expect(text).toContain('网卡实测 58.0 GB')
     expect(text).not.toMatch(/\b(null|undefined|NaN)\b/)
   })
+
+  it('aligns candidate table protocol with active tunnel protocol and billing preference', async () => {
+    const { resolveCandidateProtocol } = await import('../api/v2')
+
+    const dualNode = { se_port: 1449, ovpn_port: 1194 }
+    expect(resolveCandidateProtocol(dualNode, { protocol: 'openvpn', remote_port: 1194 }, false)).toMatchObject({
+      protocol: 'openvpn',
+      label: 'OpenVPN :1194',
+      altBadge: '+SE',
+      live: true,
+    })
+    expect(resolveCandidateProtocol(dualNode, null, true)).toMatchObject({
+      protocol: 'openvpn',
+      label: 'OpenVPN :1194',
+      altBadge: '+SE',
+      live: false,
+    })
+    expect(resolveCandidateProtocol(dualNode, null, false)).toMatchObject({
+      protocol: 'softether',
+      label: 'SoftEther :1449',
+      altBadge: '+OVPN',
+      live: false,
+    })
+
+    const { state, recordOverview } = useGateway()
+    const ov: OverviewPayload = JSON.parse(JSON.stringify(mockOverview))
+    ov.host_traffic!.cycle.billing_mode = 'bidirectional'
+    ov.router.slots[0].active!.protocol = 'openvpn'
+    ov.router.slots[0].active!.remote_port = 1194
+    recordOverview(ov)
+
+    state.candidates = [
+      {
+        node_id: ov.router.slots[0].active!.node_id,
+        host_name: 'vpn1.example',
+        ip: '223.135.131.85',
+        country: 'JP',
+        ip_class: 'residential',
+        se_port: 1449,
+        ovpn_port: 1194,
+        l2_verified: true,
+        favorite: true,
+        quality_score: 100,
+        recent_checks: 5,
+        recent_ok: 5,
+        last_two_ok: true,
+        in_cooldown: false,
+        last_seen_at: '2027-01-01T00:00:00Z',
+      },
+    ]
+
+    await router.push('/')
+    await router.isReady()
+    const wrapper = mount(DashboardView, {
+      global: { plugins: [router] },
+    })
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('OpenVPN :1194')
+    expect(text).toContain('+SE')
+    expect(text).not.toContain('SoftEther :1449')
+  })
 })

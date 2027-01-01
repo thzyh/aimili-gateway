@@ -153,6 +153,7 @@ const standbyMode = computed<'shared' | 'dedicated'>(() => state.overview?.route
 const sharedStandbys = computed(() => state.overview?.router?.shared_standbys ?? [])
 const maxSessionAgeMin = computed(() => state.overview?.router?.max_session_age_min ?? 45)
 const maxIdleNoiseKBps = computed(() => state.overview?.router?.max_idle_noise_kbps ?? 35)
+const preferOpenVPN = computed(() => state.overview?.host_traffic?.cycle?.billing_mode === 'bidirectional')
 const swapModalSlot = computed(() => slots.value.find((s) => s.slot_id === swapModalSlotId.value) ?? null)
 
 // 方案 C 双翼状态条左翼：出口链路健康度实时摘要
@@ -169,15 +170,35 @@ const healthSummary = computed(() => {
 })
 
 const nodeUsageMap = computed<
-  Record<string, { kind: 'active' | 'shared_standby' | 'dedicated_standby'; label: string; exit_ip?: string }>
+  Record<
+    string,
+    {
+      kind: 'active' | 'shared_standby' | 'dedicated_standby'
+      label: string
+      exit_ip?: string
+      protocol?: string
+      remote_port?: number
+    }
+  >
 >(() => {
-  const map: Record<string, { kind: 'active' | 'shared_standby' | 'dedicated_standby'; label: string; exit_ip?: string }> = {}
+  const map: Record<
+    string,
+    {
+      kind: 'active' | 'shared_standby' | 'dedicated_standby'
+      label: string
+      exit_ip?: string
+      protocol?: string
+      remote_port?: number
+    }
+  > = {}
   for (const sl of slots.value) {
     if (sl.active?.node_id) {
       map[sl.active.node_id] = {
         kind: 'active',
         label: slotDisplayLabel(sl.slot_id),
         exit_ip: sl.active.exit_ip || sl.active.ip,
+        protocol: sl.active.protocol,
+        remote_port: sl.active.remote_port,
       }
     }
     if (sl.dedicated_standby?.node_id && !map[sl.dedicated_standby.node_id]) {
@@ -185,6 +206,8 @@ const nodeUsageMap = computed<
         kind: 'dedicated_standby',
         label: `${slotDisplayLabel(sl.slot_id)}热备`,
         exit_ip: sl.dedicated_standby.exit_ip || sl.dedicated_standby.ip,
+        protocol: sl.dedicated_standby.protocol,
+        remote_port: sl.dedicated_standby.remote_port,
       }
     }
   }
@@ -194,6 +217,8 @@ const nodeUsageMap = computed<
         kind: 'shared_standby',
         label: `热备 ${idx + 1}`,
         exit_ip: st.exit_ip || st.ip,
+        protocol: st.protocol,
+        remote_port: st.remote_port,
       }
     }
   })
@@ -989,6 +1014,7 @@ async function handleCandidateSpeedtest(nodeId: string) {
         :country-stats="state.countries"
         :slot-ids="slotIds.length ? slotIds : ['slot-1', 'slot-2', 'slot-3', 'slot-4']"
         :node-usage="nodeUsageMap"
+        :prefer-open-vpn="preferOpenVPN"
         :favorites-count="state.favorites.length"
         :refreshing="state.refreshingPool"
         :speedtests="state.candidateSpeedtests"
@@ -1028,6 +1054,7 @@ async function handleCandidateSpeedtest(nodeId: string) {
       :desired-country="replaceModal.desiredCountry"
       :candidates="state.candidates"
       :node-usage="nodeUsageMap"
+      :prefer-open-vpn="preferOpenVPN"
       :speedtests="state.candidateSpeedtests"
       :testing-node-ids="testingCandidateIds"
       :is-speed-visible="(nid: string, rec?: SpeedtestResult) => isSpeedtestVisible('candidate', nid, rec)"

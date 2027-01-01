@@ -1101,6 +1101,87 @@ export function protocolLabel(proto: string | null | undefined): string {
   }
 }
 
+export interface CandidateProtocolView {
+  protocol: 'openvpn' | 'softether'
+  label: string
+  altBadge: string
+  live: boolean
+  tooltip: string
+}
+
+export function resolveCandidateProtocol(
+  node: Pick<CandidateEntry, 'se_port' | 'ovpn_port'>,
+  usage?: { protocol?: string; remote_port?: number } | null,
+  preferOpenVPN = false,
+): CandidateProtocolView {
+  const sePort = Number(node.se_port || 0)
+  const ovpnPort = Number(node.ovpn_port || 0)
+  const hasSE = sePort > 0
+  const hasOVPN = ovpnPort > 0
+  const liveProto = (usage?.protocol ?? '').toLowerCase()
+  const livePort = Number(usage?.remote_port || 0)
+
+  if (liveProto === 'openvpn') {
+    const port = livePort || ovpnPort
+    const label = port > 0 ? `OpenVPN :${port}` : 'OpenVPN'
+    return {
+      protocol: 'openvpn',
+      label,
+      altBadge: hasSE ? '+SE' : '',
+      live: true,
+      tooltip: hasSE
+        ? `当前实际连接：${label}（该节点同时支持 SoftEther :${sePort}）`
+        : `当前实际连接：${label}`,
+    }
+  }
+  if (liveProto === 'softether') {
+    const port = livePort || sePort
+    const label = port > 0 ? `SoftEther :${port}` : 'SoftEther'
+    return {
+      protocol: 'softether',
+      label,
+      altBadge: hasOVPN ? '+OVPN' : '',
+      live: true,
+      tooltip: hasOVPN
+        ? `当前实际连接：${label}（该节点同时支持 OpenVPN :${ovpnPort}）`
+        : `当前实际连接：${label}`,
+    }
+  }
+
+  if (preferOpenVPN && hasOVPN) {
+    const label = `OpenVPN :${ovpnPort}`
+    return {
+      protocol: 'openvpn',
+      label,
+      altBadge: hasSE ? '+SE' : '',
+      live: false,
+      tooltip: hasSE
+        ? `双向计费优先拨号：${label}（同时支持 SoftEther :${sePort}）`
+        : label,
+    }
+  }
+  if (hasSE) {
+    const label = `SoftEther :${sePort}`
+    return {
+      protocol: 'softether',
+      label,
+      altBadge: hasOVPN ? '+OVPN' : '',
+      live: false,
+      tooltip: hasOVPN
+        ? `默认优先拨号：${label}（同时支持 OpenVPN :${ovpnPort}）`
+        : label,
+    }
+  }
+  const label = hasOVPN ? `OpenVPN :${ovpnPort}` : 'OpenVPN'
+  return {
+    protocol: 'openvpn',
+    label,
+    altBadge: '',
+    live: false,
+    tooltip: label,
+  }
+}
+
 export function ipClassLabel(cls: CandidateEntry['ip_class']): string {
   switch (cls) {
     case 'residential':

@@ -8,6 +8,7 @@ import {
   formatMbps,
   formatMs,
   ipClassLabel,
+  resolveCandidateProtocol,
   slotDisplayLabel,
   type CandidateEntry,
   type CountryAvailability,
@@ -18,6 +19,8 @@ export interface NodeUsageBadge {
   kind: 'active' | 'shared_standby' | 'dedicated_standby'
   label: string
   exit_ip?: string
+  protocol?: string
+  remote_port?: number
 }
 
 const props = withDefaults(
@@ -26,6 +29,7 @@ const props = withDefaults(
     countryStats: CountryAvailability[]
     slotIds: string[]
     nodeUsage?: Record<string, NodeUsageBadge>
+    preferOpenVpn?: boolean
     favoritesCount?: number
     refreshing?: boolean
     speedtests?: Record<string, SpeedtestResult>
@@ -35,6 +39,7 @@ const props = withDefaults(
   }>(),
   {
     nodeUsage: () => ({}),
+    preferOpenVpn: false,
     favoritesCount: 0,
     refreshing: false,
     speedtests: () => ({}),
@@ -492,19 +497,32 @@ function cooldownRemaining(until?: string | null): string {
               </div>
             </td>
 
-            <td class="px-3 py-2.5">
-              <span
-                v-if="node.se_port && node.se_port > 0"
-                class="tabular-nums rounded border border-[#00F0FF]/30 bg-[#00F0FF]/10 px-2 py-0.5 text-[11px] text-[#00F0FF]"
+            <td class="px-3 py-2.5 whitespace-nowrap">
+              <div
+                class="inline-flex items-center gap-1"
+                :title="resolveCandidateProtocol(node, nodeUsage[node.node_id], preferOpenVpn).tooltip"
               >
-                SoftEther :{{ node.se_port }}
-              </span>
-              <span
-                v-else
-                class="tabular-nums rounded border border-[#8EA9C9]/25 bg-[#040814]/60 px-2 py-0.5 text-[11px] text-[#8EA9C9]"
-              >
-                OpenVPN {{ node.ovpn_port ? `:${node.ovpn_port}` : '' }}
-              </span>
+                <span
+                  class="tabular-nums rounded border px-2 py-0.5 text-[11px]"
+                  :class="
+                    resolveCandidateProtocol(node, nodeUsage[node.node_id], preferOpenVpn).protocol === 'openvpn'
+                      ? resolveCandidateProtocol(node, nodeUsage[node.node_id], preferOpenVpn).live
+                        ? 'border-[#00FF9D]/45 bg-[#00FF9D]/14 font-medium text-[#00FF9D]'
+                        : 'border-[#00FF9D]/30 bg-[#00FF9D]/10 text-[#86EFAC]'
+                      : resolveCandidateProtocol(node, nodeUsage[node.node_id], preferOpenVpn).live
+                        ? 'border-[#00F0FF]/50 bg-[#00F0FF]/16 font-medium text-[#00F0FF]'
+                        : 'border-[#00F0FF]/30 bg-[#00F0FF]/10 text-[#00F0FF]'
+                  "
+                >
+                  {{ resolveCandidateProtocol(node, nodeUsage[node.node_id], preferOpenVpn).label }}
+                </span>
+                <span
+                  v-if="resolveCandidateProtocol(node, nodeUsage[node.node_id], preferOpenVpn).altBadge"
+                  class="rounded border border-[#8EA9C9]/20 bg-[#040814]/60 px-1 py-0.5 text-[10px] text-[#5B7699]"
+                >
+                  {{ resolveCandidateProtocol(node, nodeUsage[node.node_id], preferOpenVpn).altBadge }}
+                </span>
+              </div>
             </td>
 
             <td class="px-3 py-2.5">

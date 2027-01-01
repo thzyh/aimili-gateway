@@ -7,6 +7,7 @@ import {
   formatMbps,
   formatMs,
   ipClassLabel,
+  resolveCandidateProtocol,
   slotDisplayLabel,
   type CandidateEntry,
   type SpeedtestResult,
@@ -19,7 +20,17 @@ const props = withDefaults(
     currentNodeId?: string
     desiredCountry?: string
     candidates: CandidateEntry[]
-    nodeUsage?: Record<string, { kind: 'active' | 'shared_standby' | 'dedicated_standby'; label: string; exit_ip?: string }>
+    nodeUsage?: Record<
+      string,
+      {
+        kind: 'active' | 'shared_standby' | 'dedicated_standby'
+        label: string
+        exit_ip?: string
+        protocol?: string
+        remote_port?: number
+      }
+    >
+    preferOpenVpn?: boolean
     speedtests?: Record<string, SpeedtestResult>
     testingNodeIds?: Record<string, boolean>
     isSpeedVisible?: (nodeId: string, rec?: SpeedtestResult) => boolean
@@ -27,6 +38,7 @@ const props = withDefaults(
   }>(),
   {
     nodeUsage: () => ({}),
+    preferOpenVpn: false,
     speedtests: () => ({}),
     testingNodeIds: () => ({}),
     isSpeedVisible: () => true,
@@ -262,8 +274,19 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
               <div class="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-[#5B7699]">
                 <span class="truncate">{{ node.isp || node.host_name || '志愿者线路' }}</span>
                 <span class="tabular-nums text-[#8EA9C9]">评分 {{ node.quality_score }}</span>
-                <span class="tabular-nums text-[#00F0FF]">
-                  {{ node.se_port ? `SoftEther :${node.se_port}` : `OpenVPN ${node.ovpn_port || ''}` }}
+                <span
+                  class="tabular-nums"
+                  :class="
+                    resolveCandidateProtocol(node, nodeUsage[node.node_id], preferOpenVpn).protocol === 'openvpn'
+                      ? 'text-[#00FF9D]'
+                      : 'text-[#00F0FF]'
+                  "
+                  :title="resolveCandidateProtocol(node, nodeUsage[node.node_id], preferOpenVpn).tooltip"
+                >
+                  {{ resolveCandidateProtocol(node, nodeUsage[node.node_id], preferOpenVpn).label }}
+                  <template v-if="resolveCandidateProtocol(node, nodeUsage[node.node_id], preferOpenVpn).altBadge">
+                    ({{ resolveCandidateProtocol(node, nodeUsage[node.node_id], preferOpenVpn).altBadge }})
+                  </template>
                 </span>
                 <span class="tabular-nums text-[#00FF9D]">
                   {{ formatMs(node.l2_ttfb_ms || node.l1_rtt_ms) }}
