@@ -442,4 +442,101 @@ describe('Aimili 网关中文控制台验收测试', () => {
     expect(text).toContain('+SE')
     expect(text).not.toContain('SoftEther :1449')
   })
+
+  it('候选节点池优先展示实测带宽/本机均寿，未实测时回退官方带宽与在线时长且无异常文案', async () => {
+    const { resolveCandidateBandwidth, resolveCandidateLifetime } = await import('../api/v2')
+    const nowIso = new Date().toISOString()
+
+    expect(
+      resolveCandidateBandwidth({
+        measured_download_mbps: 42.6,
+        measured_speed_at: nowIso,
+        official_speed_bps: 15_000_000,
+        official_sessions: 30,
+      }),
+    ).toMatchObject({ label: '实测 42.6M', highlight: true })
+
+    expect(
+      resolveCandidateBandwidth({
+        official_speed_bps: 85_000_000,
+        official_sessions: 25,
+      }),
+    ).toMatchObject({ label: '官方 85M', highlight: false })
+
+    expect(
+      resolveCandidateLifetime({
+        avg_life_seconds: 5400,
+        life_samples: 3,
+        official_uptime_ms: 600_000,
+      }),
+    ).toMatchObject({ label: '均寿 1.5h', highlight: true })
+
+    expect(
+      resolveCandidateLifetime({
+        official_uptime_ms: 7_200_000,
+      }),
+    ).toMatchObject({ label: '在线 2.0h', highlight: false })
+
+    const { state } = useGateway()
+    state.candidates = [
+      {
+        node_id: 'node-measured',
+        host_name: 'home-jp-fast',
+        ip: '114.184.10.20',
+        country: 'JP',
+        ip_class: 'residential',
+        ovpn_port: 1194,
+        l1_rtt_ms: 48,
+        l2_verified: true,
+        favorite: false,
+        quality_score: 96,
+        recent_checks: 4,
+        recent_ok: 4,
+        last_two_ok: true,
+        in_cooldown: false,
+        official_speed_bps: 90_000_000,
+        official_uptime_ms: 14_400_000,
+        avg_life_seconds: 5400,
+        life_samples: 2,
+        measured_download_mbps: 52.3,
+        measured_speed_at: nowIso,
+        last_seen_at: nowIso,
+      },
+      {
+        node_id: 'node-official',
+        host_name: 'home-jp-new',
+        ip: '119.83.20.30',
+        country: 'JP',
+        ip_class: 'residential',
+        se_port: 1449,
+        l1_rtt_ms: 65,
+        l2_verified: false,
+        favorite: false,
+        quality_score: 78,
+        recent_checks: 1,
+        recent_ok: 1,
+        last_two_ok: false,
+        in_cooldown: false,
+        official_speed_bps: 64_000_000,
+        official_uptime_ms: 7_200_000,
+        last_seen_at: nowIso,
+      },
+    ]
+
+    await router.push('/')
+    await router.isReady()
+    const wrapper = mount(DashboardView, {
+      global: { plugins: [router] },
+    })
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('实测 52.3M')
+    expect(text).toContain('均寿 1.5h')
+    expect(text).toContain('官方 64M')
+    expect(text).toContain('在线 2.0h')
+    expect(text).not.toContain('NaN')
+    expect(text).not.toContain('undefined')
+    expect(text).not.toContain('null')
+  })
 })

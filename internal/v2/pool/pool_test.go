@@ -1081,3 +1081,130 @@ func TestCollectorConcurrentMultiVantageMergeAndTunnelBonus(t *testing.T) {
 		t.Fatalf("FetchPrimary must not dial tunnel when primary succeeds")
 	}
 }
+
+func TestComputeQualityScoreThreeLayerBandwidthAndLifetime(t *testing.T) {
+	base := CandidateEntry{
+		NodeID:  "n-base",
+		IPClass: IPClassDatacenter, // baseline 35 so we stay well below 100 clamp
+	}
+
+	// Layer 1: Official speed bonus vs slow penalty & crowded per-session penalty.
+	fastQuiet := base
+	fastQuiet.OfficialSpeedBps = 100_000_000 // 100 Mbps (+8)
+	fastQuiet.OfficialSessions = 20          // <=35 (+5), 5 Mbps/user
+	slowNode := base
+	slowNode.OfficialSpeedBps = 3_000_000 // 3 Mbps (-10)
+	slowNode.OfficialSessions = 20        // <=35 (+5), 0.15 Mbps/user (-6)
+	if ComputeQualityScore(fastQuiet)-ComputeQualityScore(slowNode) < 20 {
+		t.Fatalf("expected fast quiet node (%d) to significantly outscore slow node (%d)",
+			ComputeQualityScore(fastQuiet), ComputeQualityScore(slowNode))
+	}
+
+	// Crowded per-session penalty: 50 Mbps / 110 sessions (< 0.5 Mbps/user) gets penalized vs 50 Mbps / 40 sessions.
+	crowded := base
+	crowded.OfficialSpeedBps = 50_000_000
+	crowded.OfficialSessions = 110
+	normal := base
+	normal.OfficialSpeedBps = 50_000_000
+	normal.OfficialSessions = 40
+	if ComputeQualityScore(normal) <= ComputeQualityScore(crowded) {
+		t.Fatalf("expected less crowded node (%d) to beat crowded per-user node (%d)",
+			ComputeQualityScore(normal), ComputeQualityScore(crowded))
+	}
+
+	// Layer 3: Fresh measured download speed overrides official speed.
+	now := time.Now().UTC()
+	measuredFast := slowNode
+	measuredFast.MeasuredDownloadMbps = 55.0
+	measuredFast.MeasuredSpeedAt = &now
+	if ComputeQualityScore(measuredFast) <= ComputeQualityScore(slowNode)+20 {
+		t.Fatalf("expected fresh measured 55 Mbps (%d) to override slow official speed (%d)",
+			ComputeQualityScore(measuredFast), ComputeQualityScore(slowNode))
+	}
+
+	// Layer 1 uptime sweet spot (1h..7d gets +5, <15m gets -5, >7d gets 0 so DC relays don't dominate).
+	freshUnstable := base
+	freshUnstable.OfficialUptimeMs = 5 * 60 * 1000 // 5m (-5)
+	sweetSpot := base
+	sweetSpot.OfficialUptimeMs = 4 * 3600 * 1000 // 4h (+5)
+	alwaysOnDC := base
+	alwaysOnDC.OfficialUptimeMs = 30 * 24 * 3600 * 1000 // 30d (0)
+	if ComputeQualityScore(sweetSpot) <= ComputeQualityScore(alwaysOnDC) ||
+		ComputeQualityScore(alwaysOnDC) <= ComputeQualityScore(freshUnstable) {
+		t.Fatalf("unexpected uptime ordering: sweet=%d alwaysOn=%d fresh=%d",
+			ComputeQualityScore(sweetSpot), ComputeQualityScore(alwaysOnDC), ComputeQualityScore(freshUnstable))
+	}
+
+	// Layer 2: Locally observed EMA average lifetime overrides official uptime.
+	localLong := freshUnstable
+	localLong.LifeSamples = 3
+	localLong.AvgLifeSeconds = 4200 // 70m (+8 instead of -5)
+	localShort := sweetSpot
+	localShort.LifeSamples = 2
+	localShort.AvgLifeSeconds = 120 // 2m (-10 instead of +5)
+	if ComputeQualityScore(localLong)-ComputeQualityScore(localShort) < 15 {
+		t.Fatalf("expected locally long-lived node (%d) to decisively beat flaky node (%d)",
+			ComputeQualityScore(localLong), ComputeQualityScore(localShort))
+	}
+}
+
+func TestRefreshSessionsOnlySyncsSpeedUptimeAndLifetimeCache(t *testing.T) {
+	var curSpeed atomic.Int64
+	var curUptime atomic.Int64
+	var curTraffic atomic.Int64
+	curSpeed.Store(10_000_000)      // 10 Mbps
+	curUptime.Store(5 * 60 * 1000)  // 5m
+	curTraffic.Store(123456789)
+
+	csvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ovpn := base64.StdEncoding.EncodeToString([]byte("client\ndev tun\nproto tcp\nremote 126.34.160.86 1376\ncipher AES-128-CBC\nauth SHA1\n<ca>\nFAKECERTDATA123456789012345678901234567890\n</ca>\n"))
+		line := fmt.Sprintf("home-jp,126.34.160.86,1000000,25,%d,Japan,JP,20,%d,500,%d,2weeks,op,msg,%s",
+			curSpeed.Load(), curUptime.Load(), curTraffic.Load(), ovpn)
+		_, _ = w.Write([]byte("*vpn_servers\n" + line + "\n"))
+	}))
+	defer csvSrv.Close()
+
+	mgr := NewManager(ManagerOptions{
+		Capacity:  32,
+		Collector: NewCollector([]string{csvSrv.URL}, nil),
+		Enricher:  NewEnricher("http://127.0.0.1:1", &http.Client{Timeout: 50 * time.Millisecond}, nil),
+		l1ProbeFn: func(ctx context.Context, node tunnel.CandidateNode) (int, time.Duration, bool) {
+			return 1376, 30 * time.Millisecond, true
+		},
+	})
+	if _, err := mgr.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c0 := mgr.Candidates()[0]
+	if c0.OfficialSpeedBps != 10_000_000 || c0.OfficialUptimeMs != 5*60*1000 || c0.OfficialTotalTraffic != 123456789 {
+		t.Fatalf("unexpected initial official metrics: %+v", c0)
+	}
+	score0 := c0.QualityScore
+
+	// 5-minute lightweight refresh picks up faster speed (120 Mbps) & sweet-spot uptime (3h) with zero probes.
+	curSpeed.Store(120_000_000)
+	curUptime.Store(3 * 3600 * 1000)
+	curTraffic.Store(987654321)
+	if updated, err := mgr.RefreshSessionsOnly(context.Background()); err != nil || updated != 1 {
+		t.Fatalf("RefreshSessionsOnly failed: updated=%d err=%v", updated, err)
+	}
+	c1 := mgr.Candidates()[0]
+	if c1.OfficialSpeedBps != 120_000_000 || c1.OfficialUptimeMs != 3*3600*1000 || c1.OfficialTotalTraffic != 987654321 {
+		t.Fatalf("expected refreshed speed/uptime/traffic, got %+v", c1)
+	}
+	if c1.QualityScore <= score0 {
+		t.Fatalf("expected score to rise after speed/uptime improvement: before=%d after=%d", score0, c1.QualityScore)
+	}
+
+	// Local EMA lifetime + on-demand measured speed updates take effect immediately.
+	mgr.RecordNodeLifetime(context.Background(), "126.34.160.86", 4000)
+	mgr.RecordNodeLifetime(context.Background(), "126.34.160.86", 2000) // EMA = 4000*0.65 + 2000*0.35 = 3300
+	mgr.RecordNodeMeasuredSpeed(context.Background(), "126.34.160.86", 48.5, time.Now().UTC())
+	c2 := mgr.Candidates()[0]
+	if c2.LifeSamples != 2 || c2.AvgLifeSeconds < 3290 || c2.AvgLifeSeconds > 3310 {
+		t.Fatalf("expected EMA lifetime ~3300s (2 samples), got samples=%d avg=%d", c2.LifeSamples, c2.AvgLifeSeconds)
+	}
+	if c2.MeasuredDownloadMbps != 48.5 || c2.MeasuredSpeedAt == nil {
+		t.Fatalf("expected cached measured speed 48.5 Mbps, got %+v", c2)
+	}
+}

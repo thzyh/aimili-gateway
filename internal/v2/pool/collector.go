@@ -56,6 +56,7 @@ type RawVPNGateRow struct {
 	CountryShort string `json:"country_short"`
 	Sessions     int    `json:"sessions"`
 	UptimeMs     int64  `json:"uptime_ms"`
+	TotalTraffic int64  `json:"total_traffic,omitempty"`
 	Operator     string `json:"operator,omitempty"`
 	OVPNConfig   string `json:"ovpn_config"`
 	OVPNProto    string `json:"ovpn_proto"`
@@ -423,6 +424,7 @@ func ParseVPNGateCSV(raw string) []RawVPNGateRow {
 		speed, _ := strconv.ParseInt(strings.TrimSpace(rec[4]), 10, 64)
 		sessions, _ := strconv.Atoi(strings.TrimSpace(rec[7]))
 		uptime, _ := strconv.ParseInt(strings.TrimSpace(rec[8]), 10, 64)
+		totalTraffic, _ := strconv.ParseInt(strings.TrimSpace(rec[10]), 10, 64)
 		ovpnText := string(ovpnBytes)
 		proto, port := tunnel.ExtractOVPNRemote(ovpnText)
 
@@ -437,6 +439,7 @@ func ParseVPNGateCSV(raw string) []RawVPNGateRow {
 			CountryShort: strings.ToUpper(strings.TrimSpace(rec[6])),
 			Sessions:     sessions,
 			UptimeMs:     uptime,
+			TotalTraffic: totalTraffic,
 			Operator:     strings.TrimSpace(rec[12]),
 			OVPNConfig:   ovpnText,
 			OVPNProto:    proto,

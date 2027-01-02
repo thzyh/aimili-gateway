@@ -176,6 +176,13 @@ export interface CandidateEntry {
   ovpn_port?: number
   se_port?: number
   official_sessions?: number
+  official_speed_bps?: number
+  official_uptime_ms?: number
+  official_total_traffic?: number
+  avg_life_seconds?: number
+  life_samples?: number
+  measured_download_mbps?: number
+  measured_speed_at?: string
   l1_rtt_ms?: number
   l2_ttfb_ms?: number
   l2_verified: boolean
@@ -1193,4 +1200,92 @@ export function ipClassLabel(cls: CandidateEntry['ip_class']): string {
     default:
       return '待识别'
   }
+}
+
+export interface CandidateMetricBadge {
+  label: string
+  highlight: boolean
+  tooltip: string
+}
+
+export function formatShortDurationCN(seconds: number | null | undefined): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return ''
+  const s = Math.floor(seconds)
+  if (s >= 86400) return `${(s / 86400).toFixed(s >= 864000 ? 0 : 1)}天`
+  if (s >= 3600) return `${(s / 3600).toFixed(s >= 36000 ? 0 : 1)}h`
+  if (s >= 60) return `${Math.floor(s / 60)}m`
+  return `${s}s`
+}
+
+export function resolveCandidateBandwidth(
+  node: Pick<
+    CandidateEntry,
+    'measured_download_mbps' | 'measured_speed_at' | 'official_speed_bps' | 'official_sessions'
+  >,
+): CandidateMetricBadge | null {
+  const measured = Number(node.measured_download_mbps || 0)
+  const measuredAtMs = node.measured_speed_at ? Date.parse(node.measured_speed_at) : NaN
+  const freshMeasured =
+    Number.isFinite(measured) &&
+    measured > 0 &&
+    (!Number.isFinite(measuredAtMs) || Date.now() - measuredAtMs <= 24 * 3600 * 1000)
+
+  const officialBps = Number(node.official_speed_bps || 0)
+  const officialMbps = Number.isFinite(officialBps) && officialBps > 0 ? officialBps / 1_000_000 : 0
+  const sessions = Number(node.official_sessions || 0)
+
+  if (freshMeasured) {
+    const val = measured >= 10 ? `${measured.toFixed(1)}M` : `${measured.toFixed(2)}M`
+    const tipParts = [`24 小时内本机实测下载 ${val}（优先参与评分）`]
+    if (officialMbps > 0) tipParts.push(`官方标称 ${officialMbps.toFixed(1)} Mbps`)
+    return {
+      label: `实测 ${val}`,
+      highlight: true,
+      tooltip: tipParts.join('；'),
+    }
+  }
+  if (officialMbps > 0) {
+    const val = officialMbps >= 10 ? `${Math.round(officialMbps)}M` : `${officialMbps.toFixed(1)}M`
+    const perUser = sessions > 0 ? officialMbps / sessions : 0
+    const tip =
+      perUser > 0
+        ? `VPN Gate 官方标称带宽 ${officialMbps.toFixed(1)} Mbps，当前 ${sessions} 人在线（人均约 ${perUser.toFixed(2)} Mbps）`
+        : `VPN Gate 官方标称带宽 ${officialMbps.toFixed(1)} Mbps（每 5 分钟随列表自动更新）`
+    return {
+      label: `官方 ${val}`,
+      highlight: false,
+      tooltip: tip,
+    }
+  }
+  return null
+}
+
+export function resolveCandidateLifetime(
+  node: Pick<CandidateEntry, 'avg_life_seconds' | 'life_samples' | 'official_uptime_ms'>,
+): CandidateMetricBadge | null {
+  const avgSec = Number(node.avg_life_seconds || 0)
+  const samples = Number(node.life_samples || 0)
+  if (Number.isFinite(avgSec) && avgSec > 0 && samples > 0) {
+    const shortText = formatShortDurationCN(avgSec)
+    if (shortText) {
+      return {
+        label: `均寿 ${shortText}`,
+        highlight: true,
+        tooltip: `本机实测平均存活时长 ${formatDurationCN(avgSec)}（累计 ${samples} 次会话，优先参与评分）`,
+      }
+    }
+  }
+  const upMs = Number(node.official_uptime_ms || 0)
+  if (Number.isFinite(upMs) && upMs > 0) {
+    const upSec = Math.floor(upMs / 1000)
+    const shortText = formatShortDurationCN(upSec)
+    if (shortText) {
+      return {
+        label: `在线 ${shortText}`,
+        highlight: false,
+        tooltip: `VPN Gate 官方本次连续在线时长 ${formatDurationCN(upSec)}（每 5 分钟随列表自动更新）`,
+      }
+    }
+  }
+  return null
 }

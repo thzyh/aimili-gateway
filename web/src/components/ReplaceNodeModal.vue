@@ -7,6 +7,8 @@ import {
   formatMbps,
   formatMs,
   ipClassLabel,
+  resolveCandidateBandwidth,
+  resolveCandidateLifetime,
   resolveCandidateProtocol,
   slotDisplayLabel,
   type CandidateEntry,
@@ -290,6 +292,22 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
                 </span>
                 <span class="tabular-nums text-[#00FF9D]">
                   {{ formatMs(node.l2_ttfb_ms || node.l1_rtt_ms) }}
+                </span>
+                <span
+                  v-if="resolveCandidateBandwidth(node)"
+                  :title="resolveCandidateBandwidth(node)!.tooltip"
+                  class="tabular-nums"
+                  :class="resolveCandidateBandwidth(node)!.highlight ? 'text-[#00FF9D]' : 'text-[#8EA9C9]'"
+                >
+                  {{ resolveCandidateBandwidth(node)!.label }}
+                </span>
+                <span
+                  v-if="resolveCandidateLifetime(node)"
+                  :title="resolveCandidateLifetime(node)!.tooltip"
+                  class="tabular-nums"
+                  :class="resolveCandidateLifetime(node)!.highlight ? 'text-[#00F0FF]' : 'text-[#5B7699]'"
+                >
+                  {{ resolveCandidateLifetime(node)!.label }}
                 </span>
                 <span v-if="node.favorite_note" class="text-[#FFB84D]">备注：{{ node.favorite_note }}</span>
               </div>

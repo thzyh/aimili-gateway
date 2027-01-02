@@ -60,6 +60,14 @@ func (s *Server) runSlotSpeedtest(ctx context.Context, slotID string) (Speedtest
 	s.speedMu.Lock()
 	s.slotSpeedtests[slotID] = rec
 	s.speedMu.Unlock()
+	if s.cfg.Pool != nil && res.DownloadMbps > 0 {
+		for _, sl := range s.cfg.Router.Snapshot().Slots {
+			if sl.SlotID == slotID && sl.Active != nil && sl.Active.NodeID != "" {
+				s.cfg.Pool.RecordNodeMeasuredSpeed(ctx, sl.Active.NodeID, res.DownloadMbps, time.Now().UTC())
+				break
+			}
+		}
+	}
 	return rec, nil
 }
 
@@ -449,6 +457,14 @@ func (s *Server) handleStandbySpeedtest(w http.ResponseWriter, r *http.Request) 
 	s.speedMu.Lock()
 	s.standbySpeedtests[slotID] = rec
 	s.speedMu.Unlock()
+	if s.cfg.Pool != nil && res.DownloadMbps > 0 {
+		for _, sl := range s.cfg.Router.Snapshot().Slots {
+			if sl.SlotID == slotID && sl.DedicatedStandby != nil && sl.DedicatedStandby.NodeID != "" {
+				s.cfg.Pool.RecordNodeMeasuredSpeed(r.Context(), sl.DedicatedStandby.NodeID, res.DownloadMbps, time.Now().UTC())
+				break
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, rec)
 }
 
@@ -493,6 +509,9 @@ func (s *Server) handleSharedStandbySpeedtest(w http.ResponseWriter, r *http.Req
 	s.speedMu.Lock()
 	s.sharedStandbySpeedtests[nodeID] = rec
 	s.speedMu.Unlock()
+	if s.cfg.Pool != nil && res.DownloadMbps > 0 {
+		s.cfg.Pool.RecordNodeMeasuredSpeed(r.Context(), nodeID, res.DownloadMbps, time.Now().UTC())
+	}
 	writeJSON(w, http.StatusOK, rec)
 }
 

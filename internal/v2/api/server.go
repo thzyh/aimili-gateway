@@ -876,6 +876,9 @@ func (s *Server) handleCandidateSpeedtest(w http.ResponseWriter, r *http.Request
 	s.speedMu.Lock()
 	s.candSpeedtests[nodeID] = rec
 	s.speedMu.Unlock()
+	if s.cfg.Pool != nil && res.DownloadMbps > 0 {
+		s.cfg.Pool.RecordNodeMeasuredSpeed(r.Context(), nodeID, res.DownloadMbps, time.Now().UTC())
+	}
 	writeJSON(w, http.StatusOK, rec)
 }
 

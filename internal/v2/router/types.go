@@ -63,6 +63,7 @@ type Options struct {
 	OnNodeFailed      func(nodeID string, reason string)
 	OnNodeSucceeded   func(nodeID string, exitIP string, ttfb time.Duration)
 	OnSlotNodeBound   func(slotID, nodeID, exitIP, reason string)
+	OnTunnelRetired   func(nodeID string, lifeSeconds int64)
 	NowFunc           func() time.Time
 }
 

@@ -161,6 +161,9 @@ func main() {
 				_ = st.UpdateV2SlotLastNode(context.Background(), slotID, nodeID)
 			}
 		},
+		OnTunnelRetired: func(nodeID string, lifeSeconds int64) {
+			poolMgr.RecordNodeLifetime(context.Background(), nodeID, lifeSeconds)
+		},
 	})
 	defer slotRouter.Close()
 	collector.FallbackDialContext = slotRouter.DialThroughAnyActive

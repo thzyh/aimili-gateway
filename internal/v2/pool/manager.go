@@ -192,15 +192,49 @@ func (m *Manager) RefreshSessionsOnly(ctx context.Context) (int, error) {
 		}
 	}
 	m.updateSessionsLocked(rows)
+	rowByID := make(map[string]RawVPNGateRow, len(rows))
+	for _, r := range rows {
+		if r.NodeID != "" {
+			rowByID[r.NodeID] = r
+		}
+	}
 	updated := 0
+	scoreChanged := false
 	for i := range m.candidates {
-		if sess, ok := m.sessionsByID[m.candidates[i].NodeID]; ok {
+		id := m.candidates[i].NodeID
+		changed := false
+		if row, ok := rowByID[id]; ok {
+			if row.Sessions > 0 && m.candidates[i].OfficialSessions != row.Sessions {
+				m.candidates[i].OfficialSessions = row.Sessions
+				changed = true
+			}
+			if row.SpeedBps > 0 && m.candidates[i].OfficialSpeedBps != row.SpeedBps {
+				m.candidates[i].OfficialSpeedBps = row.SpeedBps
+				changed = true
+			}
+			if row.UptimeMs > 0 && m.candidates[i].OfficialUptimeMs != row.UptimeMs {
+				m.candidates[i].OfficialUptimeMs = row.UptimeMs
+				changed = true
+			}
+			if row.TotalTraffic > 0 && m.candidates[i].OfficialTotalTraffic != row.TotalTraffic {
+				m.candidates[i].OfficialTotalTraffic = row.TotalTraffic
+				changed = true
+			}
+			updated++
+		} else if sess, ok := m.sessionsByID[id]; ok {
 			if m.candidates[i].OfficialSessions != sess {
 				m.candidates[i].OfficialSessions = sess
-				m.candidates[i].QualityScore = ComputeQualityScore(m.candidates[i])
+				changed = true
 			}
 			updated++
 		}
+		if changed {
+			m.candidates[i].QualityScore = ComputeQualityScore(m.candidates[i])
+			scoreChanged = true
+		}
+	}
+	if scoreChanged && len(m.candidates) > 1 {
+		m.candidates = TrimAndRankCandidates(m.candidates, len(m.candidates))
 	}
 	m.countryStats = computeCountryStats(m.lastRawRows, m.candidates)
 	m.bumpRevisionLocked()
@@ -443,17 +477,20 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 			inLiveCSV[row.NodeID] = true
 		}
 		rawByID[row.NodeID] = CandidateEntry{
-			NodeID:           row.NodeID,
-			HostName:         row.HostName,
-			IP:               row.IP,
-			Country:          row.CountryShort,
-			OVPNConfig:       row.OVPNConfig,
-			OVPNProto:        row.OVPNProto,
-			OVPNPort:         row.OVPNPort,
-			OfficialScore:    row.Score,
-			OfficialPingMs:   row.PingMs,
-			OfficialSessions: row.Sessions,
-			LastSeenAt:       seenAt,
+			NodeID:               row.NodeID,
+			HostName:             row.HostName,
+			IP:                   row.IP,
+			Country:              row.CountryShort,
+			OVPNConfig:           row.OVPNConfig,
+			OVPNProto:            row.OVPNProto,
+			OVPNPort:             row.OVPNPort,
+			OfficialScore:        row.Score,
+			OfficialPingMs:       row.PingMs,
+			OfficialSessions:     row.Sessions,
+			OfficialSpeedBps:     row.SpeedBps,
+			OfficialUptimeMs:     row.UptimeMs,
+			OfficialTotalTraffic: row.TotalTraffic,
+			LastSeenAt:           seenAt,
 		}
 		addIP(row.IP)
 	}
@@ -540,6 +577,23 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 			if entry.OfficialSessions == 0 && prev.OfficialSessions > 0 {
 				entry.OfficialSessions = prev.OfficialSessions
 			}
+			if entry.OfficialSpeedBps == 0 && prev.OfficialSpeedBps > 0 {
+				entry.OfficialSpeedBps = prev.OfficialSpeedBps
+			}
+			if entry.OfficialUptimeMs == 0 && prev.OfficialUptimeMs > 0 {
+				entry.OfficialUptimeMs = prev.OfficialUptimeMs
+			}
+			if entry.OfficialTotalTraffic == 0 && prev.OfficialTotalTraffic > 0 {
+				entry.OfficialTotalTraffic = prev.OfficialTotalTraffic
+			}
+			if entry.AvgLifeSeconds == 0 && prev.AvgLifeSeconds > 0 {
+				entry.AvgLifeSeconds = prev.AvgLifeSeconds
+				entry.LifeSamples = prev.LifeSamples
+			}
+			if entry.MeasuredDownloadMbps == 0 && prev.MeasuredDownloadMbps > 0 {
+				entry.MeasuredDownloadMbps = prev.MeasuredDownloadMbps
+				entry.MeasuredSpeedAt = prev.MeasuredSpeedAt
+			}
 			if entry.Region == "" && prev.Region != "" {
 				entry.Region = prev.Region
 			}
@@ -604,6 +658,7 @@ func (m *Manager) Refresh(ctx context.Context) ([]CandidateEntry, error) {
 			if entry.L2TTFBMs == 0 && h.AvgTTFBMs > 0 {
 				entry.L2TTFBMs = h.AvgTTFBMs
 			}
+			applyHistoryMetrics(&entry, h)
 			if entry.IPClass == IPClassUnknown && h.IsHome {
 				entry.IPClass = IPClassResidential
 			}
@@ -701,17 +756,20 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 			continue
 		}
 		matched = append(matched, CandidateEntry{
-			NodeID:           row.NodeID,
-			HostName:         row.HostName,
-			IP:               row.IP,
-			Country:          want,
-			OVPNConfig:       row.OVPNConfig,
-			OVPNProto:        row.OVPNProto,
-			OVPNPort:         row.OVPNPort,
-			OfficialScore:    row.Score,
-			OfficialPingMs:   row.PingMs,
-			OfficialSessions: row.Sessions,
-			LastSeenAt:       now,
+			NodeID:               row.NodeID,
+			HostName:             row.HostName,
+			IP:                   row.IP,
+			Country:              want,
+			OVPNConfig:           row.OVPNConfig,
+			OVPNProto:            row.OVPNProto,
+			OVPNPort:             row.OVPNPort,
+			OfficialScore:        row.Score,
+			OfficialPingMs:       row.PingMs,
+			OfficialSessions:     row.Sessions,
+			OfficialSpeedBps:     row.SpeedBps,
+			OfficialUptimeMs:     row.UptimeMs,
+			OfficialTotalTraffic: row.TotalTraffic,
+			LastSeenAt:           now,
 		})
 		ips = append(ips, row.IP)
 	}
@@ -762,6 +820,7 @@ func (m *Manager) RefreshCountry(ctx context.Context, countryCode string) ([]Can
 			if matched[i].L2TTFBMs == 0 && h.AvgTTFBMs > 0 {
 				matched[i].L2TTFBMs = h.AvgTTFBMs
 			}
+			applyHistoryMetrics(&matched[i], h)
 		}
 		if cd, ok := m.cooldowns[matched[i].NodeID]; ok && cd.CooldownUntil.After(now) {
 			matched[i].InCooldown = true
@@ -1393,6 +1452,106 @@ func (m *Manager) UpdateFavoriteNote(ctx context.Context, nodeID, note string) e
 		return m.opts.Store.UpdateV2FavoriteNote(ctx, nodeID, note)
 	}
 	return nil
+}
+
+func applyHistoryMetrics(entry *CandidateEntry, h store.V2HomeHistoryRecord) {
+	if h.LifeSamples > 0 && h.AvgLifeSeconds > 0 {
+		entry.AvgLifeSeconds = int64(h.AvgLifeSeconds + 0.5)
+		entry.LifeSamples = h.LifeSamples
+	}
+	if h.MeasuredDownloadMbps > 0 && !h.MeasuredSpeedAt.IsZero() {
+		ts := h.MeasuredSpeedAt
+		entry.MeasuredDownloadMbps = h.MeasuredDownloadMbps
+		entry.MeasuredSpeedAt = &ts
+	}
+}
+
+func (m *Manager) updateHistoryMetric(ctx context.Context, nodeID string, now time.Time, mutate func(*store.V2HomeHistoryRecord)) {
+	id := strings.TrimSpace(nodeID)
+	if id == "" {
+		return
+	}
+	if now.IsZero() {
+		now = m.opts.NowFunc()
+	}
+
+	m.mu.Lock()
+	h, ok := m.history[id]
+	if !ok {
+		h = store.V2HomeHistoryRecord{NodeID: id, IP: id}
+		for i := range m.candidates {
+			if m.candidates[i].NodeID == id {
+				c := m.candidates[i]
+				h.IP = c.IP
+				h.HostName = c.HostName
+				h.Country = c.Country
+				h.Region = c.Region
+				h.City = c.City
+				h.OVPNConfig = c.OVPNConfig
+				h.OVPNProto = c.OVPNProto
+				h.OVPNPort = c.OVPNPort
+				h.SEPort = c.SEPort
+				h.IsHome = c.IPClass == IPClassResidential
+				break
+			}
+		}
+	}
+	mutate(&h)
+	h.LastSeenAt = now.UTC()
+	m.history[id] = h
+	hCopy := h
+
+	changed := false
+	for i := range m.candidates {
+		if m.candidates[i].NodeID == id {
+			applyHistoryMetrics(&m.candidates[i], h)
+			m.candidates[i].QualityScore = ComputeQualityScore(m.candidates[i])
+			changed = true
+		}
+	}
+	if changed {
+		if len(m.candidates) > 1 {
+			m.candidates = TrimAndRankCandidates(m.candidates, len(m.candidates))
+		}
+		m.bumpRevisionLocked()
+	}
+	m.mu.Unlock()
+
+	if m.opts.Store != nil {
+		_ = m.opts.Store.UpsertV2HomeHistory(ctx, hCopy)
+	}
+}
+
+// RecordNodeLifetime records an observed active tunnel session lifetime (in seconds) into the
+// node's persisted EMA average lifetime and updates its live quality score immediately.
+func (m *Manager) RecordNodeLifetime(ctx context.Context, nodeID string, lifeSeconds int64) {
+	if lifeSeconds < 10 {
+		return
+	}
+	m.updateHistoryMetric(ctx, nodeID, m.opts.NowFunc(), func(h *store.V2HomeHistoryRecord) {
+		if h.LifeSamples <= 0 || h.AvgLifeSeconds <= 0 {
+			h.AvgLifeSeconds = float64(lifeSeconds)
+			h.LifeSamples = 1
+		} else {
+			h.AvgLifeSeconds = h.AvgLifeSeconds*0.65 + float64(lifeSeconds)*0.35
+			h.LifeSamples++
+		}
+	})
+}
+
+// RecordNodeMeasuredSpeed caches a freshly measured real download throughput (Mbps) for a node
+// and refreshes its quality score so verified speeds take precedence over official CSV estimates.
+func (m *Manager) RecordNodeMeasuredSpeed(ctx context.Context, nodeID string, downloadMbps float64, measuredAt time.Time) {
+	if downloadMbps <= 0 {
+		return
+	}
+	if measuredAt.IsZero() {
+		measuredAt = m.opts.NowFunc()
+	}
+	m.updateHistoryMetric(ctx, nodeID, measuredAt, func(h *store.V2HomeHistoryRecord) {
+		h.MeasuredDownloadMbps = downloadMbps
+		h.MeasuredSpeedAt = measuredAt.UTC()
+	})
 }
 
 // RecordSuccess updates rolling residential history and clears any prior failure cooldown

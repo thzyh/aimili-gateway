@@ -579,6 +579,15 @@ func (r *SlotRouter) retireTunnel(lt *liveTunnel) {
 	if lt == nil {
 		return
 	}
+	firstRetire := !lt.draining.Swap(true)
+	if firstRetire && r.opts.OnTunnelRetired != nil && lt.node.ID != "" && !lt.establishedAt.IsZero() {
+		ageSec := int64(r.now().Sub(lt.establishedAt).Seconds())
+		if ageSec >= 10 {
+			cb := r.opts.OnTunnelRetired
+			nodeID := lt.node.ID
+			go cb(nodeID, ageSec)
+		}
+	}
 	lt.markDraining()
 	if lt.activeConns.Load() == 0 {
 		lt.closeSession()

@@ -17,26 +17,31 @@ type V2Favorite struct {
 	CreatedAt time.Time
 }
 
-// V2HomeHistoryRecord stores rolling 48h residential stability stats for node recall.
+// V2HomeHistoryRecord stores rolling 48h residential stability stats for node recall,
+// plus observed session lifetime (EMA) and recent measured download speed cache.
 type V2HomeHistoryRecord struct {
-	NodeID       string
-	IP           string
-	HostName     string
-	Country      string
-	Region       string
-	City         string
-	OVPNConfig   string
-	OVPNProto    string
-	OVPNPort     int
-	SEPort       int
-	IsHome       bool
-	RecentChecks int
-	RecentOK     int
-	ConsecOK     int
-	LastTwoOK    bool
-	AvgTTFBMs    int64
-	LastSeenAt   time.Time
-	LastOKAt     time.Time
+	NodeID               string
+	IP                   string
+	HostName             string
+	Country              string
+	Region               string
+	City                 string
+	OVPNConfig           string
+	OVPNProto            string
+	OVPNPort             int
+	SEPort               int
+	IsHome               bool
+	RecentChecks         int
+	RecentOK             int
+	ConsecOK             int
+	LastTwoOK            bool
+	AvgTTFBMs            int64
+	AvgLifeSeconds       float64
+	LifeSamples          int
+	MeasuredDownloadMbps float64
+	MeasuredSpeedAt      time.Time
+	LastSeenAt           time.Time
+	LastOKAt             time.Time
 }
 
 // V2IPEnrichRecord caches ip-api.com/batch classification results (6h TTL).
@@ -170,11 +175,17 @@ func (s *Store) UpsertV2HomeHistory(ctx context.Context, rec V2HomeHistoryRecord
 	if !rec.LastOKAt.IsZero() {
 		lastOK = rec.LastOKAt.UTC().Format(time.RFC3339)
 	}
+	measuredAt := ""
+	if !rec.MeasuredSpeedAt.IsZero() {
+		measuredAt = rec.MeasuredSpeedAt.UTC().Format(time.RFC3339)
+	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO v2_home_history (
 			node_id, ip, host_name, country, region, city, ovpn_config, ovpn_proto, ovpn_port, se_port,
-			is_home, recent_checks, recent_ok, consec_ok, last_two_ok, avg_ttfb_ms, last_seen_at, last_ok_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			is_home, recent_checks, recent_ok, consec_ok, last_two_ok, avg_ttfb_ms,
+			avg_life_seconds, life_samples, measured_download_mbps, measured_speed_at,
+			last_seen_at, last_ok_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(node_id) DO UPDATE SET
 			ip = excluded.ip,
 			host_name = excluded.host_name,
@@ -191,10 +202,15 @@ func (s *Store) UpsertV2HomeHistory(ctx context.Context, rec V2HomeHistoryRecord
 			consec_ok = excluded.consec_ok,
 			last_two_ok = excluded.last_two_ok,
 			avg_ttfb_ms = excluded.avg_ttfb_ms,
+			avg_life_seconds = CASE WHEN excluded.life_samples > 0 THEN excluded.avg_life_seconds ELSE v2_home_history.avg_life_seconds END,
+			life_samples = CASE WHEN excluded.life_samples > 0 THEN excluded.life_samples ELSE v2_home_history.life_samples END,
+			measured_download_mbps = CASE WHEN excluded.measured_download_mbps > 0 THEN excluded.measured_download_mbps ELSE v2_home_history.measured_download_mbps END,
+			measured_speed_at = CASE WHEN excluded.measured_speed_at != '' THEN excluded.measured_speed_at ELSE v2_home_history.measured_speed_at END,
 			last_seen_at = excluded.last_seen_at,
 			last_ok_at = CASE WHEN excluded.last_ok_at != '' THEN excluded.last_ok_at ELSE v2_home_history.last_ok_at END
 	`, rec.NodeID, rec.IP, rec.HostName, rec.Country, rec.Region, rec.City, rec.OVPNConfig, rec.OVPNProto, rec.OVPNPort, rec.SEPort,
 		boolToInt(rec.IsHome), rec.RecentChecks, rec.RecentOK, rec.ConsecOK, boolToInt(rec.LastTwoOK), rec.AvgTTFBMs,
+		rec.AvgLifeSeconds, rec.LifeSamples, rec.MeasuredDownloadMbps, measuredAt,
 		rec.LastSeenAt.UTC().Format(time.RFC3339), lastOK)
 	return err
 }
@@ -202,7 +218,9 @@ func (s *Store) UpsertV2HomeHistory(ctx context.Context, rec V2HomeHistoryRecord
 func (s *Store) ListV2HomeHistorySince(ctx context.Context, since time.Time) ([]V2HomeHistoryRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT node_id, ip, host_name, country, region, city, ovpn_config, ovpn_proto, ovpn_port, se_port,
-		       is_home, recent_checks, recent_ok, consec_ok, last_two_ok, avg_ttfb_ms, last_seen_at, last_ok_at
+		       is_home, recent_checks, recent_ok, consec_ok, last_two_ok, avg_ttfb_ms,
+		       avg_life_seconds, life_samples, measured_download_mbps, measured_speed_at,
+		       last_seen_at, last_ok_at
 		FROM v2_home_history
 		WHERE last_seen_at >= ?
 		ORDER BY last_ok_at DESC
@@ -215,13 +233,16 @@ func (s *Store) ListV2HomeHistorySince(ctx context.Context, since time.Time) ([]
 	for rows.Next() {
 		var r V2HomeHistoryRecord
 		var isHome, lastTwo int
-		var seenStr, okStr string
+		var measuredStr, seenStr, okStr string
 		if err := rows.Scan(&r.NodeID, &r.IP, &r.HostName, &r.Country, &r.Region, &r.City, &r.OVPNConfig, &r.OVPNProto, &r.OVPNPort, &r.SEPort,
-			&isHome, &r.RecentChecks, &r.RecentOK, &r.ConsecOK, &lastTwo, &r.AvgTTFBMs, &seenStr, &okStr); err != nil {
+			&isHome, &r.RecentChecks, &r.RecentOK, &r.ConsecOK, &lastTwo, &r.AvgTTFBMs,
+			&r.AvgLifeSeconds, &r.LifeSamples, &r.MeasuredDownloadMbps, &measuredStr,
+			&seenStr, &okStr); err != nil {
 			return nil, err
 		}
 		r.IsHome = isHome != 0
 		r.LastTwoOK = lastTwo != 0
+		r.MeasuredSpeedAt = parseTimeRFC3339(measuredStr)
 		r.LastSeenAt = parseTimeRFC3339(seenStr)
 		r.LastOKAt = parseTimeRFC3339(okStr)
 		out = append(out, r)

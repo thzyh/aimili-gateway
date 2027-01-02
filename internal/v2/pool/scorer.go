@@ -72,10 +72,17 @@ type CandidateEntry struct {
 	OVPNProto      string     `json:"ovpn_proto,omitempty"`
 	OVPNPort       int        `json:"ovpn_port,omitempty"`
 	SEPort         int        `json:"se_port,omitempty"`
-	OfficialScore    int64      `json:"official_score,omitempty"`
-	OfficialPingMs   int        `json:"official_ping_ms,omitempty"`
-	OfficialSessions int        `json:"official_sessions,omitempty"`
-	L1RTTMs          int64      `json:"l1_rtt_ms,omitempty"`
+	OfficialScore        int64      `json:"official_score,omitempty"`
+	OfficialPingMs       int        `json:"official_ping_ms,omitempty"`
+	OfficialSessions     int        `json:"official_sessions,omitempty"`
+	OfficialSpeedBps     int64      `json:"official_speed_bps,omitempty"`
+	OfficialUptimeMs     int64      `json:"official_uptime_ms,omitempty"`
+	OfficialTotalTraffic int64      `json:"official_total_traffic,omitempty"`
+	AvgLifeSeconds       int64      `json:"avg_life_seconds,omitempty"`
+	LifeSamples          int        `json:"life_samples,omitempty"`
+	MeasuredDownloadMbps float64    `json:"measured_download_mbps,omitempty"`
+	MeasuredSpeedAt      *time.Time `json:"measured_speed_at,omitempty"`
+	L1RTTMs              int64      `json:"l1_rtt_ms,omitempty"`
 	L2TTFBMs       int64      `json:"l2_ttfb_ms,omitempty"`
 	L2Verified     bool       `json:"l2_verified"`
 	L2VerifiedAt   time.Time  `json:"l2_verified_at,omitempty"`
@@ -139,6 +146,8 @@ const (
 	MinRegularCandidateScore = 45
 	// CountryFloorMinCount is the target minimum number of candidates preserved per represented country.
 	CountryFloorMinCount = 3
+	// MeasuredSpeedScoreTTL bounds how long an on-demand speedtest overrides official CSV speed in scoring.
+	MeasuredSpeedScoreTTL = 24 * time.Hour
 )
 
 // ComputeQualityScore computes an explainable 0..100 quality score for a candidate node.
@@ -207,6 +216,62 @@ func computeQualityScore(c CandidateEntry, includeCooldown bool) int {
 		case c.OfficialSessions >= 80:
 			score -= 10
 		case c.OfficialSessions <= 35:
+			score += 5
+		}
+	}
+
+	// Bandwidth & throughput layer: fresh on-demand measured download speed (<= 24h) overrides
+	// official VPN Gate CSV SpeedBps; official speed also guards against crowded per-session throttling.
+	hasFreshMeasured := c.MeasuredDownloadMbps > 0 &&
+		(c.MeasuredSpeedAt == nil || time.Since(*c.MeasuredSpeedAt) <= MeasuredSpeedScoreTTL)
+	if hasFreshMeasured {
+		switch {
+		case c.MeasuredDownloadMbps >= 40:
+			score += 12
+		case c.MeasuredDownloadMbps >= 15:
+			score += 6
+		case c.MeasuredDownloadMbps < 3:
+			score -= 12
+		case c.MeasuredDownloadMbps < 8:
+			score -= 5
+		}
+	} else if c.OfficialSpeedBps > 0 {
+		officialMbps := float64(c.OfficialSpeedBps) / 1_000_000.0
+		switch {
+		case officialMbps >= 80:
+			score += 8
+		case officialMbps >= 20:
+			score += 4
+		case officialMbps < 5:
+			score -= 10
+		}
+		if c.OfficialSessions > 0 && officialMbps/float64(c.OfficialSessions) < 0.5 {
+			score -= 6
+		}
+	}
+
+	// Lifetime stability layer: locally observed average session lifetime (EMA) takes priority
+	// over official continuous uptime; official uptime uses a sweet spot (1h..7d) to avoid
+	// favoring always-on datacenter/university relays over PPPoE residential lines.
+	if c.LifeSamples > 0 && c.AvgLifeSeconds > 0 {
+		switch {
+		case c.AvgLifeSeconds >= 3600:
+			score += 8
+		case c.AvgLifeSeconds >= 1200:
+			score += 4
+		case c.AvgLifeSeconds < 300:
+			score -= 10
+		}
+	} else if c.OfficialUptimeMs > 0 {
+		const (
+			fifteenMinMs = 15 * 60 * 1000
+			oneHourMs    = 60 * 60 * 1000
+			sevenDaysMs  = 7 * 24 * 60 * 60 * 1000
+		)
+		switch {
+		case c.OfficialUptimeMs < fifteenMinMs:
+			score -= 5
+		case c.OfficialUptimeMs >= oneHourMs && c.OfficialUptimeMs <= sevenDaysMs:
 			score += 5
 		}
 	}

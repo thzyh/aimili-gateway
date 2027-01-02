@@ -8,6 +8,8 @@ import {
   formatMbps,
   formatMs,
   ipClassLabel,
+  resolveCandidateBandwidth,
+  resolveCandidateLifetime,
   resolveCandidateProtocol,
   slotDisplayLabel,
   type CandidateEntry,
@@ -64,7 +66,7 @@ const keyword = ref('')
 const filterClass = ref<'all' | 'residential' | 'favorite' | 'cooldown'>('all')
 const filterCountry = ref('ALL')
 const supplementCountry = ref('')
-const sortBy = ref<'residential_first' | 'score' | 'latency' | 'country' | 'recent'>('residential_first')
+const sortBy = ref<'residential_first' | 'score' | 'bandwidth' | 'latency' | 'country' | 'recent'>('residential_first')
 const selectedTargetSlot = ref('slot-1')
 const showCountryDetails = ref(false)
 
@@ -134,6 +136,11 @@ const filtered = computed(() => {
     }
     if (sortBy.value === 'score') {
       return b.quality_score - a.quality_score
+    }
+    if (sortBy.value === 'bandwidth') {
+      const ba = (a.measured_download_mbps && a.measured_download_mbps > 0 ? a.measured_download_mbps : (a.official_speed_bps || 0) / 1_000_000)
+      const bb = (b.measured_download_mbps && b.measured_download_mbps > 0 ? b.measured_download_mbps : (b.official_speed_bps || 0) / 1_000_000)
+      return bb - ba || b.quality_score - a.quality_score
     }
     if (sortBy.value === 'country') {
       return (a.country || '').localeCompare(b.country || '') || b.quality_score - a.quality_score
@@ -287,6 +294,7 @@ function cooldownRemaining(until?: string | null): string {
         >
           <option value="residential_first">排序：住宅优先</option>
           <option value="score">排序：质量评分</option>
+          <option value="bandwidth">排序：带宽最高</option>
           <option value="latency">排序：延迟最低</option>
           <option value="country">排序：按国家</option>
           <option value="recent">排序：最近检测</option>
@@ -528,6 +536,35 @@ function cooldownRemaining(until?: string | null): string {
             <td class="px-3 py-2.5">
               <div class="tabular-nums font-medium text-[#EAF6FF]">
                 {{ formatMs(node.l2_ttfb_ms || node.l1_rtt_ms) }}
+              </div>
+              <div
+                v-if="resolveCandidateBandwidth(node) || resolveCandidateLifetime(node)"
+                class="mt-0.5 flex flex-wrap items-center gap-1 text-[10px]"
+              >
+                <span
+                  v-if="resolveCandidateBandwidth(node)"
+                  :title="resolveCandidateBandwidth(node)!.tooltip"
+                  class="tabular-nums rounded border px-1 py-0.5"
+                  :class="
+                    resolveCandidateBandwidth(node)!.highlight
+                      ? 'border-[#00FF9D]/35 bg-[#00FF9D]/10 text-[#00FF9D]'
+                      : 'border-[#00F0FF]/20 bg-[#040814]/70 text-[#8EA9C9]'
+                  "
+                >
+                  {{ resolveCandidateBandwidth(node)!.label }}
+                </span>
+                <span
+                  v-if="resolveCandidateLifetime(node)"
+                  :title="resolveCandidateLifetime(node)!.tooltip"
+                  class="tabular-nums rounded border px-1 py-0.5"
+                  :class="
+                    resolveCandidateLifetime(node)!.highlight
+                      ? 'border-[#00F0FF]/35 bg-[#00F0FF]/10 text-[#00F0FF]'
+                      : 'border-[#8EA9C9]/20 bg-[#040814]/60 text-[#5B7699]'
+                  "
+                >
+                  {{ resolveCandidateLifetime(node)!.label }}
+                </span>
               </div>
               <div
                 v-if="speedtests[node.node_id] && isSpeedVisible(node.node_id, speedtests[node.node_id])"
